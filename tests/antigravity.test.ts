@@ -4,16 +4,16 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getSupportedThinkingLevels, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import type { SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { getAntigravityBinary } from "../src/agent/antigravity/binary.ts";
-import { createAntigravityStream, parseActions, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
+import { createAntigravityStream, parseToolCalls, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
 import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
 import { sanitizeUserSettings } from "../src/core/settings.ts";
 import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
-import { toModelDto } from "../src/server/model-catalog.ts";
+import { toModelDto, validateModelsSettings } from "../src/server/model-catalog.ts";
 import { callCost } from "../src/server/pricing.ts";
 import { SETTINGS_SECTIONS } from "../src/server/settings-body.ts";
 
@@ -21,14 +21,40 @@ const model = ANTIGRAVITY_MODELS[0]!;
 const tool: Tool = { name: "quiz", description: "Ask a quiz", parameters: { type: "object", properties: { question: { type: "string" } }, required: ["question"] } };
 const context = normalizeContext({ systemPrompt: "Teach carefully", tools: [tool], messages: [{ role: "user", content: "Teach addition", timestamp: 0 }] });
 
-function fakeRun(output: object, code = 0, stderrText = "") {
-	const calls: { args: string[]; cwd: string; prompt: string; settings: Record<string, unknown> }[] = [];
+interface FakeEventStep {
+	delayMs?: number;
+	event: Record<string, unknown>;
+}
+
+function fakeStreamRun(steps: FakeEventStep[], code = 0, stderrText = "") {
+	const calls: { args: string[]; cwd: string; prompt: string; settings: Record<string, unknown>; closedAt?: number }[] = [];
 	const run: RunAntigravity = (_binary, args, options) => {
 		if (process.platform !== "win32") assert.equal(statSync(options.cwd).mode & 0o777, 0o700);
 		assert.equal(existsSync(path.join(options.cwd, "request.txt")), false, "prompt must not be written to request.txt on disk");
-		const entry = { args, cwd: options.cwd, prompt: "", settings: JSON.parse(args[args.indexOf("--settings") + 1]!) };
+		const entry: { args: string[]; cwd: string; prompt: string; settings: Record<string, unknown>; closedAt?: number } = {
+			args,
+			cwd: options.cwd,
+			prompt: "",
+			settings: JSON.parse(args[args.indexOf("--settings") + 1]!),
+		};
 		calls.push(entry);
-		const child = spawn(process.execPath, ["-e", `let data=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", c => data += c); process.stdin.on("end", () => { if (${JSON.stringify(stderrText)}) process.stderr.write(${JSON.stringify(stderrText)}); process.stdout.write(${JSON.stringify(JSON.stringify({ event: "result", result: output }) + "\n")}); process.exitCode=${code}; });`], { stdio: "pipe", windowsHide: true });
+		const script = `
+			const steps = ${JSON.stringify(steps)};
+			const stderrText = ${JSON.stringify(stderrText)};
+			const exitCode = ${code};
+			process.stdin.setEncoding("utf8");
+			process.stdin.on("data", () => {});
+			process.stdin.on("end", async () => {
+				if (stderrText) process.stderr.write(stderrText);
+				for (const s of steps) {
+					if (s.delayMs) await new Promise((r) => setTimeout(r, s.delayMs));
+					process.stdout.write(JSON.stringify(s.event) + "\\n");
+				}
+				process.exitCode = exitCode;
+			});
+		`;
+		const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
+		child.once("close", () => { entry.closedAt = Date.now(); });
 		const origEnd = child.stdin.end.bind(child.stdin);
 		child.stdin.end = ((chunk?: unknown, ...rest: unknown[]) => {
 			if (typeof chunk === "string") {
@@ -41,18 +67,29 @@ function fakeRun(output: object, code = 0, stderrText = "") {
 	return { run, calls };
 }
 
-function success(structured_output: unknown) {
-	return { status: "SUCCESS", structured_output, usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 30 } };
+function fakeRun(output: object, code = 0, stderrText = "") {
+	return fakeStreamRun([{ event: { event: "result", result: output } }], code, stderrText);
 }
 
-test("Antigravity emits admitted harness tools and keeps subscription auth/overages explicit", async () => {
-	const { run, calls } = fakeRun(success({ text: "Try this", toolCalls: [{ name: "quiz", arguments: { question: "1+1?" } }] }));
+function success(response: unknown, deltas?: string[]) {
+	const usage = { input_tokens: 100, output_tokens: 20, cache_read_tokens: 30 };
+	const steps: FakeEventStep[] = (deltas ?? []).map((text_delta) => ({
+		event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta } },
+	}));
+	steps.push({ event: { event: "result", result: { status: "SUCCESS", response, usage } } });
+	return steps;
+}
+
+test("Antigravity emits admitted harness tools in single pass without --json-schema and keeps subscription auth/overages explicit", async () => {
+	const raw = 'Try this\n<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"1+1?"}}]\n</lh_tool_calls>';
+	const { run, calls } = fakeStreamRun(success(raw, ["Try ", "this\n<lh_", 'tool_calls>\n[{"name":"quiz","arguments":{"question":"1+1?"}}]\n</lh_tool_calls>']));
 	const stream = createAntigravityStream(run, () => "/fake/agy")(model, context, { reasoning: "medium" });
 	const events = [];
 	for await (const event of stream) events.push(event);
 	const result = await stream.result();
 	assert.equal(result.stopReason, "toolUse");
 	assert.deepEqual(result.content.map((b) => b.type), ["text", "toolCall"]);
+	assert.equal(result.content[0]?.type === "text" ? result.content[0].text : "", "Try this");
 	assert.equal(result.usage.input, 70);
 	assert.equal(result.usage.cacheRead, 30);
 	assert.equal(result.usage.totalTokens, 120);
@@ -60,13 +97,63 @@ test("Antigravity emits admitted harness tools and keeps subscription auth/overa
 	assert.equal(calls[0]!.settings.useG1Credits, false);
 	assert.ok(calls[0]!.prompt.includes("Teach carefully"));
 	assert.ok(calls[0]!.prompt.includes("Teach addition"));
+	assert.ok(!calls[0]!.args.includes("--json-schema"), "must not pass --json-schema");
 	assert.ok(!calls[0]!.args.includes("--model"));
 	assert.ok(!calls[0]!.args.includes("--dangerously-skip-permissions"));
 	assert.equal(existsSync(calls[0]!.cwd), false);
 });
 
+test("Antigravity streams text_delta progressively before close and never leaks <lh_tool_calls> tag fragments", async () => {
+	const raw = 'Hello world\n<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"2+2?"}}]\n</lh_tool_calls>';
+	const steps: FakeEventStep[] = [
+		{ event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello " } } },
+		{ delayMs: 40, event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "world\n<lh_" } } },
+		{ delayMs: 120, event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: 'tool_calls>\n[{"name":"quiz","arguments":{"question":"2+2?"}}]\n</lh_tool_calls>' } } },
+		{ delayMs: 40, event: { event: "result", result: { status: "SUCCESS", response: raw, usage: { input_tokens: 50, output_tokens: 10, cache_read_tokens: 0 } } } },
+	];
+	const { run, calls } = fakeStreamRun(steps);
+	const stream = createAntigravityStream(run, () => "/fake/agy")(model, context, { reasoning: "low" });
+	const streamedDeltas: { text: string; at: number }[] = [];
+	for await (const event of stream) {
+		if (event.type === "text_delta") streamedDeltas.push({ text: event.delta, at: Date.now() });
+	}
+	const result = await stream.result();
+	assert.ok(streamedDeltas.length >= 2, `expected multiple live text_delta events, got ${streamedDeltas.length}`);
+	assert.ok(calls[0]!.closedAt !== undefined);
+	assert.ok(streamedDeltas[0]!.at < calls[0]!.closedAt!, "first text_delta must arrive before child process closes");
+	const combinedStreamed = streamedDeltas.map((d) => d.text).join("");
+	assert.ok(!combinedStreamed.includes("<lh_"), `tool tag leaked into streamed text: ${JSON.stringify(combinedStreamed)}`);
+	assert.ok(!combinedStreamed.includes("tool_calls"), `tool tag leaked into streamed text: ${JSON.stringify(combinedStreamed)}`);
+	assert.equal(result.stopReason, "toolUse");
+	assert.deepEqual(result.content.map((b) => b.type), ["text", "toolCall"]);
+	assert.equal(result.content[0]?.type === "text" ? result.content[0].text : "", "Hello world");
+	assert.deepEqual(result.content[1]?.type === "toolCall" ? { name: result.content[1].name, arguments: result.content[1].arguments } : null, {
+		name: "quiz",
+		arguments: { question: "2+2?" },
+	});
+});
+
+test("Antigravity streams thought_delta as thinking events and skips tool-block protocol when no tools are declared", async () => {
+	const noToolsContext = normalizeContext({ systemPrompt: "Be helpful", tools: [], messages: [{ role: "user", content: "Explain XML tags", timestamp: 0 }] });
+	const steps: FakeEventStep[] = [
+		{ event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", thought_delta: "Plan answer" } } },
+		{ event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Use <lh_tool_calls> literally." } } },
+		{ event: { event: "result", result: { status: "SUCCESS", response: "Use <lh_tool_calls> literally.", usage: { input_tokens: 20, output_tokens: 10, cache_read_tokens: 0 } } } },
+	];
+	const { run, calls } = fakeStreamRun(steps);
+	const stream = createAntigravityStream(run, () => "/fake/agy")(model, noToolsContext, { reasoning: "low" });
+	const types: string[] = [];
+	for await (const event of stream) types.push(event.type);
+	const result = await stream.result();
+	assert.ok(!calls[0]!.prompt.includes("<lh_tool_calls>"), "prompt must not instruct tool block when tools are empty");
+	assert.ok(types.includes("thinking_start") && types.includes("thinking_delta") && types.includes("thinking_end"));
+	assert.equal(result.stopReason, "stop");
+	assert.deepEqual(result.content.map((b) => b.type), ["thinking", "text"]);
+	assert.equal(result.content[1]?.type === "text" ? result.content[1].text : "", "Use <lh_tool_calls> literally.");
+});
+
 test("Antigravity requests explicit model slugs without falling back", async () => {
-	const { run, calls } = fakeRun(success({ text: "Done", toolCalls: [] }));
+	const { run, calls } = fakeStreamRun(success("Done", ["Done"]));
 	const stream = createAntigravityStream(run, () => "/fake/agy")(ANTIGRAVITY_MODELS[1]!, context);
 	await stream.result();
 	assert.equal(calls[0]!.args[calls[0]!.args.indexOf("--model") + 1], ANTIGRAVITY_MODELS[1]!.id);
@@ -75,8 +162,8 @@ test("Antigravity requests explicit model slugs without falling back", async () 
 test("a real Pi agent executes harness tools and replays tool results to the next CLI request", async () => {
 	let index = 0;
 	const responses = [
-		fakeRun(success({ text: "", toolCalls: [{ name: "check", arguments: { answer: 2 } }] })),
-		fakeRun(success({ text: "Correct: two", toolCalls: [] })),
+		fakeStreamRun(success('<lh_tool_calls>\n[{"name":"check","arguments":{"answer":2}}]\n</lh_tool_calls>', ['<lh_tool_calls>\n[{"name":"check","arguments":{"answer":2}}]\n</lh_tool_calls>'])),
+		fakeStreamRun(success("Correct: two", ["Correct: ", "two"])),
 	];
 	const run: RunAntigravity = (...args) => responses[index++]!.run(...args);
 	const agent = new Agent({ initialState: {
@@ -91,10 +178,16 @@ test("a real Pi agent executes harness tools and replays tool results to the nex
 	assert.ok(JSON.stringify(agent.state.messages.at(-1)).includes("Correct: two"));
 });
 
-test("invalid tool names and missing structured output fail without executing tools", async () => {
-	assert.throws(() => parseActions({ text: "", toolCalls: [{ name: "bash", arguments: {} }] }, [tool]), /undeclared/);
-	for (const payload of [undefined, { text: "", toolCalls: [{ name: "bash", arguments: {} }] }]) {
-		const { run, calls } = fakeRun(success(payload));
+test("invalid tool names, malformed tool blocks, and missing output fail without executing tools", async () => {
+	assert.throws(() => parseToolCalls([{ name: "bash", arguments: {} }], [tool]), /undeclared/);
+	assert.throws(() => parseToolCalls("not-an-array", [tool]), /invalid/);
+	for (const payload of [
+		undefined,
+		'<lh_tool_calls>\n[{"name":"bash","arguments":{}}]\n</lh_tool_calls>',
+		'<lh_tool_calls>\n[{"name":"quiz","arguments":{}}]',
+		"<lh_tool_calls>\n{not-json}\n</lh_tool_calls>",
+	]) {
+		const { run, calls } = fakeStreamRun(success(payload));
 		const stream = createAntigravityStream(run, () => "/fake/agy")(model, context);
 		assert.equal((await stream.result()).stopReason, "error");
 		// Consume through cleanup, which follows the terminal event.
@@ -138,14 +231,37 @@ test("Antigravity settings sanitize, validate, and report unknown prices and lim
 	assert.equal(callCost({ inputTokens: 100, outputTokens: 10 }, "antigravity:default"), null);
 });
 
-test("Antigravity catalog exposes real agy v1.5.18 slugs without dead 4.6 slugs", () => {
-	const ids = ANTIGRAVITY_MODELS.map((m) => m.id);
-	assert.ok(ids.includes("default"));
-	assert.ok(ids.includes("gemini-4-neon-high"));
-	assert.ok(ids.includes("gemini-3.8-flash-high"));
-	assert.ok(ids.includes("claude-opus-5-5-high"));
-	assert.ok(ids.includes("claude-sonnet-5-5-high"));
-	assert.ok(!ids.some((id) => id.includes("4-6")));
+test("Antigravity catalog exposes clean model families with selectable thinking levels", () => {
+	const byId = new Map(ANTIGRAVITY_MODELS.map((m) => [m.id, m]));
+	assert.deepEqual([...byId.keys()], [
+		"default",
+		"gemini-4-neon",
+		"gemini-4-hydrogen",
+		"gemini-4-carbon",
+		"gemini-4-argon",
+		"gemini-3.8-flash",
+		"claude-opus-5-5",
+		"claude-sonnet-5-5",
+		"gpt-oss-120b-medium",
+	]);
+	for (const id of ["default", "gemini-4-neon", "gemini-4-hydrogen"]) {
+		const m = byId.get(id)!;
+		assert.equal(m.reasoning, true, `expected ${id} reasoning=true`);
+		assert.deepEqual(getSupportedThinkingLevels(m), ["low", "medium", "high", "xhigh"]);
+	}
+	for (const id of ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+		const m = byId.get(id)!;
+		assert.equal(m.reasoning, true, `expected ${id} reasoning=true`);
+		assert.deepEqual(getSupportedThinkingLevels(m), ["low", "medium", "high"]);
+	}
+	const fixed = byId.get("gpt-oss-120b-medium")!;
+	assert.equal(fixed.reasoning, false);
+	assert.equal(fixed.thinkingLevelMap, undefined);
+	assert.deepEqual(getSupportedThinkingLevels(fixed), ["off"]);
+
+	// Legacy suffixed pins in stored settings.json remain repairable via validateModelsSettings.
+	const stored = { strong: { model: { provider: "antigravity", id: "gemini-4-neon-xhigh" } } };
+	assert.equal(validateModelsSettings(stored, stored).ok, true);
 });
 
 test("Antigravity sanitizes raw CLI stderr and normalizes image read_file paths with forward slashes", async () => {
@@ -159,7 +275,7 @@ test("Antigravity sanitizes raw CLI stderr and normalizes image read_file paths 
 		tools: [],
 		messages: [{ role: "user", content: [{ type: "image", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64"), mimeType: "image/png" }], timestamp: 0 }],
 	});
-	const { run: runImg, calls } = fakeRun(success({ text: "Seen", toolCalls: [] }));
+	const { run: runImg, calls } = fakeStreamRun(success("Seen", ["Seen"]));
 	const ok = await createAntigravityStream(runImg, () => "/fake/agy")(model, imgContext).result();
 	assert.equal(ok.stopReason, "stop");
 	const allow = (calls[0]!.settings.permissions as { allow: string[] }).allow;
@@ -185,34 +301,29 @@ test("getAntigravityBinary falls back to Windows Path env var and status endpoin
 	assert.equal(res.status, 403);
 });
 
-test("Antigravity omits --effort for effort-suffixed slugs and preserves it for default", async () => {
-	const fixed = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon-high")!;
-	const { run: runFixed, calls: fixedCalls } = fakeRun(success({ text: "Fixed", toolCalls: [] }));
-	await createAntigravityStream(runFixed, () => "/fake/agy")(fixed, context, { reasoning: "medium" }).result();
-	assert.equal(fixedCalls[0]!.args[fixedCalls[0]!.args.indexOf("--model") + 1], "gemini-4-neon-high");
-	assert.ok(!fixedCalls[0]!.args.includes("--effort"), `expected no --effort for fixed slug, got ${fixedCalls[0]!.args.join(" ")}`);
+test("Antigravity forwards --model and --effort for family slugs and omits --effort for fixed-effort slugs", async () => {
+	const neon = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon")!;
+	const { run: runLow, calls: lowCalls } = fakeStreamRun(success("Low", ["Low"]));
+	await createAntigravityStream(runLow, () => "/fake/agy")(neon, context, { reasoning: "low" }).result();
+	assert.equal(lowCalls[0]!.args[lowCalls[0]!.args.indexOf("--model") + 1], "gemini-4-neon");
+	assert.equal(lowCalls[0]!.args[lowCalls[0]!.args.indexOf("--effort") + 1], "low");
 
-	const { run: runDefault, calls: defaultCalls } = fakeRun(success({ text: "Default", toolCalls: [] }));
-	await createAntigravityStream(runDefault, () => "/fake/agy")(model, context, { reasoning: "medium" }).result();
-	const effortIdx = defaultCalls[0]!.args.indexOf("--effort");
-	assert.notEqual(effortIdx, -1);
-	assert.equal(defaultCalls[0]!.args[effortIdx + 1], "medium");
+	const { run: runXhigh, calls: xhighCalls } = fakeStreamRun(success("XHigh", ["XHigh"]));
+	await createAntigravityStream(runXhigh, () => "/fake/agy")(neon, context, { reasoning: "xhigh" }).result();
+	assert.equal(xhighCalls[0]!.args[xhighCalls[0]!.args.indexOf("--model") + 1], "gemini-4-neon");
+	assert.equal(xhighCalls[0]!.args[xhighCalls[0]!.args.indexOf("--effort") + 1], "xhigh");
 
-	const { run: runXhigh, calls: xhighCalls } = fakeRun(success({ text: "XHigh", toolCalls: [] }));
-	await createAntigravityStream(runXhigh, () => "/fake/agy")(model, context, { reasoning: "xhigh" }).result();
-	const xhighIdx = xhighCalls[0]!.args.indexOf("--effort");
-	assert.notEqual(xhighIdx, -1);
-	assert.equal(xhighCalls[0]!.args[xhighIdx + 1], "xhigh");
-});
+	// Legacy fixed-effort slug still omits --effort for backward compatibility.
+	const legacyFixed = { ...neon, id: "gemini-4-neon-high" };
+	const { run: runLegacy, calls: legacyCalls } = fakeStreamRun(success("Legacy", ["Legacy"]));
+	await createAntigravityStream(runLegacy, () => "/fake/agy")(legacyFixed, context, { reasoning: "low" }).result();
+	assert.equal(legacyCalls[0]!.args[legacyCalls[0]!.args.indexOf("--model") + 1], "gemini-4-neon-high");
+	assert.ok(!legacyCalls[0]!.args.includes("--effort"), `expected no --effort for legacy fixed slug, got ${legacyCalls[0]!.args.join(" ")}`);
 
-test("Antigravity catalog marks effort-suffixed slugs non-reasoning while keeping default configurable", () => {
-	assert.equal(model.id, "default");
-	assert.equal(model.reasoning, true);
-	assert.ok(model.thinkingLevelMap);
-	const fixedModels = ANTIGRAVITY_MODELS.filter((m) => m.id !== "default");
-	assert.ok(fixedModels.length > 0);
-	for (const fixed of fixedModels) {
-		assert.equal(fixed.reasoning, false, `expected ${fixed.id} reasoning=false`);
-		assert.equal(fixed.thinkingLevelMap, undefined, `expected ${fixed.id} to omit thinkingLevelMap`);
-	}
+	// Fixed-effort catalog entry also omits --effort.
+	const gptOss = ANTIGRAVITY_MODELS.find((m) => m.id === "gpt-oss-120b-medium")!;
+	const { run: runFixed, calls: fixedCalls } = fakeStreamRun(success("Fixed", ["Fixed"]));
+	await createAntigravityStream(runFixed, () => "/fake/agy")(gptOss, context, { reasoning: "high" }).result();
+	assert.equal(fixedCalls[0]!.args[fixedCalls[0]!.args.indexOf("--model") + 1], "gpt-oss-120b-medium");
+	assert.ok(!fixedCalls[0]!.args.includes("--effort"));
 });
