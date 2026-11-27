@@ -54,6 +54,14 @@ type SectionBodyInput =
 	| object
 	| ((record: UserSettings | undefined, fileAccessError: string | null) => object | null);
 
+const pendingStandaloneWrites = new Set<Promise<unknown>>();
+
+async function waitForPendingStandaloneWrites() {
+	while (pendingStandaloneWrites.size > 0) {
+		await Promise.all([...pendingStandaloneWrites]);
+	}
+}
+
 // Settings runs on supported browsers that predate Promise.withResolvers.
 function settingsCompletion() {
 	let resolve!: () => void;
@@ -249,17 +257,22 @@ export function SettingsDialogBody({
 			setRecord(canAdopt ? loaded : (authority.record ?? loaded));
 			setFileAccessError(canAdopt ? fileAccessError : (authority.fileAccessError ?? null));
 		};
-		fetch("/api/settings")
-			.then((r) =>
-				r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)),
-			)
-			.then((body: unknown) => {
+		const load = async () => {
+			if (!inheritedWriteOrder) await waitForPendingStandaloneWrites();
+			if (!alive) return;
+			try {
+				const r = await fetch("/api/settings");
+				if (!r.ok) throw new Error(`status ${r.status}`);
+				const body: unknown = await r.json();
 				const loaded = parseSettingsRead(body);
 				applyLoaded(loaded?.record ?? null, loaded?.fileAccessError);
-			})
-			.catch(() => applyLoaded(null));
+			} catch {
+				applyLoaded(null);
+			}
+		};
+		void load();
 		return () => { alive = false; };
-	}, [writeOrder]);
+	}, [inheritedWriteOrder, writeOrder]);
 
 	const refreshCanonical = useCallback(async (authority: SettingsWriteOrder): Promise<boolean> => {
 		try {
@@ -352,9 +365,13 @@ export function SettingsDialogBody({
 				}
 			});
 			authority.queue = result.then(() => {});
+			if (!inheritedWriteOrder && (section === "agent" || section === "compaction")) {
+				pendingStandaloneWrites.add(result);
+				void result.finally(() => pendingStandaloneWrites.delete(result));
+			}
 			return result;
 		},
-		[refreshCanonical, writeOrder],
+		[inheritedWriteOrder, refreshCanonical, writeOrder],
 	);
 
 	async function deletePromptOverride(path: string, remove: () => Promise<boolean>) {
@@ -526,6 +543,9 @@ export function SettingsDialogBody({
 											)
 										}
 										onDeletePromptOverride={deletePromptOverride}
+										onCompactionEdit={(field, edit) =>
+											write("compaction", (current) => edit(current?.compaction), undefined, field)
+										}
 										onCompactionChange={(next: CompactionSettings) =>
 											write("compaction", next)
 										}
