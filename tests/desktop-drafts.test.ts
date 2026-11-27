@@ -36,3 +36,30 @@ test("desktop batches edits, restores separate drafts after restart and flushes 
 	assert.equal(restarted.read("chat:b:question:1"), "Separate answer");
 	assert.equal(restarted.read("home:composer"), "Just typed before quit");
 });
+
+test("cold desktop draft read yields empty string if the user typed before IPC resolves", async () => {
+	const { readDraft, rememberDraft } = await import("../components/saved-draft.ts");
+	const prevWindow = (globalThis as Record<string, unknown>).window;
+	let resolveRead!: (value: string) => void;
+	const written: Array<[string, string]> = [];
+	(globalThis as Record<string, unknown>).window = {
+		lh: {
+			drafts: {
+				read: () => new Promise<string>((resolve) => { resolveRead = resolve; }),
+				write: (k: string, v: string) => { written.push([k, v]); },
+			},
+		},
+	};
+	try {
+		const pending = readDraft("race:key:1");
+		assert.ok(pending instanceof Promise);
+		rememberDraft("race:key:1", "fresh live typing");
+		resolveRead("stale disk draft");
+		assert.equal(await pending, "");
+		assert.equal(readDraft("race:key:1"), "fresh live typing");
+		assert.deepEqual(written, [["race:key:1", "fresh live typing"]]);
+	} finally {
+		if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+		else (globalThis as Record<string, unknown>).window = prevWindow;
+	}
+});
