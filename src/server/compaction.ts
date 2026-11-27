@@ -28,7 +28,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Usage } from "@earendil-works/pi-ai";
+import type { SimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 import {
 	activeCompactionOf,
 	buildCompactionPrompt,
@@ -81,11 +81,11 @@ export function summarizerEngine(engine: PiEngine): PiEngine {
 		level: SUMMARIZER_MAX_THINKING_LEVEL,
 		...(engine.streamFn ? {
 			streamFn: (model, context, options) => {
-				const requested = options?.reasoning;
+				const requested = (options as SimpleStreamOptions | undefined)?.reasoning;
 				const reasoning = requested !== undefined && THINKING_LEVEL_ORDER.indexOf(requested) <= cap
 					? requested
 					: SUMMARIZER_MAX_THINKING_LEVEL;
-				return engine.streamFn(model, context, { ...options, reasoning });
+				return engine.streamFn(model, context, { ...options, reasoning } as SimpleStreamOptions);
 			},
 		} : {}),
 	};

@@ -8,6 +8,7 @@ import {
 	type Models,
 	type MutableModels,
 	type Provider,
+	type SimpleStreamOptions,
 	type StreamFunction,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -185,7 +186,7 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 			// Read the slot preference for every operation, not just engine creation.
 			// Unset adds NOTHING: native defaults/env and explicit caller options survive.
 			const retention = cacheRetention?.();
-			const requestedReasoning = options?.reasoning;
+			const requestedReasoning = (options as SimpleStreamOptions | undefined)?.reasoning;
 			const resolvedLevel = requestedReasoning !== undefined
 				? clampThinkingLevel(requestModel, requestedReasoning)
 				: level;

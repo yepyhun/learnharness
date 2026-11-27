@@ -181,7 +181,7 @@ test("NODE_USE_ENV_PROXY makes fetch open CONNECT on the configured proxy", asyn
 	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", () => resolve()));
 	const address = proxy.address();
 	if (!address || typeof address === "string") throw new Error("proxy port missing");
-	const base: Record<string, string | undefined> = { ...process.env };
+	const base: NodeJS.ProcessEnv = { ...process.env };
 	for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NODE_USE_ENV_PROXY", "NO_PROXY", "no_proxy"]) delete base[key];
 	const configured = { ...base, HTTPS_PROXY: `http://127.0.0.1:${address.port}`, NO_PROXY: "localhost,127.0.0.1,::1" };
 	const childEnv = { ...configured, ...serverProxyEnv(configured) };
