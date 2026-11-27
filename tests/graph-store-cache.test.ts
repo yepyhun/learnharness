@@ -94,25 +94,29 @@ describe("graphStore stat-validated read cache", () => {
 			importedAt: "2026-01-01T00:00:00.000Z",
 			extractions: [
 				{
-					startedAt: "2026-01-01T00:00:01.000Z",
-					model: "test/m",
-					inputTokens: 10,
-					outputTokens: 5,
-					cost: 0.001,
+					startedAt: 1000,
+					at: "2026-01-01T00:00:01.000Z",
+					durationMs: 120,
+					stages: {
+						extractor: { model: "test/m", steps: [] },
+						auditor: { model: "test/m", steps: [] },
+					},
 				},
 			],
 		});
 		const sources1 = graphStore.readSources();
 		sources1[0]?.extractions?.push({
-			startedAt: "2026-01-01T00:00:02.000Z",
-			model: "mutated/m",
-			inputTokens: 99,
-			outputTokens: 99,
-			cost: 9,
+			startedAt: 2000,
+			at: "2026-01-01T00:00:02.000Z",
+			durationMs: 50,
+			stages: {
+				extractor: { model: "mutated/m", steps: [] },
+				auditor: { model: "mutated/m", steps: [] },
+			},
 		});
 		const sources2 = graphStore.readSources();
 		assert.equal(sources2[0]?.extractions?.length, 1);
-		assert.equal(sources2[0]?.extractions?.[0]?.model, "test/m");
+		assert.equal(sources2[0]?.extractions?.[0]?.stages.extractor.model, "test/m");
 
 		graphStore.deleteSources(new Set(["s-iso"]));
 		graphStore.rewriteLedgers({ nodes: [] });

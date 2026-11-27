@@ -54,18 +54,18 @@ describe("chatStore.listChats summary cache", () => {
 
 	it("isolates nested settings objects returned from the summary cache", () => {
 		const chat = chatStore.createChat("Nested isolation");
-		chatStore.saveSettings(chat.id, { model: "openai/gpt-4o", thinking: "low" });
+		chatStore.saveSettings(chat.id, { model: { provider: "openai", id: "gpt-4o" }, thinkingLevel: "low" });
 
 		const first = chatStore.listChats().find((c) => c.id === chat.id);
-		assert.equal(first?.settings?.model, "openai/gpt-4o");
-		if (first?.settings) {
-			first.settings.model = "mutated/model";
-			first.settings.thinking = "high";
+		assert.deepEqual(first?.settings?.model, { provider: "openai", id: "gpt-4o" });
+		if (first?.settings?.model) {
+			first.settings.model.id = "mutated-model";
+			first.settings.thinkingLevel = "high";
 		}
 
 		const second = chatStore.listChats().find((c) => c.id === chat.id);
-		assert.equal(second?.settings?.model, "openai/gpt-4o");
-		assert.equal(second?.settings?.thinking, "low");
+		assert.deepEqual(second?.settings?.model, { provider: "openai", id: "gpt-4o" });
+		assert.equal(second?.settings?.thinkingLevel, "low");
 
 		chatStore.deleteChat(chat.id);
 	});

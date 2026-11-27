@@ -44,18 +44,18 @@ describe("jobStore stat-validated cache", () => {
 			chatId: "c-nested",
 			toolCallId: "tc-nested",
 			input: { topic: "quantum", tags: ["a"] },
-			plugin: { id: "p1", name: "Plugin One", worker: "w1" } as never,
+			plugin: { pluginId: "p1", toolName: "t1", workerId: "w1", requestId: "r1" },
 		});
 
 		const first = jobStore.getJob(job.id);
 		assert.ok(first);
 		(first.input as { topic: string; tags: string[] }).topic = "mutated";
 		(first.input as { topic: string; tags: string[] }).tags.push("corrupted");
-		if (first.plugin) (first.plugin as { id: string }).id = "evil";
+		if (first.plugin) first.plugin.pluginId = "evil";
 
 		const second = jobStore.getJob(job.id);
 		assert.deepEqual(second?.input, { topic: "quantum", tags: ["a"] });
-		assert.equal((second?.plugin as { id: string } | undefined)?.id, "p1");
+		assert.equal(second?.plugin?.pluginId, "p1");
 
 		jobStore.deleteJobsForChat("c-nested");
 	});
