@@ -47,6 +47,11 @@ const RENDER_DPI = 150;
 /** Below this many extracted chars a page is text-poor: a scan, a photo,
  *  or handwriting exported as vector ink. */
 const TEXT_POOR_BELOW = 200;
+/** Safety cap on per-document vision calls so large illustrated textbooks
+ *  cannot trigger hundreds of unexpected vision requests. */
+export const MAX_VISION_PAGES = 40;
+/** Per-page vision request timeout so one hung call cannot stall an import. */
+export const DEFAULT_PAGE_TIMEOUT_MS = 90_000;
 
 export interface TranscribeOptions {
 	engine: PiEngine;
@@ -54,6 +59,10 @@ export interface TranscribeOptions {
 	/** One billed call — the stage's money channel ("provider:id" model). */
 	onUsage?: (usage: Usage, model: string) => void;
 	headless?: HeadlessApi;
+	/** Override the default MAX_VISION_PAGES cap per PDF. */
+	maxVisionPages?: number;
+	/** Override the default per-page vision timeout (ms). */
+	pageTimeoutMs?: number;
 }
 
 /** Pages whose pdfjs text can't stand in for the page itself. */
@@ -75,6 +84,9 @@ async function transcribeOne(
 		],
 		timestamp: Date.now(),
 	}];
+	const timeoutMs = opts.pageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const callSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 	const result: AssistantMessage = await streamOnce(
 		opts.engine,
 		INSTRUCTIONS,
@@ -82,7 +94,7 @@ async function transcribeOne(
 		[],
 		randomUUID(),
 		opts.engine.level,
-		opts.signal,
+		callSignal,
 	);
 	opts.onUsage?.(result.usage, `${result.provider}:${result.model}`);
 	return result.content
@@ -126,18 +138,31 @@ function admitted(engine: PiEngine): PiEngine {
 export async function transcribePdf(pdfPath: string, pages: readonly PdfPage[], needed: readonly number[], opts: TranscribeOptions): Promise<string> {
 	const headless = opts.headless ?? getHeadless();
 	opts.signal?.throwIfAborted();
-	const want = new Set(seesImages(opts.engine) ? needed : []);
+	const rawCap = opts.maxVisionPages ?? MAX_VISION_PAGES;
+	const cap = Number.isFinite(rawCap) ? Math.max(0, Math.floor(rawCap)) : MAX_VISION_PAGES;
+	const allTargets = seesImages(opts.engine) ? needed : [];
+	const cappedTargets = allTargets.slice(0, cap);
+	const skippedVisionCount = Math.max(0, allTargets.length - cappedTargets.length);
+	if (skippedVisionCount > 0) {
+		console.warn(`[notes-transcriber] Capped PDF vision transcription at ${cap} pages (${skippedVisionCount} additional flagged pages kept as extracted text).`);
+	}
+	const want = new Set(cappedTargets);
 	// The first failed page stops its siblings: no spend after a doomed run.
 	const siblings = new AbortController();
 	const signal = opts.signal ? AbortSignal.any([opts.signal, siblings.signal]) : siblings.signal;
 	const pageOpts = { ...opts, engine: admitted(opts.engine), signal };
 	const bodies = pages.map((page) => (page.kind === "text" ? page.markdown : ""));
 	const queue = pages.flatMap((page, i) => (want.has(page.number) ? [i] : []));
+	const session = queue.length > 0 && headless.openPdfRenderSession
+		? await headless.openPdfRenderSession(pdfPath)
+		: null;
 	const transcribePage = async (i: number): Promise<void> => {
 		const page = pages[i]!;
 		const text = bodies[i]!;
 		signal.throwIfAborted();
-		const [rendered] = await headless.renderPdfPages(pdfPath, [page.number], { dpi: RENDER_DPI });
+		const rendered = session
+			? await session.renderPage(page.number, { dpi: RENDER_DPI }, signal)
+			: (await headless.renderPdfPages(pdfPath, [page.number], { dpi: RENDER_DPI }))[0];
 		if (!rendered) return;
 		const image = await processImage(rendered.png, "image/png", { resizeOptions: opts.engine.model.inputLimits?.images?.resize });
 		signal.throwIfAborted();
@@ -147,19 +172,28 @@ export async function transcribePdf(pdfPath: string, pages: readonly PdfPage[], 
 			: `Page ${page.number} of ${pages.length}. No text could be extracted from this page.`;
 		bodies[i] = await transcribeOne(image, context, pageOpts);
 	};
-	await Promise.all(Array.from({ length: Math.min(PAGE_CONCURRENCY, queue.length) }, async () => {
-		for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-			try {
-				await transcribePage(next);
-			} catch (err) {
-				siblings.abort();
-				throw err;
+	try {
+		await Promise.all(Array.from({ length: Math.min(PAGE_CONCURRENCY, queue.length) }, async () => {
+			for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+				try {
+					await transcribePage(next);
+				} catch (err) {
+					siblings.abort();
+					throw err;
+				}
 			}
-		}
-	}));
-	return pages
+		}));
+	} finally {
+		await session?.close();
+	}
+	const joined = pages
 		.flatMap((page, i) => (bodies[i]!.trim() ? [`--- Page ${page.number} ---\n\n${bodies[i]}`] : []))
 		.join("\n\n");
+	if (skippedVisionCount > 0) {
+		const note = `[Note: Vision transcription was capped at ${cap} pages; ${skippedVisionCount} additional visual/math pages were kept as extracted text.]`;
+		return joined ? `${joined}\n\n${note}` : note;
+	}
+	return joined;
 }
 
 /** An image file as Markdown — one vision call. */

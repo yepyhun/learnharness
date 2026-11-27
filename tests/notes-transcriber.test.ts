@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type { PiEngine } from "../src/agent/models.ts";
 import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
-import { needsVision, transcribeImage, transcribePdf, visionPages } from "../src/agent/subagents/notes-transcriber.ts";
+import { MAX_VISION_PAGES, needsVision, transcribeImage, transcribePdf, visionPages } from "../src/agent/subagents/notes-transcriber.ts";
 import type { PdfPage } from "../src/agent/subagents/pdf-markdown.ts";
 import { convertPdf } from "../src/agent/subagents/pdf-ops.ts";
 import { readFileSync } from "node:fs";
@@ -135,6 +135,75 @@ describe("notes transcriber", () => {
 		await assert.rejects(
 			transcribeImage(PNG_1PX, "image/png", { engine: fauxEngine([], ["text"]) }),
 			/does not accept image input/,
+		);
+	});
+
+	it("caps vision pages at maxVisionPages (default MAX_VISION_PAGES = 40) and keeps remaining pages as text", async () => {
+		assert.equal(MAX_VISION_PAGES, 40);
+		const headless = fakeHeadless();
+		const pages = await fixturePages();
+		const text = await transcribePdf(FIXTURE, pages, [1, 2, 3], {
+			engine: fauxEngine([pageEcho, pageEcho]),
+			headless,
+			maxVisionPages: 2,
+		});
+		assert.deepEqual([...headless.rendered].sort(), [1, 2]);
+		assert.match(text, /--- Page 1 ---\n\nTranscribed page 1/);
+		assert.match(text, /--- Page 2 ---\n\nTranscribed page 2/);
+		assert.match(text, /--- Page 3 ---\n\nChemistry page/);
+		assert.match(text, /Vision transcription was capped at 2 pages; 1 additional visual\/math pages were kept as extracted text\./);
+	});
+
+	it("reuses a single openPdfRenderSession across all flagged pages and closes it on completion", async () => {
+		let opens = 0;
+		let closes = 0;
+		const rendered: number[] = [];
+		const headless: HeadlessApi = {
+			...fakeHeadless(),
+			renderPdfPages: async () => { throw new Error("should use openPdfRenderSession instead of reopening per page"); },
+			openPdfRenderSession: async () => {
+				opens++;
+				return {
+					renderPage: async (page) => {
+						rendered.push(page);
+						return { page, png: PNG_1PX };
+					},
+					close: async () => { closes++; },
+				};
+			},
+		};
+		const text = await transcribePdf(FIXTURE, await fixturePages(), [1, 2, 3], {
+			engine: fauxEngine([pageEcho, pageEcho, pageEcho]),
+			headless,
+		});
+		assert.equal(opens, 1);
+		assert.equal(closes, 1);
+		assert.deepEqual([...rendered].sort(), [1, 2, 3]);
+		assert.match(text, /Transcribed page 3/);
+	});
+
+	it("aborts a stalled vision page via per-page timeout", async () => {
+		const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+		const engine: PiEngine = {
+			model: { ...faux.getModel(), input: ["text", "image"] },
+			streamFn: ((_model, _context, options) => ({
+				async *[Symbol.asyncIterator]() {
+					await new Promise((_resolve, reject) => {
+						options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
+					});
+				},
+				result: () => new Promise((_resolve, reject) => {
+					options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
+				}),
+			})) as PiEngine["streamFn"],
+		};
+		await assert.rejects(
+			transcribePdf(FIXTURE, await fixturePages(), [1], {
+				engine,
+				headless: fakeHeadless(),
+				pageTimeoutMs: 40,
+			}),
+			(err: Error) => err.name === "TimeoutError" || err.name === "AbortError" || /aborted|timed out/i.test(err.message),
 		);
 	});
 });

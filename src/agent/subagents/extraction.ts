@@ -1438,7 +1438,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			if (needed.length === 0) return joinPages(input.pages);
 			return await runTranscription(id, input.filePath, (opts) => transcribePdf(pdfPath, input.pages, needed, opts));
 		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
+			await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 		}
 	}
 

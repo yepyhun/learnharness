@@ -73,6 +73,11 @@ export interface RenderedPdfPage {
 	png: Buffer;
 }
 
+export interface PdfRenderSession {
+	renderPage(pageNo: number, opts?: RenderPdfOptions, signal?: AbortSignal): Promise<RenderedPdfPage | null>;
+	close(): Promise<void>;
+}
+
 export interface HeadlessApi {
 	/** True when a browser helper or Chrome is resolvable (cheap, no launch). */
 	available(): boolean;
@@ -84,6 +89,8 @@ export interface HeadlessApi {
 	renderSvg(svg: string, opts?: RenderSvgOptions): Promise<Buffer>;
 	/** Render PDF pages to PNGs natively (pdfjs + Skia) for the pdf-reader. */
 	renderPdfPages(pdfPath: string, pages: number[], opts?: RenderPdfOptions): Promise<RenderedPdfPage[]>;
+	/** Open a PDF once and render multiple pages without re-reading/re-parsing per page. */
+	openPdfRenderSession?(pdfPath: string): Promise<PdfRenderSession>;
 }
 
 /** Test seam — undefined in production. */
@@ -672,6 +679,30 @@ async function renderPdfPages(
 	}
 }
 
+/** Open a PDF document once so multi-page callers (e.g. notes transcription on
+ *  large textbooks) render pages without re-reading/re-parsing the PDF per page. */
+export async function openPdfRenderSession(pdfPath: string): Promise<PdfRenderSession> {
+	const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+	const data = new Uint8Array(await fs.promises.readFile(path.resolve(pdfPath)));
+	const loadingTask = pdfjs.getDocument({ data, standardFontDataUrl: standardFontsDir(), verbosity: 0 });
+	const doc = await loadingTask.promise;
+	return {
+		async renderPage(pageNo: number, opts: RenderPdfOptions = {}, signal?: AbortSignal): Promise<RenderedPdfPage | null> {
+			if (pageNo < 1 || pageNo > doc.numPages) return null;
+			const renderOpts = pdfRenderOptions(opts);
+			const page = await doc.getPage(pageNo);
+			try {
+				return { page: pageNo, png: await paintPdfPage(page, renderOpts, signal) };
+			} finally {
+				page.cleanup();
+			}
+		},
+		async close(): Promise<void> {
+			await loadingTask.destroy().catch(() => {});
+		},
+	};
+}
+
 // ─── the real API ────────────────────────────────────────────────────────────
 
 export const realHeadless: HeadlessApi = {
@@ -686,4 +717,5 @@ export const realHeadless: HeadlessApi = {
 	runDemo,
 	renderSvg,
 	renderPdfPages,
+	openPdfRenderSession,
 };
