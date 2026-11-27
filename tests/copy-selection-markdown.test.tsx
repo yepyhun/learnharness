@@ -381,7 +381,9 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 			assert.equal(listeners.length, 1);
 
 			const p = document.querySelector(".lh-prose p")!;
-			const range = createFakeRange(p.firstChild!, 0, p.lastChild!, (p.lastChild as Text).data.length);
+			const last = p.lastChild!;
+			const endOffset = last.nodeType === 3 ? (last as Text).data.length : last.childNodes.length;
+			const range = createFakeRange(p.firstChild!, 0, last, endOffset);
 			(document as unknown as { getSelection: () => Selection }).getSelection = () =>
 				({ isCollapsed: false, rangeCount: 1, getRangeAt: () => range }) as unknown as Selection;
 
@@ -404,5 +406,20 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 			}
 			Object.defineProperties(globalThis, prev);
 		}
+	});
+
+	it("extracts LaTeX from HTML-only KaTeX nodes via data-tex when no MathML annotation is present", () => {
+		const dom = parseHTML(
+			'<!doctype html><html><body><div class="lh-prose">' +
+			'<p id="p1">Energy <span class="katex" data-tex="E = mc^2"><span class="katex-html">E=mc2</span></span> and</p>' +
+			'<div data-testid="md-math"><span class="katex-display"><span class="katex" data-tex="\\int_0^1 x^2\\,dx"><span class="katex-html">int</span></span></span></div>' +
+			"</div></body></html>",
+		);
+		const { document } = dom;
+		const start = document.getElementById("p1")!.firstChild!;
+		const mathHtml = document.querySelector('[data-testid="md-math"] .katex-html')!.firstChild!;
+		const res = dispatchCopy(document, createFakeRange(start, 0, mathHtml, 3));
+		assert.equal(res.intercepted, true);
+		assert.equal(res.plainText, "Energy $E = mc^2$ and\n\n$$\n\\int_0^1 x^2\\,dx\n$$");
 	});
 });
