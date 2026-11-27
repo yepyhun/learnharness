@@ -53,8 +53,10 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
 }
 
 interface CachedChatSummary {
-	mtimeMs: number;
-	size: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+	size: bigint;
 	summary: ChatSummary;
 }
 
@@ -138,16 +140,22 @@ function listChats(): ChatSummary[] {
 				continue;
 			}
 			seen.add(file);
-			let stat: fs.Stats;
+			let stat: fs.BigIntStats;
 			try {
-				stat = fs.statSync(/* turbopackIgnore: true */ file);
+				stat = fs.statSync(/* turbopackIgnore: true */ file, { bigint: true });
 			} catch {
 				summaryCache.delete(file);
 				continue;
 			}
 			const cached = summaryCache.get(file);
-			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-				summaries.push({ ...cached.summary });
+			if (
+				cached &&
+				cached.mtimeNs === stat.mtimeNs &&
+				cached.ctimeNs === stat.ctimeNs &&
+				cached.ino === stat.ino &&
+				cached.size === stat.size
+			) {
+				summaries.push(structuredClone(cached.summary));
 				continue;
 			}
 			const record = getChat(id);
@@ -160,8 +168,14 @@ function listChats(): ChatSummary[] {
 				summaryCache.delete(file);
 				continue;
 			}
-			summaryCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
-			summaries.push({ ...summary });
+			summaryCache.set(file, {
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+				ino: stat.ino,
+				size: stat.size,
+				summary,
+			});
+			summaries.push(structuredClone(summary));
 		}
 		for (const key of summaryCache.keys()) {
 			if (!seen.has(key)) summaryCache.delete(key);

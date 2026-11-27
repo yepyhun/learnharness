@@ -51,4 +51,22 @@ describe("chatStore.listChats summary cache", () => {
 		fs.unlinkSync(file);
 		assert.equal(chatStore.listChats().length, 0);
 	});
+
+	it("isolates nested settings objects returned from the summary cache", () => {
+		const chat = chatStore.createChat("Nested isolation");
+		chatStore.saveSettings(chat.id, { model: "openai/gpt-4o", thinking: "low" });
+
+		const first = chatStore.listChats().find((c) => c.id === chat.id);
+		assert.equal(first?.settings?.model, "openai/gpt-4o");
+		if (first?.settings) {
+			first.settings.model = "mutated/model";
+			first.settings.thinking = "high";
+		}
+
+		const second = chatStore.listChats().find((c) => c.id === chat.id);
+		assert.equal(second?.settings?.model, "openai/gpt-4o");
+		assert.equal(second?.settings?.thinking, "low");
+
+		chatStore.deleteChat(chat.id);
+	});
 });
