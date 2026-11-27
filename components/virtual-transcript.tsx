@@ -267,7 +267,8 @@ export function VirtualTranscript({ rows, handleRef, children }: {
 			const focused = indexOf(document.activeElement);
 			if (focused !== null) indexes.push(focused);
 			if (selection && !selection.isCollapsed) {
-				const start = indexOf(selection.anchorNode?.parentElement), end = indexOf(selection.focusNode?.parentElement);
+				const elOf = (n: Node | null) => (n ? (n.nodeType === 1 ? (n as Element) : n.parentElement) : null);
+				const start = indexOf(elOf(selection.anchorNode)), end = indexOf(elOf(selection.focusNode));
 				if (start !== null && end !== null) for (let index = Math.min(start, end); index <= Math.max(start, end); index++) indexes.push(index);
 			}
 			setInteractionRows(previous => previous.length === indexes.length && previous.every((index, at) => index === indexes[at]) ? previous : indexes);

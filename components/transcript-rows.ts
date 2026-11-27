@@ -41,9 +41,10 @@ function estimatePart(part: LhViewPart, width: number): number {
 	if (part.type === "text") {
 		const text = part.text ?? "";
 		const columns = Math.max(24, Math.floor((width - 48) / 8));
-		// Line breaks, paragraph spacing and block math matter as well as length.
+		// Line breaks, paragraph spacing, block math, and mermaid diagrams matter as well as length.
 		return text.split("\n").reduce((height, line) => height + Math.max(1, Math.ceil(line.length / columns)) * 24, 0)
-			+ (text.match(/\$\$|\\\[/g)?.length ?? 0) * 24;
+			+ (text.match(/\$\$|\\\[/g)?.length ?? 0) * 24
+			+ (text.match(/(?:^|\n)[ \t]*`{3,}[ \t]*mermaid\b/gi)?.length ?? 0) * 280;
 	}
 	if (part.pluginProblem || part.type === "data-plan-block") return 240;
 	if (part.pluginQuestion || /^tool-(quiz|probe|ask_user_question|explain|recall)$/.test(part.type)) return part.state === "output-available" ? 240 : 0;

@@ -1,19 +1,68 @@
+import katex from "katex";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { mathFromMarkdown } from "mdast-util-math";
 import { math } from "micromark-extension-math";
 import { findSessionTextMatches, readPluginQuestionAnswer, type LhViewPart } from "@/src/core";
 import type { TranscriptRow } from "./transcript-rows";
 
-interface TextNode { type: string; value?: string; alt?: string | null; children?: TextNode[] }
+interface TextNode { type: string; value?: string; alt?: string | null; lang?: string | null; children?: TextNode[] }
+
+function decodeHtmlEntities(text: string): string {
+	return text
+		.replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+		.replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+		.replace(/&quot;/g, '"')
+		.replace(/&#39;|&apos;/g, "'")
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&nbsp;/g, "\u00a0")
+		.replace(/&amp;/g, "&");
+}
+
+/** Extract visible text matching KaTeX's `.katex-html` DOM (which excludes
+ * `.katex-mathml` just like `sessionFindRanges`), so Find neither produces
+ * phantom hits on raw LaTeX commands (`\Delta`) nor misses rendered symbols (`Δ`). */
+function mathVisibleText(latex: string, displayMode: boolean): string {
+	try {
+		const html = katex.renderToString(latex, {
+			displayMode,
+			output: "html",
+			throwOnError: false,
+			strict: false,
+		});
+		const stripped = html
+			.replace(/<(?:svg|style|title|defs|metadata|desc)\b[^>]*>[\s\S]*?<\/(?:svg|style|title|defs|metadata|desc)>/gi, "")
+			.replace(/<[^>]+>/g, "");
+		return decodeHtmlEntities(stripped);
+	} catch {
+		return "";
+	}
+}
 
 /** Text runs, rather than Markdown source: inline formatting and links do
  * not break phrases, block boundaries do, and fenced code keeps whitespace. */
 export function markdownSearchRuns(source: string): string[] {
 	const tree = fromMarkdown(source, { extensions: [math()], mdastExtensions: [mathFromMarkdown()] });
 	const runs: string[] = [];
-	const inline = (node: TextNode): string => node.type === "html" ? "" : node.value ?? node.alt ?? node.children?.map(inline).join("") ?? "";
+	const inline = (node: TextNode): string => {
+		if (node.type === "html") return "";
+		if (node.type === "inlineMath") return node.value ? mathVisibleText(node.value, false) : "";
+		return node.value ?? node.alt ?? node.children?.map(inline).join("") ?? "";
+	};
 	const visit = (node: TextNode) => {
-		if (node.type === "code" || node.type === "math") { if (node.value) runs.push(node.value); return; }
+		if (node.type === "code") {
+			// Mermaid fences render as SVG diagrams, not raw diagram syntax.
+			if ((node.lang ?? "").trim().toLowerCase() === "mermaid") return;
+			if (node.value) runs.push(node.value);
+			return;
+		}
+		if (node.type === "math") {
+			if (node.value) {
+				const text = mathVisibleText(node.value, true).replace(/[\t\n\r\f ]+/g, " ").trim();
+				if (text) runs.push(text);
+			}
+			return;
+		}
 		if (node.type === "paragraph" || node.type === "heading" || node.type === "tableCell") {
 			const text = inline(node).replace(/[\t\n\r\f ]+/g, " ").trim();
 			if (text) runs.push(text);
