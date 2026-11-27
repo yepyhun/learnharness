@@ -31,15 +31,17 @@ function jobFile(id: string): string {
  * readable even when its worker is native. A malformed/missing plugin identity
  * cannot grant plugin-kind jobs permission to fall back in place. */
 interface CachedJob {
-	mtimeMs: number;
-	size: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+	size: bigint;
 	record: JobRecord;
 }
 
 const jobCache = new Map<string, CachedJob>();
 
 function cloneJob(record: JobRecord): JobRecord {
-	return { ...record };
+	return structuredClone(record);
 }
 
 function writeJob(record: JobRecord): void {
@@ -87,20 +89,32 @@ function readJobCached(id: string): JobRecord | null {
 	} catch {
 		return null;
 	}
-	let stat: fs.Stats;
+	let stat: fs.BigIntStats;
 	try {
-		stat = fs.statSync(/* turbopackIgnore: true */ file);
+		stat = fs.statSync(/* turbopackIgnore: true */ file, { bigint: true });
 	} catch {
 		jobCache.delete(file);
 		return null;
 	}
 	const cached = jobCache.get(file);
-	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+	if (
+		cached &&
+		cached.mtimeNs === stat.mtimeNs &&
+		cached.ctimeNs === stat.ctimeNs &&
+		cached.ino === stat.ino &&
+		cached.size === stat.size
+	) {
 		return cached.record;
 	}
 	try {
 		const record = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ file, "utf-8")) as JobRecord;
-		jobCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, record });
+		jobCache.set(file, {
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			ino: stat.ino,
+			size: stat.size,
+			record,
+		});
 		return record;
 	} catch {
 		jobCache.delete(file);

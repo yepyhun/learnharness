@@ -37,4 +37,26 @@ describe("jobStore stat-validated cache", () => {
 		assert.equal(jobStore.deleteJobsForChat("c1"), 1);
 		assert.equal(jobStore.listJobs("c1").length, 0);
 	});
+
+	it("isolates nested input and plugin objects returned from cache", () => {
+		const job = jobStore.createJob({
+			kind: "research",
+			chatId: "c-nested",
+			toolCallId: "tc-nested",
+			input: { topic: "quantum", tags: ["a"] },
+			plugin: { id: "p1", name: "Plugin One", worker: "w1" } as never,
+		});
+
+		const first = jobStore.getJob(job.id);
+		assert.ok(first);
+		(first.input as { topic: string; tags: string[] }).topic = "mutated";
+		(first.input as { topic: string; tags: string[] }).tags.push("corrupted");
+		if (first.plugin) (first.plugin as { id: string }).id = "evil";
+
+		const second = jobStore.getJob(job.id);
+		assert.deepEqual(second?.input, { topic: "quantum", tags: ["a"] });
+		assert.equal((second?.plugin as { id: string } | undefined)?.id, "p1");
+
+		jobStore.deleteJobsForChat("c-nested");
+	});
 });
