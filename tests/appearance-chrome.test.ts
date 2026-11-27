@@ -7,7 +7,7 @@ import { after, beforeEach, it } from "node:test";
 import { BUILTIN_THEMES, DEFAULT_THEME, effectiveColors, resolveTheme, sanitizeThemeFile, THEME_COLOR_KEYS } from "../src/core/themes.ts";
 
 const require = createRequire(import.meta.url);
-const { PRESET_APPEARANCE, COLOR_KEYS, normalizeAppearance, themeSourceFor, serverDataDir, readAppearance, chromeColors } = require("../electron/appearance-chrome.cjs");
+const { PRESET_APPEARANCE, COLOR_KEYS, normalizeAppearance, themeSourceFor, serverDataDir, resolveDesktopPaths, readAppearance, chromeColors } = require("../electron/appearance-chrome.cjs");
 const data = fs.mkdtempSync(path.join(os.tmpdir(), "lh-appearance-chrome-"));
 after(() => fs.rmSync(data, { recursive: true, force: true }));
 beforeEach(() => { fs.rmSync(data, { recursive: true, force: true }); fs.mkdirSync(path.join(data, "themes"), { recursive: true }); });
@@ -69,4 +69,54 @@ it("external desktop development reads the server's directory rather than the sh
 	assert.equal(serverDataDir(base), base.packagedDataDir);
 	assert.equal(serverDataDir({ ...base, devUrl: "http://127.0.0.1:9000" }), "/fixture/repo/data");
 	assert.equal(serverDataDir({ ...base, devUrl: "http://127.0.0.1:9000", env: { LH_DATA_DIR: data } }), data);
+});
+
+it("resolveDesktopPaths normalizes relative and absolute env overrides and falls back cleanly", () => {
+	const userData = path.resolve("/fixture/userData");
+	const resourcesPath = path.resolve("/fixture/resources");
+	const baseDir = path.resolve("/fixture/repo/electron");
+	const localEntry = path.join(baseDir, "..", ".next", "standalone", "server.js");
+	const packagedEntry = path.join(resourcesPath, "server", "standalone", "server.js");
+
+	// Default fallbacks when env overrides are absent and no local build exists.
+	assert.deepEqual(
+		resolveDesktopPaths({}, userData, resourcesPath, baseDir, () => false),
+		{
+			dataDir: path.join(userData, "data"),
+			authFile: path.join(userData, "auth.json"),
+			serverEntry: packagedEntry,
+		},
+	);
+
+	// Local standalone build takes precedence over packaged resources when present.
+	assert.equal(
+		resolveDesktopPaths({}, userData, resourcesPath, baseDir, (p: string) => p === localEntry).serverEntry,
+		localEntry,
+	);
+
+	// Relative env overrides resolve to absolute paths independent of child cwd.
+	const relData = path.join("custom", "data-dir");
+	const relAuth = path.join("custom", "auth.json");
+	const relEntry = path.join("custom", "standalone", "server.js");
+	const expectedEntry = path.resolve(relEntry);
+	assert.deepEqual(
+		resolveDesktopPaths(
+			{ LH_DATA_DIR: relData, LH_AUTH_FILE: relAuth, LH_SERVER_ENTRY: relEntry },
+			userData,
+			resourcesPath,
+			baseDir,
+			(p: string) => p === expectedEntry,
+		),
+		{
+			dataDir: path.resolve(relData),
+			authFile: path.resolve(relAuth),
+			serverEntry: expectedEntry,
+		},
+	);
+
+	// Non-existent LH_SERVER_ENTRY falls back to local/packaged server entry.
+	assert.equal(
+		resolveDesktopPaths({ LH_SERVER_ENTRY: relEntry }, userData, resourcesPath, baseDir, () => false).serverEntry,
+		packagedEntry,
+	);
 });

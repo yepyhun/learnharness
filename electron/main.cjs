@@ -53,12 +53,11 @@ const PRODUCT_NAME = "LearnHarness";
 // Must run before the LH_DEV_URL suffix below — dev becomes
 // "LearnHarness-dev".
 app.setName(PRODUCT_NAME);
-const AUTH_FILE = () => path.join(app.getPath("userData"), "auth.json");
-const DATA_DIR = () => path.join(app.getPath("userData"), "data");
-
 // Resolve the saved palette before window creation; renderer reports keep
 // it current after live saves. This helper needs no compiled server bundle.
-const { normalizeAppearance, themeSourceFor, serverDataDir, readAppearance, chromeColors } = require("./appearance-chrome.cjs");
+const { normalizeAppearance, themeSourceFor, serverDataDir, resolveDesktopPaths, readAppearance, chromeColors } = require("./appearance-chrome.cjs");
+const AUTH_FILE = () => resolveDesktopPaths(process.env, app.getPath("userData"), process.resourcesPath, __dirname).authFile;
+const DATA_DIR = () => resolveDesktopPaths(process.env, app.getPath("userData"), process.resourcesPath, __dirname).dataDir;
 let appearance = normalizeAppearance(null);
 
 function applyChrome(win) {
@@ -72,9 +71,7 @@ function applyChrome(win) {
  *  In dev LH_DEV_URL short-circuits everything: no spawn, no packaging —
  *  the window points at the running `next dev` server (full HMR). */
 function serverEntry() {
-	// extraResources ships the whole .next payload under server/standalone/
-	// (copied from .next with an explicit filter — see electron-builder.yml).
-	return path.join(process.resourcesPath, "server", "standalone", "server.js");
+	return resolveDesktopPaths(process.env, app.getPath("userData"), process.resourcesPath, __dirname).serverEntry;
 }
 
 // ─── Single instance: two instances would fight over the data dir ─────────
@@ -271,8 +268,9 @@ function logSync(line) {
 
 function startServer(port) {
 	return new Promise((resolve, reject) => {
+		const nodeBin = process.env.NODE_BIN || process.execPath;
 		const child = spawn(
-			process.execPath,
+			nodeBin,
 			// macOS: Next's native title setter otherwise checks this Node-mode
 			// process in as a foreground app. Windows: Node trusts only its
 			// bundled roots by default; also trust the Windows certificate

@@ -41,6 +41,22 @@ function serverDataDir({ devUrl, env, packagedDataDir, repoRoot }) {
 	return env.LH_DATA_DIR ? path.resolve(env.LH_DATA_DIR) : path.join(repoRoot, "data");
 }
 
+/** Resolve desktop data/auth/server paths with env overrides normalized via
+ * path.resolve() so child processes spawned with another cwd never drift. */
+function resolveDesktopPaths(env, userData, resourcesPath, baseDir, exists = fs.existsSync) {
+	const dataDir = env?.LH_DATA_DIR ? path.resolve(env.LH_DATA_DIR) : path.join(userData, "data");
+	const authFile = env?.LH_AUTH_FILE ? path.resolve(env.LH_AUTH_FILE) : path.join(userData, "auth.json");
+	const envEntry = env?.LH_SERVER_ENTRY ? path.resolve(env.LH_SERVER_ENTRY) : null;
+	let serverEntry;
+	if (envEntry && exists(envEntry)) {
+		serverEntry = envEntry;
+	} else {
+		const local = path.join(baseDir, "..", ".next", "standalone", "server.js");
+		serverEntry = exists(local) ? local : path.join(resourcesPath, "server", "standalone", "server.js");
+	}
+	return { dataDir, authFile, serverEntry };
+}
+
 function readAppearance(dataDir) {
 	let a;
 	try { a = JSON.parse(fs.readFileSync(path.join(dataDir, "settings.json"), "utf8"))?.appearance; }
@@ -79,4 +95,4 @@ function chromeColors(appearance) {
 	return { color, symbolColor: contrast("#e5e5e5") > contrast("#1a1a1a") ? "#e5e5e5" : "#1a1a1a" };
 }
 
-module.exports = { PRESET_APPEARANCE, COLOR_KEYS, normalizeAppearance, themeSourceFor, serverDataDir, readAppearance, chromeColors };
+module.exports = { PRESET_APPEARANCE, COLOR_KEYS, normalizeAppearance, themeSourceFor, serverDataDir, resolveDesktopPaths, readAppearance, chromeColors };
