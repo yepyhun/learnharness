@@ -145,7 +145,7 @@ if (process.argv.includes("--browser-service")) {
 			}
 		});
 		main().catch((error) => {
-			log(`startup failed: ${error?.stack ?? error}`);
+			logSync(`startup failed: ${error?.stack ?? error}`);
 			killServer();
 			app.exit(1);
 		});
@@ -172,7 +172,7 @@ const trustedAppWindows = new Set();
 // anything main-side is recoverable by logging it. Log-and-continue.
 process.on("uncaughtException", (err) => {
 	try {
-		log(`uncaught: ${err?.stack ?? err}`);
+		logSync(`uncaught: ${err?.stack ?? err}`);
 	} catch {
 		/* nothing left to write to */
 	}
@@ -199,6 +199,38 @@ function freePort() {
  *  effect on the next model call — no restart. Real environment variables
  *  still win over the file inside the child (its documented rule). */
 
+let logStream = null;
+let logFilePath = null;
+
+function getLogStream() {
+	try {
+		const file = path.join(app.getPath("userData"), "logs", "main.log");
+		if (logStream && logFilePath === file && !logStream.destroyed) return logStream;
+		logStream?.end();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		logFilePath = file;
+		const stream = fs.createWriteStream(file, { flags: "a" });
+		stream.on("error", () => {
+			if (logStream === stream) logStream = null;
+		});
+		logStream = stream;
+		return stream;
+	} catch {
+		return null;
+	}
+}
+
+function closeLogStream() {
+	if (!logStream) return;
+	const stream = logStream;
+	logStream = null;
+	try {
+		stream.end();
+	} catch {
+		/* best effort */
+	}
+}
+
 function log(line) {
 	const stamp = new Date().toISOString();
 	// The stdout write is guarded (EPIPE hardening, 2026-10-10): a packaged
@@ -212,6 +244,22 @@ function log(line) {
 	}
 	// Belt and braces: also append to userData/logs so a misbehaving child
 	// can be diagnosed after the window is gone. Best effort only.
+	try {
+		getLogStream()?.write(`[${stamp}] ${line}\n`);
+	} catch {
+		/* best effort */
+	}
+}
+
+/** Synchronous durable log for crash / fatal / pre-exit paths where the
+ *  process may terminate before an async WriteStream buffer flushes. */
+function logSync(line) {
+	const stamp = new Date().toISOString();
+	try {
+		console.log(`[lh ${stamp}] ${line}`);
+	} catch {
+		/* stdout gone — userData/logs/main.log still carries it */
+	}
 	try {
 		const dir = path.join(app.getPath("userData"), "logs");
 		fs.mkdirSync(dir, { recursive: true });
@@ -281,12 +329,12 @@ function startServer(port) {
 		child.stderr?.on("data", fwd);
 		child.on("error", (err) => {
 			serverSpawnErrors.set(child, err);
-			log(`server spawn error: ${err?.message ?? err}`);
+			logSync(`server spawn error: ${err?.message ?? err}`);
 			cleanupChild();
 		});
 		child.on("exit", (code, signal) => {
 			serverExits.set(child, { code, signal });
-			log(`server exited (code=${code} signal=${signal})`);
+			logSync(`server exited (code=${code} signal=${signal})`);
 			cleanupChild();
 		});
 		resolve(child);
@@ -296,6 +344,8 @@ function startServer(port) {
 /** No "ready" event exists — poll until the server answers (docs-confirmed). */
 function waitUntilUp(url, tries = 150, options = {}) {
 	const { signal, child } = options ?? {};
+	const deadline = Date.now() + Math.max(0, tries) * 200;
+	let delay = 25;
 	return new Promise((resolve, reject) => {
 		let settled = false;
 		let timer = null;
@@ -360,7 +410,7 @@ function waitUntilUp(url, tries = 150, options = {}) {
 		child?.once?.("exit", onChildExit);
 		child?.once?.("error", onChildError);
 
-		const attempt = (n) => {
+		const attempt = () => {
 			if (settled) return;
 			let req;
 			try {
@@ -382,20 +432,27 @@ function waitUntilUp(url, tries = 150, options = {}) {
 			req.on("error", () => {
 				if (activeReq === req) activeReq = null;
 				if (settled) return;
-				if (n <= 0) fail(new Error(`server never answered on ${url}`));
-				else timer = setTimeout(() => {
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) {
+					fail(new Error(`server never answered on ${url}`));
+					return;
+				}
+				const wait = Math.min(delay, remaining);
+				delay = Math.min(delay * 2, 100);
+				timer = setTimeout(() => {
 					timer = null;
-					attempt(n - 1);
-				}, 200);
+					attempt();
+				}, wait);
 			});
 		};
-		attempt(tries);
+		attempt();
 	});
 }
 
 function killServer() {
 	chatgpt?.close();
 	subscriptions?.close();
+	closeLogStream();
 	if (!serverProcess) return;
 	const child = serverProcess;
 	serverProcess = null;
@@ -855,7 +912,6 @@ async function main() {
 				for (const win of BrowserWindow.getAllWindows()) win.webContents.send("lh:subscriptions:changed");
 			},
 		});
-		await subscriptions.ready;
 		log(`starting server: ${serverEntry()}`);
 		log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
 		const startup = new AbortController();
@@ -863,12 +919,15 @@ async function main() {
 		app.once("before-quit", cancelStartup);
 		try {
 			const child = await startServer(new URL(url).port);
-			await waitUntilUp(url, 150, { signal: startup.signal, child });
+			await Promise.all([
+				waitUntilUp(url, 150, { signal: startup.signal, child }),
+				subscriptions.ready,
+			]);
 			if (startup.signal.aborted) return;
 			log(`server up: ${url}`);
 		} catch (error) {
 			if (!startup.signal.aborted) {
-				log(`packaged server startup failed: ${error?.message ?? error}`);
+				logSync(`packaged server startup failed: ${error?.message ?? error}`);
 				killServer();
 				app.exit(1);
 			}
@@ -888,7 +947,8 @@ async function main() {
 			log(`dev server ready: ${devUrl}`);
 		} catch (error) {
 			if (!startup.signal.aborted) {
-				log(`dev server startup failed: ${error?.message ?? error}`);
+				logSync(`dev server startup failed: ${error?.message ?? error}`);
+				closeLogStream();
 				app.exit(1);
 			}
 			return;

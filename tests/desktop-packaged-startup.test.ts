@@ -34,6 +34,8 @@ type BootOptions = {
 	port?: number;
 	netError?: Error;
 	onSpawn?: (child: FakeChild, port: string) => void;
+	onAppendFileSync?: (file: string, data: string) => void;
+	onCreateWriteStream?: (file: string) => { write: (chunk: string) => void; end: () => void; on: () => void; destroyed: boolean };
 };
 
 function bootPackaged(options: BootOptions = {}) {
@@ -136,7 +138,14 @@ function bootPackaged(options: BootOptions = {}) {
 		require: (id: string) => {
 			if (id === "electron") return electron;
 			if (id === "electron-updater") throw new Error("not installed in unit fixture");
-			if (id === "node:fs") return { existsSync: () => false, mkdirSync() {}, appendFileSync() {} };
+			if (id === "node:fs") {
+				return {
+					existsSync: () => false,
+					mkdirSync() {},
+					appendFileSync(file: string, data: string) { options.onAppendFileSync?.(file, data); },
+					...(options.onCreateWriteStream ? { createWriteStream: options.onCreateWriteStream } : {}),
+				};
+			}
 			if (id === "node:net" && netOverride) return netOverride;
 			if (id === "node:child_process") {
 				return {
@@ -388,5 +397,38 @@ describe("packaged Electron startup reliability", () => {
 				f.cleanupTimers();
 			}
 		});
+	});
+
+	it("writes fatal startup diagnostics synchronously via appendFileSync and closes logStream on before-quit (#868)", async () => {
+		const syncLines: string[] = [];
+		const streamWrites: string[] = [];
+		let streamEnded = 0;
+		const f = bootPackaged({
+			onSpawn(child) {
+				queueMicrotask(() => {
+					child.exitCode = 1;
+					child.emit("exit", 1, null);
+				});
+			},
+			onAppendFileSync(_file, data) {
+				syncLines.push(data);
+			},
+			onCreateWriteStream() {
+				return {
+					destroyed: false,
+					write(chunk: string) { streamWrites.push(chunk); },
+					end() { streamEnded++; },
+					on() {},
+				};
+			},
+		});
+		try {
+			await f.done;
+			assert.ok(streamWrites.length > 0, "non-fatal boot logs should use async stream");
+			assert.ok(syncLines.some(line => /packaged server startup failed:.*code=1/.test(line)), "fatal exit must flush via appendFileSync");
+			assert.ok(streamEnded >= 1, "killServer/before-quit must end logStream");
+		} finally {
+			f.cleanupTimers();
+		}
 	});
 });
