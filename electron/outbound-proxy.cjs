@@ -21,12 +21,13 @@ function serverProxyEnv(env) {
 	return { NODE_USE_ENV_PROXY: "1" };
 }
 
-/** First HTTP proxy in a Chromium resolveProxy result. SOCKS is left out. */
+/** First HTTP(S) proxy in a Chromium resolveProxy result. SOCKS is left out. */
 function proxyUrlFromResolution(resolved) {
 	if (typeof resolved !== "string") return "";
-	const match = resolved.match(/(?:^|[;\s])(?:PROXY|HTTPS)\s+([^\s;]+)/i);
+	const match = resolved.match(/(?:^|[;\s])(PROXY|HTTPS)\s+([^\s;]+)/i);
 	if (!match) return "";
-	return match[1].includes("://") ? match[1] : `http://${match[1]}`;
+	const scheme = match[1].toUpperCase() === "HTTPS" ? "https" : "http";
+	return match[2].includes("://") ? match[2] : `${scheme}://${match[2]}`;
 }
 
 function loopback(input) {
@@ -77,7 +78,7 @@ async function prepareOutboundProxy(session, env = process.env) {
 		resolved = "";
 	}
 	const systemProxy = proxyUrlFromResolution(resolved);
-	const envProxy = proxyFromEnv(env);
+	const envProxy = env.NODE_USE_ENV_PROXY === "0" ? "" : proxyFromEnv(env);
 	if (envProxy && !systemProxy && typeof session.setProxy === "function") {
 		try {
 			await session.setProxy({ proxyRules: envProxy, proxyBypassRules: bypassRules(env) });

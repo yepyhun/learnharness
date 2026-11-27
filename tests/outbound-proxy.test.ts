@@ -32,7 +32,7 @@ test("Chromium proxy resolution becomes an HTTP proxy URL", () => {
 	assert.equal(proxyUrlFromResolution("PROXY 127.0.0.1:10808"), "http://127.0.0.1:10808");
 	assert.equal(proxyUrlFromResolution("PROXY 127.0.0.1:10808; DIRECT"), "http://127.0.0.1:10808");
 	assert.equal(proxyUrlFromResolution("SOCKS 127.0.0.1:1080"), "");
-	assert.equal(proxyUrlFromResolution("HTTPS proxy.example:443"), "http://proxy.example:443");
+	assert.equal(proxyUrlFromResolution("HTTPS proxy.example:443"), "https://proxy.example:443");
 });
 
 test("a system proxy is copied onto the child only when the environment has none", () => {
@@ -102,6 +102,37 @@ test("an env proxy is applied when Chromium is direct", async () => {
 		});
 		await globalThis.fetch("https://api.x.ai/v1/models");
 		assert.equal(seen.at(-1)?.op, "session");
+	} finally {
+		globalThis.fetch = previous;
+		delete globals[installedFlag];
+	}
+});
+
+test("NODE_USE_ENV_PROXY=0 disables env proxy setup and fetch wrapping", async () => {
+	const previous = globalThis.fetch;
+	delete globals[installedFlag];
+	const seen: Array<Record<string, unknown>> = [];
+	const session = {
+		async resolveProxy() { return "DIRECT"; },
+		async setProxy(config: unknown) { seen.push({ op: "setProxy", config }); },
+		async fetch(input: unknown, init: unknown) { seen.push({ op: "session", input, init }); return new Response("ok"); },
+	};
+	const baseFetch = (async (input: unknown) => {
+		seen.push({ op: "node", input });
+		return new Response("node");
+	}) as typeof fetch;
+	globalThis.fetch = baseFetch;
+	try {
+		const child = await prepareOutboundProxy(session, {
+			HTTPS_PROXY: "http://127.0.0.1:10808",
+			NODE_USE_ENV_PROXY: "0",
+		});
+		assert.deepEqual(child, {});
+		assert.equal(seen.some((entry) => entry.op === "setProxy"), false);
+		assert.equal(globalThis.fetch, baseFetch);
+		assert.equal(globals[installedFlag], undefined);
+		await globalThis.fetch("https://api.x.ai/v1/models");
+		assert.deepEqual(seen, [{ op: "node", input: "https://api.x.ai/v1/models" }]);
 	} finally {
 		globalThis.fetch = previous;
 		delete globals[installedFlag];
