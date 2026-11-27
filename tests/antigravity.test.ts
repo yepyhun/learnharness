@@ -9,11 +9,15 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { getAntigravityBinary } from "../src/agent/antigravity/binary.ts";
+import { antigravitySessionConfig, computeUsageDelta, disposeAllAntigravitySessions } from "../src/agent/antigravity/live-processes.ts";
 import { createAntigravityStream, parseToolCalls, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
 import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
+import { streamSideAnswer } from "../src/agent/side-chat.ts";
+import { createWorkerRequestScope } from "../src/agent/worker-request-admission.ts";
 import { sanitizeUserSettings } from "../src/core/settings.ts";
 import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
 import { toModelDto, validateModelsSettings } from "../src/server/model-catalog.ts";
+import { createPluginInference } from "../src/server/plugin-inference.ts";
 import { callCost } from "../src/server/pricing.ts";
 import { SETTINGS_SECTIONS } from "../src/server/settings-body.ts";
 
@@ -90,9 +94,9 @@ test("Antigravity emits admitted harness tools in single pass without --json-sch
 	assert.equal(result.stopReason, "toolUse");
 	assert.deepEqual(result.content.map((b) => b.type), ["text", "toolCall"]);
 	assert.equal(result.content[0]?.type === "text" ? result.content[0].text : "", "Try this");
-	assert.equal(result.usage.input, 70);
+	assert.equal(result.usage.input, 100);
 	assert.equal(result.usage.cacheRead, 30);
-	assert.equal(result.usage.totalTokens, 120);
+	assert.equal(result.usage.totalTokens, 150);
 	assert.equal(events.at(-1)?.type, "done");
 	assert.equal(calls[0]!.settings.useG1Credits, false);
 	assert.ok(calls[0]!.prompt.includes("Teach carefully"));
@@ -326,4 +330,602 @@ test("Antigravity forwards --model and --effort for family slugs and omits --eff
 	await createAntigravityStream(runFixed, () => "/fake/agy")(gptOss, context, { reasoning: "high" }).result();
 	assert.equal(fixedCalls[0]!.args[fixedCalls[0]!.args.indexOf("--model") + 1], "gpt-oss-120b-medium");
 	assert.ok(!fixedCalls[0]!.args.includes("--effort"));
+});
+
+interface PersistentTurnScript {
+	conversationId?: string;
+	events?: Record<string, unknown>[];
+	exitCode?: number;
+	exitAfter?: boolean;
+	hang?: boolean;
+}
+
+interface PersistentSpawnRecord {
+	args: string[];
+	cwd: string;
+	settings: Record<string, unknown>;
+	prompts: string[];
+	closed: boolean;
+	closePromise: Promise<void>;
+	kill: () => void;
+}
+
+function fakePersistentRun(spawnsSpec: PersistentTurnScript[][]) {
+	const spawns: PersistentSpawnRecord[] = [];
+	let spawnIdx = 0;
+	const run: RunAntigravity = (_binary, args, options) => {
+		const turns = spawnsSpec[spawnIdx++] ?? [];
+		let resolveClose!: () => void;
+		const closePromise = new Promise<void>((r) => { resolveClose = r; });
+		const record: PersistentSpawnRecord = {
+			args,
+			cwd: options.cwd,
+			settings: JSON.parse(args[args.indexOf("--settings") + 1]!),
+			prompts: [],
+			closed: false,
+			closePromise,
+			kill: () => {},
+		};
+		spawns.push(record);
+		const script = `
+			const turns = ${JSON.stringify(turns)};
+			let turnIdx = 0;
+			let buf = "";
+			process.stdin.setEncoding("utf8");
+			const runTurn = async () => {
+				const turn = turns[turnIdx++];
+				if (!turn) { process.exit(1); return; }
+				if (turn.conversationId) {
+					process.stdout.write(JSON.stringify({ event: "init", conversation_id: turn.conversationId }) + "\\n");
+				}
+				if (turn.hang) {
+					setInterval(() => {}, 1000);
+					return;
+				}
+				for (const ev of (turn.events ?? [])) {
+					process.stdout.write(JSON.stringify(ev) + "\\n");
+				}
+				if (turn.exitCode !== undefined) {
+					process.exit(turn.exitCode);
+				}
+				if (turn.exitAfter) {
+					process.exit(0);
+				}
+			};
+			process.stdin.on("data", (chunk) => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) !== -1) {
+					const line = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (line) void runTurn();
+				}
+			});
+			process.stdin.on("end", () => { process.exit(0); });
+		`;
+		const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
+		record.kill = () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } };
+		child.once("close", () => { record.closed = true; resolveClose(); });
+		const capturePrompt = (chunk: unknown) => {
+			if (typeof chunk === "string") {
+				for (const line of chunk.split("\n")) {
+					const t = line.trim();
+					if (!t) continue;
+					try {
+						const parsed = JSON.parse(t) as { message?: { content?: string } };
+						record.prompts.push(parsed.message?.content ?? t);
+					} catch {
+						record.prompts.push(t);
+					}
+				}
+			}
+		};
+		const origWrite = child.stdin.write.bind(child.stdin);
+		child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+			capturePrompt(chunk);
+			return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+		}) as typeof child.stdin.write;
+		const origEnd = child.stdin.end.bind(child.stdin);
+		child.stdin.end = ((chunk?: unknown, ...rest: unknown[]) => {
+			capturePrompt(chunk);
+			return (origEnd as (...a: unknown[]) => unknown)(chunk, ...rest);
+		}) as typeof child.stdin.end;
+		return child;
+	};
+	return { run, spawns };
+}
+
+function turnEvents(response: string, usage: { input_tokens: number; output_tokens: number; cache_read_tokens: number }, opts?: { deltas?: string[]; thoughts?: string[]; conversationId?: string }) {
+	const events: Record<string, unknown>[] = [];
+	for (const thought_delta of opts?.thoughts ?? []) {
+		events.push({ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta } });
+	}
+	for (const text_delta of opts?.deltas ?? [response]) {
+		events.push({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta } });
+	}
+	events.push({
+		event: "result",
+		result: {
+			status: "SUCCESS",
+			response,
+			usage,
+			...(opts?.conversationId ? { conversation_id: opts.conversationId } : {}),
+		},
+	});
+	return events;
+}
+
+test("Antigravity reuses persistent live process across turns, computes cumulative usage deltas, and keeps tool parsing on Turn 2+", async (t) => {
+	const rawToolReply = 'Next step\n<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"3+3?"}}]\n</lh_tool_calls>';
+	const { run, spawns } = fakePersistentRun([
+		[
+			{
+				conversationId: "conv-live-1",
+				events: turnEvents("First answer", { input_tokens: 1000, output_tokens: 20, cache_read_tokens: 0 }, { conversationId: "conv-live-1" }),
+			},
+			{
+				events: turnEvents(rawToolReply, { input_tokens: 1200, output_tokens: 35, cache_read_tokens: 900 }, { conversationId: "conv-live-1" }),
+			},
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+
+	const m1 = await streamFn(model, context, { sessionId: "sess-reuse-1", reasoning: "low" }).result();
+	assert.equal(m1.stopReason, "stop");
+	assert.deepEqual({ input: m1.usage.input, output: m1.usage.output, cacheRead: m1.usage.cacheRead, totalTokens: m1.usage.totalTokens }, {
+		input: 1000, output: 20, cacheRead: 0, totalTokens: 1020,
+	});
+	assert.equal(spawns.length, 1);
+	assert.equal(spawns[0]!.closed, false, "persistent process must stay alive after Turn 1");
+
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			m1,
+			{ role: "user", content: "Give me a quiz", timestamp: 1 },
+		],
+	});
+	const m2 = await streamFn(model, ctx2, { sessionId: "sess-reuse-1", reasoning: "low" }).result();
+	assert.equal(spawns.length, 1, "Turn 2 must reuse the live process without respawning");
+	assert.equal(spawns[0]!.prompts.length, 2);
+	assert.ok(!spawns[0]!.prompts[1]!.includes("Teach carefully"), "Turn 2 delta must not replay system prompt");
+	assert.ok(spawns[0]!.prompts[1]!.includes("Give me a quiz"));
+	assert.equal(m2.stopReason, "toolUse", "Turn 2 must parse <lh_tool_calls> using getCurrentTools(context.messages)");
+	assert.deepEqual(m2.content.map((b) => b.type), ["text", "toolCall"]);
+	assert.deepEqual({ input: m2.usage.input, output: m2.usage.output, cacheRead: m2.usage.cacheRead, totalTokens: m2.usage.totalTokens }, {
+		input: 200, output: 15, cacheRead: 900, totalTokens: 1115,
+	});
+});
+
+test("Antigravity falls back to --resume when live process exits while parked and keeps cumulative usage deltas", async (t) => {
+	const { run, spawns } = fakePersistentRun([
+		[
+			{
+				conversationId: "conv-resume-1",
+				events: turnEvents("Turn 1 ok", { input_tokens: 1000, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-resume-1" }),
+				exitAfter: true,
+			},
+		],
+		[
+			{
+				conversationId: "conv-resume-1",
+				events: turnEvents("Turn 2 resumed", { input_tokens: 1300, output_tokens: 25, cache_read_tokens: 950 }, { conversationId: "conv-resume-1" }),
+			},
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+
+	const m1 = await streamFn(model, context, { sessionId: "sess-resume-1" }).result();
+	assert.equal(m1.stopReason, "stop");
+	await spawns[0]!.closePromise;
+
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			m1,
+			{ role: "user", content: "Continue please", timestamp: 1 },
+		],
+	});
+	const m2 = await streamFn(model, ctx2, { sessionId: "sess-resume-1" }).result();
+	assert.equal(m2.stopReason, "stop");
+	assert.equal(spawns.length, 2);
+	const resumeIdx = spawns[1]!.args.indexOf("--resume");
+	assert.ok(resumeIdx !== -1 && spawns[1]!.args[resumeIdx + 1] === "conv-resume-1", "Tier 2 must spawn with --resume <conversationId>");
+	assert.equal(spawns[1]!.cwd, spawns[0]!.cwd, "Tier 2 --resume must reuse the same cwd");
+	assert.deepEqual({ input: m2.usage.input, output: m2.usage.output, cacheRead: m2.usage.cacheRead, totalTokens: m2.usage.totalTokens }, {
+		input: 300, output: 15, cacheRead: 950, totalTokens: 1265,
+	});
+});
+
+test("WorkerRequestStream cleans up parked Antigravity process on scope.close() for both 1-turn stop and 2-turn toolUse->stop", async (t) => {
+	// 1-turn stop
+	const oneTurn = fakePersistentRun([
+		[{ conversationId: "conv-w1", events: turnEvents("Done", { input_tokens: 50, output_tokens: 5, cache_read_tokens: 0 }, { conversationId: "conv-w1" }) }],
+	]);
+	t.after(() => { for (const s of oneTurn.spawns) s.kill(); });
+	const scope1 = createWorkerRequestScope(createAntigravityStream(oneTurn.run, () => "/fake/agy"));
+	const r1 = await scope1.streamFn(model, context, { sessionId: "worker-stop-1" }).result();
+	assert.equal(r1.stopReason, "stop");
+	assert.equal(oneTurn.spawns[0]!.closed, false, "process should stay parked until worker scope closes");
+	scope1.close();
+	await oneTurn.spawns[0]!.closePromise;
+	// Allow brief async rm(cwd) after close
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(oneTurn.spawns[0]!.cwd), false, "1-turn worker scope.close() must remove cwd");
+
+	// 2-turn toolUse -> stop
+	const toolReply = 'Calling\n<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"1+1?"}}]\n</lh_tool_calls>';
+	const twoTurn = fakePersistentRun([
+		[
+			{ conversationId: "conv-w2", events: turnEvents(toolReply, { input_tokens: 50, output_tokens: 5, cache_read_tokens: 0 }, { conversationId: "conv-w2" }) },
+			{ events: turnEvents("All done", { input_tokens: 80, output_tokens: 10, cache_read_tokens: 40 }, { conversationId: "conv-w2" }) },
+		],
+	]);
+	t.after(() => { for (const s of twoTurn.spawns) s.kill(); });
+	const scope2 = createWorkerRequestScope(createAntigravityStream(twoTurn.run, () => "/fake/agy"));
+	const t1 = await scope2.streamFn(model, context, { sessionId: "worker-tool-2" }).result();
+	assert.equal(t1.stopReason, "toolUse");
+	assert.equal(twoTurn.spawns.length, 1);
+	assert.equal(twoTurn.spawns[0]!.closed, false);
+	const toolCallId = t1.content.find((b) => b.type === "toolCall")!.id;
+	const ctxAfterTool = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			t1,
+			{ role: "toolResult", toolCallId, toolName: "quiz", content: [{ type: "text", text: "2" }], isError: false, timestamp: 1 },
+		],
+	});
+	const t2 = await scope2.streamFn(model, ctxAfterTool, { sessionId: "worker-tool-2" }).result();
+	assert.equal(t2.stopReason, "stop");
+	assert.equal(twoTurn.spawns.length, 1, "2nd worker turn must reuse the live process");
+	scope2.close();
+	await twoTurn.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(twoTurn.spawns[0]!.cwd), false, "2-turn worker scope.close() must remove cwd");
+});
+
+test("Antigravity fallback: 0-delta retries once on Cold with 1 start event; thought_delta, parseResponse, or abort do 0 fallback and dispose session", async (t) => {
+	// 0-delta crash -> fallback once to Cold with exactly 1 start event
+	const fallbackCase = fakePersistentRun([
+		[
+			{ conversationId: "conv-fb", events: turnEvents("Turn 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-fb" }) },
+			{ exitCode: 1 },
+		],
+		[
+			{ conversationId: "conv-fb-cold", events: turnEvents("Recovered cold", { input_tokens: 150, output_tokens: 12, cache_read_tokens: 0 }, { conversationId: "conv-fb-cold" }) },
+		],
+	]);
+	t.after(() => { for (const s of fallbackCase.spawns) s.kill(); });
+	const streamFnFb = createAntigravityStream(fallbackCase.run, () => "/fake/agy");
+	const fb1 = await streamFnFb(model, context, { sessionId: "sess-fb" }).result();
+	const oldCwd = fallbackCase.spawns[0]!.cwd;
+	const ctxFb2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, fb1, { role: "user", content: "More", timestamp: 1 }],
+	});
+	const fbEvents = [];
+	const fbStream2 = streamFnFb(model, ctxFb2, { sessionId: "sess-fb" });
+	for await (const ev of fbStream2) fbEvents.push(ev);
+	const fb2 = await fbStream2.result();
+	assert.equal(fb2.stopReason, "stop");
+	assert.equal(fbEvents.filter((e) => e.type === "start").length, 1, "must emit exactly 1 start event across fallback");
+	assert.equal(fallbackCase.spawns.length, 2);
+	assert.ok(!fallbackCase.spawns[1]!.args.includes("--resume"), "fallback must be Tier 3 Cold");
+	assert.equal(existsSync(oldCwd), false, "failed session cwd must be disposed before Cold fallback");
+
+	// thought_delta before crash -> 0 fallback + full session disposal
+	const thoughtCase = fakePersistentRun([
+		[
+			{ conversationId: "conv-th", events: turnEvents("Turn 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-th" }) },
+			{
+				events: [{ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: "Thinking..." } }],
+				exitCode: 1,
+			},
+		],
+	]);
+	t.after(() => { for (const s of thoughtCase.spawns) s.kill(); });
+	const streamFnTh = createAntigravityStream(thoughtCase.run, () => "/fake/agy");
+	const th1 = await streamFnTh(model, context, { sessionId: "sess-th" }).result();
+	const ctxTh2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, th1, { role: "user", content: "Think hard", timestamp: 1 }],
+	});
+	const th2 = await streamFnTh(model, ctxTh2, { sessionId: "sess-th" }).result();
+	assert.equal(th2.stopReason, "error");
+	assert.equal(thoughtCase.spawns.length, 1, "thought_delta before failure must do 0 fallback");
+	await thoughtCase.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(thoughtCase.spawns[0]!.cwd), false, "session cwd must be disposed after thought_delta crash");
+
+	// parseResponse failure on Turn 2 -> 0 fallback + full session disposal
+	const parseCase = fakePersistentRun([
+		[
+			{ conversationId: "conv-parse", events: turnEvents("Turn 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-parse" }) },
+			{ events: turnEvents('<lh_tool_calls>\n[{"name":"bash","arguments":{}}]\n</lh_tool_calls>', { input_tokens: 120, output_tokens: 15, cache_read_tokens: 80 }, { deltas: [], conversationId: "conv-parse" }) },
+		],
+	]);
+	t.after(() => { for (const s of parseCase.spawns) s.kill(); });
+	const streamFnParse = createAntigravityStream(parseCase.run, () => "/fake/agy");
+	const p1 = await streamFnParse(model, context, { sessionId: "sess-parse" }).result();
+	const ctxP2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, p1, { role: "user", content: "Bad tool", timestamp: 1 }],
+	});
+	const p2 = await streamFnParse(model, ctxP2, { sessionId: "sess-parse" }).result();
+	assert.equal(p2.stopReason, "error");
+	assert.equal(parseCase.spawns.length, 1, "parseResponse failure must do 0 fallback");
+	await parseCase.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(parseCase.spawns[0]!.cwd), false, "session cwd must be disposed after parseResponse failure");
+
+	// Abort on Turn 2 -> 0 fallback + full session disposal
+	const abortCase = fakePersistentRun([
+		[
+			{ conversationId: "conv-ab", events: turnEvents("Turn 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-ab" }) },
+			{ hang: true },
+		],
+	]);
+	t.after(() => { for (const s of abortCase.spawns) s.kill(); });
+	const streamFnAb = createAntigravityStream(abortCase.run, () => "/fake/agy");
+	const ab1 = await streamFnAb(model, context, { sessionId: "sess-ab" }).result();
+	const ctxAb2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, ab1, { role: "user", content: "Hang", timestamp: 1 }],
+	});
+	const abortController = new AbortController();
+	setTimeout(() => abortController.abort(), 40);
+	const ab2 = await streamFnAb(model, ctxAb2, { sessionId: "sess-ab", signal: abortController.signal }).result();
+	assert.equal(ab2.stopReason, "aborted");
+	assert.equal(abortCase.spawns.length, 1, "aborted turn must do 0 fallback");
+	await abortCase.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(abortCase.spawns[0]!.cwd), false, "session cwd must be disposed after abort");
+	await disposeAllAntigravitySessions();
+});
+
+test("Antigravity preserves nextImageIndex across turns, upgrades to Tier 2 --resume with read_file allow, and validates MIME before mutating inFlight", async (t) => {
+	const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+	const jpgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
+	const { run, spawns } = fakePersistentRun([
+		[
+			{ conversationId: "conv-img", events: turnEvents("Text reply", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-img" }) },
+		],
+		[
+			{ conversationId: "conv-img", events: turnEvents("Saw png", { input_tokens: 140, output_tokens: 20, cache_read_tokens: 90 }, { conversationId: "conv-img" }) },
+			{ events: turnEvents("Saw jpg", { input_tokens: 180, output_tokens: 30, cache_read_tokens: 130 }, { conversationId: "conv-img" }) },
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+	const noToolCtx1 = normalizeContext({ systemPrompt: "Inspect", tools: [], messages: [{ role: "user", content: "Hello", timestamp: 0 }] });
+
+	const r1 = await streamFn(model, noToolCtx1, { sessionId: "sess-img" }).result();
+	assert.equal(r1.stopReason, "stop");
+	assert.deepEqual((spawns[0]!.settings.permissions as { allow: string[] }).allow, []);
+
+	// Invalid MIME on Turn 2 must fail without locking inFlight or killing the parked session
+	const badMimeCtx = normalizeContext({
+		systemPrompt: "Inspect",
+		tools: [],
+		messages: [
+			{ role: "user", content: "Hello", timestamp: 0 },
+			r1,
+			{ role: "user", content: [{ type: "image", data: pngB64, mimeType: "image/bmp" }], timestamp: 1 },
+		],
+	});
+	const bad = await streamFn(model, badMimeCtx, { sessionId: "sess-img" }).result();
+	assert.equal(bad.stopReason, "error");
+	assert.match(bad.errorMessage!, /Unsupported Antigravity image type/);
+	assert.equal(spawns.length, 1);
+
+	// Valid PNG on Turn 2 upgrades via Tier 2 --resume with read_file(<cwd>/)
+	const ctx2 = normalizeContext({
+		systemPrompt: "Inspect",
+		tools: [],
+		messages: [
+			{ role: "user", content: "Hello", timestamp: 0 },
+			r1,
+			{ role: "user", content: [{ type: "image", data: pngB64, mimeType: "image/png" }], timestamp: 1 },
+		],
+	});
+	const r2 = await streamFn(model, ctx2, { sessionId: "sess-img" }).result();
+	assert.equal(r2.stopReason, "stop");
+	assert.equal(spawns.length, 2);
+	assert.ok(spawns[1]!.args.includes("--resume"), "Turn 2 with new image must use Tier 2 --resume");
+	assert.equal(spawns[1]!.cwd, spawns[0]!.cwd);
+	assert.equal((spawns[1]!.settings.permissions as { allow: string[] }).allow.length, 1);
+	assert.equal(existsSync(path.join(spawns[1]!.cwd, "input-0.png")), true);
+
+	// Valid JPEG on Turn 3 reuses the live Tier 2 process (no 3rd spawn) and writes input-1.jpg
+	const ctx3 = normalizeContext({
+		systemPrompt: "Inspect",
+		tools: [],
+		messages: [
+			{ role: "user", content: "Hello", timestamp: 0 },
+			r1,
+			{ role: "user", content: [{ type: "image", data: pngB64, mimeType: "image/png" }], timestamp: 1 },
+			r2,
+			{ role: "user", content: [{ type: "image", data: jpgB64, mimeType: "image/jpeg" }], timestamp: 2 },
+		],
+	});
+	const r3 = await streamFn(model, ctx3, { sessionId: "sess-img" }).result();
+	assert.equal(r3.stopReason, "stop");
+	assert.equal(spawns.length, 2, "Turn 3 image must reuse the Tier 2 process that already has read_file permission");
+	assert.equal(existsSync(path.join(spawns[1]!.cwd, "input-1.jpg")), true);
+});
+
+test("side-chat and plugin-inference omit sessionId for Antigravity one-shot calls", async (t) => {
+	const sideSessionIds: (string | undefined)[] = [];
+	const { run: sideRun } = fakeStreamRun(success("Side answer", ["Side answer"]));
+	const sideStream = createAntigravityStream(sideRun, () => "/fake/agy");
+	const sideRes = await streamSideAnswer({
+		engine: {
+			model,
+			level: "low",
+			streamFn: (m, ctx, opts) => {
+				sideSessionIds.push(opts?.sessionId);
+				return sideStream(m, ctx, opts);
+			},
+		},
+		instructions: "Be brief",
+		turns: [{ role: "user", text: "What is 1+1?" }],
+		chatId: "chat-side-123",
+	});
+	assert.equal(sideRes.outcome, "done");
+	assert.deepEqual(sideSessionIds, [undefined], "side-chat must pass sessionId: undefined for Antigravity");
+
+	const pluginDir = mkdtempSync(path.join(tmpdir(), "lh-agy-plugin-"));
+	t.after(() => rmSync(pluginDir, { recursive: true, force: true }));
+	const pluginSessionIds: (string | undefined)[] = [];
+	const { run: pluginRun } = fakeStreamRun(success("Plugin answer", ["Plugin answer"]));
+	const pluginStream = createAntigravityStream(pluginRun, () => "/fake/agy");
+	const pluginAbort = new AbortController();
+	t.after(() => pluginAbort.abort());
+	const pluginSpec = { provider: model.provider, id: model.id, thinkingLevel: "low" as const };
+	const pluginAdapter = createPluginInference({ signal: pluginAbort.signal, dataDirectory: pluginDir }, {
+		catalog: () => ({
+			models: [{ provider: model.provider, id: model.id, name: model.name, reasoning: true, input: ["text"], supportedLevels: ["low"], cost: null, contextWindow: null, maxTokens: null }],
+			providers: [{ id: model.provider, envVar: "", keyPresent: true }],
+			defaults: { model: pluginSpec },
+			rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+			slots: { strong: null, cheap: null, vision: null },
+		}),
+		providerKeyPresent: () => true,
+		engineForSpec: () => ({
+			model,
+			level: "low",
+			streamFn: (m, ctx, opts) => {
+				pluginSessionIds.push(opts?.sessionId);
+				return pluginStream(m, ctx, opts);
+			},
+		}),
+	});
+	const pluginFinal = await pluginAdapter.inference.complete({
+		model: pluginSpec,
+		purpose: "background",
+		context: { systemPrompt: "Plugin task", messages: [{ role: "user", content: "Run", timestamp: 1 }] },
+	});
+	assert.equal(pluginFinal.stopReason, "stop");
+	assert.deepEqual(pluginSessionIds, [undefined], "plugin-inference must pass sessionId: undefined for Antigravity");
+	await disposeAllAntigravitySessions();
+});
+
+test("Antigravity idle timeout triggers gracefulClose + --resume, concurrent inFlight runs detached one-shot, LRU evicts oldest, and computeUsageDelta handles resets", async (t) => {
+	// computeUsageDelta reset check
+	assert.deepEqual(
+		computeUsageDelta({ input: 50, output: 10, cacheRead: 0 }, { input: 100, output: 20, cacheRead: 30 }),
+		{ delta: { input: 50, output: 10, cacheRead: 0 }, nextBaseline: { input: 50, output: 10, cacheRead: 0 } },
+	);
+
+	// liveIdleTimeoutMs -> gracefulClose -> Tier 2 --resume -> disposeAllAntigravitySessions
+	const origIdle = antigravitySessionConfig.liveIdleTimeoutMs;
+	const origMax = antigravitySessionConfig.maxSessions;
+	t.after(async () => {
+		antigravitySessionConfig.liveIdleTimeoutMs = origIdle;
+		antigravitySessionConfig.maxSessions = origMax;
+		await disposeAllAntigravitySessions();
+	});
+
+	antigravitySessionConfig.liveIdleTimeoutMs = 60;
+	const idleCase = fakePersistentRun([
+		[{ conversationId: "conv-idle", events: turnEvents("Idle 1", { input_tokens: 400, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-idle" }) }],
+		[{ conversationId: "conv-idle", events: turnEvents("Idle 2", { input_tokens: 550, output_tokens: 22, cache_read_tokens: 380 }, { conversationId: "conv-idle" }) }],
+	]);
+	const idleStream = createAntigravityStream(idleCase.run, () => "/fake/agy");
+	const i1 = await idleStream(model, context, { sessionId: "sess-idle" }).result();
+	assert.equal(i1.stopReason, "stop");
+	await idleCase.spawns[0]!.closePromise;
+	assert.equal(existsSync(idleCase.spawns[0]!.cwd), true, "cwd must stay alive for --resume after idle close");
+
+	antigravitySessionConfig.liveIdleTimeoutMs = origIdle;
+	const ctxIdle2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, i1, { role: "user", content: "Resume me", timestamp: 1 }],
+	});
+	const i2 = await idleStream(model, ctxIdle2, { sessionId: "sess-idle" }).result();
+	assert.equal(i2.stopReason, "stop");
+	assert.equal(idleCase.spawns.length, 2);
+	assert.ok(idleCase.spawns[1]!.args.includes("--resume"));
+	assert.equal(idleCase.spawns[1]!.cwd, idleCase.spawns[0]!.cwd);
+
+	// Config change (different reasoning) disposes old session before Cold
+	const ctxIdle3 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, i1, { role: "user", content: "Resume me", timestamp: 1 }, i2, { role: "user", content: "Switch effort", timestamp: 2 }],
+	});
+	const cfgCase = fakePersistentRun([
+		[{ conversationId: "conv-cfg-1", events: turnEvents("Cfg 1", { input_tokens: 100, output_tokens: 5, cache_read_tokens: 0 }, { conversationId: "conv-cfg-1" }) }],
+		[{ conversationId: "conv-cfg-2", events: turnEvents("Cfg 2", { input_tokens: 120, output_tokens: 6, cache_read_tokens: 0 }, { conversationId: "conv-cfg-2" }) }],
+	]);
+	const cfgStream = createAntigravityStream(cfgCase.run, () => "/fake/agy");
+	const c1 = await cfgStream(model, context, { sessionId: "sess-cfg", reasoning: "low" }).result();
+	assert.equal(c1.stopReason, "stop");
+	const c1Cwd = cfgCase.spawns[0]!.cwd;
+	const c2 = await cfgStream(model, ctxIdle3, { sessionId: "sess-cfg", reasoning: "high" }).result();
+	assert.equal(c2.stopReason, "stop");
+	assert.equal(cfgCase.spawns.length, 2);
+	assert.ok(!cfgCase.spawns[1]!.args.includes("--resume"));
+	assert.equal(existsSync(c1Cwd), false, "config mismatch must dispose old session before Cold");
+
+	// Concurrent inFlight runs detached one-shot without disturbing active session
+	const concCase = fakePersistentRun([
+		[{ conversationId: "conv-conc", hang: true }],
+	]);
+	let detachedCwd = "";
+	let spawnCount = 0;
+	const concRun: RunAntigravity = (bin, args, opts) => {
+		spawnCount++;
+		if (spawnCount === 1) return concCase.run(bin, args, opts);
+		detachedCwd = opts.cwd;
+		return fakeStreamRun(success("Detached ok", ["Detached ok"])).run(bin, args, opts);
+	};
+	const concStream = createAntigravityStream(concRun, () => "/fake/agy");
+	const abortFirst = new AbortController();
+	const firstPending = concStream(model, context, { sessionId: "sess-conc", signal: abortFirst.signal }).result();
+	await new Promise((r) => setTimeout(r, 40));
+	const detached = await concStream(model, context, { sessionId: "sess-conc" }).result();
+	assert.equal(detached.stopReason, "stop");
+	assert.equal(existsSync(detachedCwd), false, "detached one-shot must clean up its own cwd");
+	assert.equal(concCase.spawns[0]!.closed, false, "detached one-shot must not disturb active inFlight session");
+	abortFirst.abort();
+	assert.equal((await firstPending).stopReason, "aborted");
+
+	// LRU eviction when maxSessions is exceeded
+	await disposeAllAntigravitySessions();
+	antigravitySessionConfig.maxSessions = 2;
+	const lruCase = fakePersistentRun([
+		[{ conversationId: "lru-1", events: turnEvents("1", { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0 }, { conversationId: "lru-1" }) }],
+		[{ conversationId: "lru-2", events: turnEvents("2", { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0 }, { conversationId: "lru-2" }) }],
+		[{ conversationId: "lru-3", events: turnEvents("3", { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0 }, { conversationId: "lru-3" }) }],
+	]);
+	const lruStream = createAntigravityStream(lruCase.run, () => "/fake/agy");
+	await lruStream(model, context, { sessionId: "lru-a" }).result();
+	await new Promise((r) => setTimeout(r, 15));
+	await lruStream(model, context, { sessionId: "lru-b" }).result();
+	await new Promise((r) => setTimeout(r, 15));
+	await lruStream(model, context, { sessionId: "lru-c" }).result();
+	await lruCase.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(lruCase.spawns[0]!.closed, true, "oldest parked session must be LRU-evicted");
+	assert.equal(existsSync(lruCase.spawns[0]!.cwd), false);
+
+	await disposeAllAntigravitySessions();
+	await lruCase.spawns[1]!.closePromise;
+	await lruCase.spawns[2]!.closePromise;
+	assert.equal(existsSync(lruCase.spawns[1]!.cwd), false);
+	assert.equal(existsSync(lruCase.spawns[2]!.cwd), false);
 });
