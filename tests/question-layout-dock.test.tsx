@@ -76,7 +76,8 @@ test("adaptation off: today's stacked card, nothing measured, no layout reported
 		const scroll = dock.querySelector("[data-dock-scroll-area]")!;
 		assert.ok(scroll.querySelector("[data-question-part]") && scroll.querySelector("[data-question-options]"));
 		// Confidence has no box of its own: it follows the options inside the
-		// scrolling area (sharing its padding), above "Your thinking".
+		// scrolling area (sharing its padding), above "Your thinking", once a concrete choice is selected.
+		await act(async () => { host.querySelector<HTMLButtonElement>('[role="radio"]')!.click(); });
 		const confidence = scroll.querySelector<HTMLElement>("[data-question-confidence]")!;
 		assert.ok(confidence, "confidence scrolls with the options");
 		// Next in reading order after the options (wrappers are display: contents).
@@ -109,6 +110,7 @@ test("adaptation on: question left, options + confidence right (one scroller), t
 		const scroller = right!.querySelector<HTMLElement>("[data-dock-scroll-area]")!;
 		assert.equal(right!.children.length, 1, "nothing pinned outside the scroller");
 		assert.ok(scroller.querySelector("[data-question-options]"));
+		await act(async () => { host.querySelector<HTMLButtonElement>('[role="radio"]')!.click(); });
 		const confidence = scroller.querySelector<HTMLElement>("[data-question-confidence]")!;
 		assert.equal(confidence.previousElementSibling?.hasAttribute("data-question-options"), true);
 		// No divider; options and confidence centered together vertically.
@@ -239,6 +241,7 @@ test("crossing the threshold keeps the same nodes both ways: focus, caret, scrol
 	try {
 		const dock = host.querySelector('[data-testid="question-dock"]')!;
 		assert.equal(dock.getAttribute("data-question-layout"), "columns");
+		await act(async () => { host.querySelector<HTMLButtonElement>('[role="radio"]')!.click(); });
 		const pick = () => ({
 			radio: host.querySelector('[role="radio"]'),
 			question: host.querySelector("[data-question-part]"),

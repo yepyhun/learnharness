@@ -145,7 +145,7 @@ export function questionCardStandIn(doc: Document, c: QuestionCardContent): { qu
 	const confidence = c.kind === "quiz"
 		? el("div", CONFIDENCE_ROW_PAD,
 			el("div", QC_CONFIDENCE_ROW,
-				el("span", QC_CONFIDENCE_LABEL, "Confidence"),
+				el("span", QC_CONFIDENCE_LABEL, "How sure are you?"),
 				el("div", QC_CONFIDENCE_TRACK),
 				el("span", QC_CONFIDENCE_VALUE, "50%")))
 		: null;
@@ -542,6 +542,8 @@ function QuestionDockForm({
 
 	const toggle = (idx: number) => setSel(toggleOption(selectMode, sel, idx));
 
+	const showConfidence = kind === "quiz" && !sel.dontKnow && sel.selected.size > 0;
+
 	const nativeCanSubmit =
 		qd.mode === "text"
 			? text.trim().length > 0
@@ -728,9 +730,8 @@ function QuestionDockForm({
 			} else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
 				// Global confidence cycling (owner, UI round 2026-10-01): the
 				// SAME pattern as ↑/↓ over the rows — works wherever focus
-				// sits, no click-in, no focus ring. Dead on "I don't know"
-				// (the slider grays out and nothing is sent).
-				if (kind !== "quiz" || sel.dontKnow) return;
+				// sits, but only while the slider is visible.
+				if (!showConfidence) return;
 				e.preventDefault();
 				setConfIdx((i) =>
 					Math.min(
@@ -837,19 +838,14 @@ function QuestionDockForm({
 		layout): right under the options, scrolling with them and sharing
 		their padding — in the stacked question area, or in the answer
 		column's scroller (owner: the same in both arrangements). */
-	const confidenceRow = kind === "quiz" ? (
+	const confidenceRow = showConfidence ? (
 			<div ref={confidenceRef} data-question-confidence="" className={CONFIDENCE_ROW_PAD}>
 				<div className={QC_CONFIDENCE_ROW}>
-					<span
-						className={cn(
-							QC_CONFIDENCE_LABEL,
-							sel.dontKnow ? "text-muted-foreground/50" : "text-muted-foreground",
-						)}
-					>
-						Confidence
+					<span className={cn(QC_CONFIDENCE_LABEL, "text-muted-foreground")}>
+						How sure are you?
 					</span>
 					<div
-						className={cn(QC_CONFIDENCE_TRACK, sel.dontKnow && "opacity-40")}
+						className={QC_CONFIDENCE_TRACK}
 						data-testid="confidence-track"
 					>
 						{/* The RAIL is painted here, not on the input: this overlay spans
@@ -874,8 +870,7 @@ function QuestionDockForm({
 							max={100}
 							step={1}
 							value={CONFIDENCE_STOPS[confIdx]}
-							disabled={sel.dontKnow}
-							aria-label="Confidence — the probability your selected answer is correct"
+							aria-label="How sure are you?"
 							aria-valuetext={`${CONFIDENCE_STOPS[confIdx]} percent`}
 							title="The probability your selected answer is correct — 50% is a coin flip. Adjust with ←/→."
 							data-testid="confidence-slider"
@@ -904,17 +899,9 @@ function QuestionDockForm({
 					</div>
 					<span
 						data-testid="confidence-value"
-						className={cn(
-							// Balanced gaps (owner): the rail is inset 8px in its
-							// track on both ends, so label→rail is the 12px flex gap
-							// + 8px. The slot fits "100%" exactly, so rail→"100%" is
-							// that same 12px + 8px; shorter values sit CENTERED in
-							// it, splitting their spare width across both sides.
-							QC_CONFIDENCE_VALUE,
-							sel.dontKnow && "text-muted-foreground/50",
-						)}
+						className={QC_CONFIDENCE_VALUE}
 					>
-						{sel.dontKnow ? "—" : `${CONFIDENCE_STOPS[confIdx]}%`}
+						{CONFIDENCE_STOPS[confIdx]}%
 					</span>
 				</div>
 			</div>
