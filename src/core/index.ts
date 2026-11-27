@@ -112,3 +112,4 @@ export type * from "./plugin-ui.ts";
 export type * from "./plugin-tree.ts";
 export * from "./plugin-agents.ts";
 export * from "./sidebar-width.ts";
+export * from "./language.ts";
