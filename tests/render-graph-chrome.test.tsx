@@ -16,7 +16,8 @@ import { describe, it } from "node:test";
 import { createElement } from "react";
 import { parseHTML } from "linkedom";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { GraphChromeRow, GraphView, NodeCardText, observeNodeCardPosition } from "../components/graph-view.tsx";
+import { GraphChromeRow, GraphView, observeNodeCardPosition } from "../components/graph-view.tsx";
+import { NodeCardText } from "../components/graph-node-card-text.tsx";
 import type { GraphRenderSettings } from "../components/graph-canvas.ts";
 import { ServerEventsProvider } from "../components/server-events.tsx";
 

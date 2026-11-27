@@ -83,7 +83,6 @@ import { useServerEvent, useServerResync } from "@/components/server-events";
 import { MenuShell } from "@/components/menu-shell.tsx";
 import { useInteractionLayers } from "@/components/interaction-layers";
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
-export { NodeCardText } from "./graph-node-card-text.tsx";
 
 const LazyDeleteNodeDialog = lazy(() =>
 	import("@/components/delete-node-dialog.tsx").then((m) => ({ default: m.DeleteNodeDialog })),
