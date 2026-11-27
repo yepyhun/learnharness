@@ -220,6 +220,16 @@ describe("desktop standalone payload", () => {
 		});
 	});
 
+	it("refuses broken external-module links whose target is missing", () => {
+		withPayload(({ root, write, run }) => {
+			linkExternal(root, write, "broken-pkg-1234567890abcdef", "broken-pkg");
+			fs.rmSync(path.join(root, STANDALONE, "node_modules", "broken-pkg"), { recursive: true, force: true });
+			const result = run();
+			assert.equal(result.status, 1);
+			assert.match(String(result.stderr), /REFUSING.*broken-pkg-1234567890abcdef/);
+		});
+	});
+
 	it("refuses user data accidentally placed inside a Core plugin", () => {
 		withPayload(({ write, run }) => {
 			write(path.join("core-plugins", "flashcards", "data", "private.json"));

@@ -117,16 +117,16 @@ const externalLinks = (directory) =>
 			});
 const tracedModules = path.join(fs.realpathSync(STANDALONE), "node_modules");
 for (const link of externalLinks(path.join(STANDALONE, ".next", "node_modules"))) {
-	let target;
+	let target = null;
 	try {
 		target = path.relative(tracedModules, fs.realpathSync(link));
 	} catch {
-		target = "(missing)";
+		target = null;
 	}
-	const parts = target.split(path.sep);
-	const topLevel = !path.isAbsolute(target) && parts[0] !== ".." && parts.length === (parts[0].startsWith("@") ? 2 : 1);
+	const parts = target === null ? [] : target.split(path.sep);
+	const topLevel = target !== null && target !== "" && !path.isAbsolute(target) && parts[0] !== ".." && parts.length === (parts[0].startsWith("@") ? 2 : 1);
 	if (!topLevel) {
-		console.error(`[build-server] REFUSING: external module link ${path.relative(STANDALONE, link)} → node_modules/${target} is not a top-level package.`);
+		console.error(`[build-server] REFUSING: external module link ${path.relative(STANDALONE, link)} → node_modules/${target ?? "(missing)"} is not a top-level package.`);
 		console.error("             Installers that copy links as directories leave it unable to load its nested dependencies.");
 		console.error("             Make the package resolvable from the project root (e.g. a direct dependency).");
 		process.exit(1);
