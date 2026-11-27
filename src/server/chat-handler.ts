@@ -19,6 +19,7 @@ import {
 	deliverJobResult,
 	noteSteersDurable,
 	hasPostSkipUserSteer,
+	pumpPendingSteers,
 	reconcileUserSteers,
 	registerLiveAgent,
 	restoreUncommittedAutomatic,
@@ -923,6 +924,10 @@ export async function handleChatInput(
 				// Practice discards are not included; their conclude pair is
 				// still attached by the next explicit input.
 				if (appliedDismissal?.kind === "question" && hasPostSkipUserSteer(chatId, appliedDismissal.generation)) {
+					// Synchronously finalize and clear delivered steers (and release
+					// the dying agent's handoff/wake markers) BEFORE continuing, without
+					// firing an idle pump yet; pump any remaining steers on completion.
+					settleSteers(chatId, stamped, false, constructed, false);
 					void handleChatInput(chatId, { type: "continue" }, buildAgent, sideContext)
 						.then(async (res) => {
 							if (!res.ok) console.error(`[chat ${chatId}] post-skip message was not delivered (${res.status})`);
@@ -931,7 +936,7 @@ export async function handleChatInput(
 						.catch((err: unknown) => {
 							console.error(`[chat ${chatId}] post-skip message was not delivered:`, err);
 						})
-						.finally(() => { settleSteers(chatId, stamped, false, constructed); });
+						.finally(() => { pumpPendingSteers(chatId); });
 				} else {
 					settleSteers(chatId, stamped, false, constructed);
 				}

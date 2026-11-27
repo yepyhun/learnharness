@@ -30,7 +30,7 @@ import { createTeacherTools } from "../src/agent/tools.ts";
 import { handleChatInput, handleChatRequest } from "../src/server/chat-handler.ts";
 import { effectiveSettings } from "../src/server/stores.ts";
 import { isTurnRunning } from "../src/server/turn-liveness.ts";
-import { deliverJobResult, registerLiveAgent, setTurnRunner, steerLiveChat, unregisterLiveAgent } from "../src/server/jobs.ts";
+import { deliverJobResult, pumpPendingSteers, registerLiveAgent, setTurnRunner, settleSteers, steerLiveChat, unregisterLiveAgent } from "../src/server/jobs.ts";
 import { SessionModel } from "../components/session-core.ts";
 import { buildSubagentSteer } from "../src/core/contracts.ts";
 import { abortTurn, runningTurn, settledTurnResponse } from "../src/server/turn-runs.ts";
@@ -1756,6 +1756,125 @@ describe("composer steering: POST /api/chats/[id]/steer", () => {
 		assert.match(prompt, /also cover Venus/, "the earlier steer rides the next explicit send");
 		assert.match(prompt, /tell me about Mars/);
 		assert.equal(isTurnRunning(earlier.chatId), false);
+	});
+
+	it("does not re-inject a job steer already persisted in Turn 1 when continuing after a quiz skip", async () => {
+		let release1!: () => void;
+		const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+		let release2!: () => void;
+		const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+		const calls: string[][] = [];
+		const faux = createFauxCore({});
+		faux.setResponses([
+			async (context: { messages: unknown[] }) => {
+				calls.push(context.messages.map((m) => JSON.stringify((m as { content: unknown }).content)));
+				await gate1;
+				return fauxAssistantMessage(
+					[fauxToolCall("no_such_tool", { note: "x" }, { id: "call-pre-quiz" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			async (context: { messages: unknown[] }) => {
+				calls.push(context.messages.map((m) => JSON.stringify((m as { content: unknown }).content)));
+				await gate2;
+				return fauxAssistantMessage(
+					[fauxToolCall("quiz", QUIZ_INPUT, { id: "call-quiz-after-job" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			(context: { messages: unknown[] }) => {
+				calls.push(context.messages.map((m) => JSON.stringify((m as { content: unknown }).content)));
+				return fauxAssistantMessage([fauxText("Continuing cleanly after skip.")]);
+			},
+		]);
+		const engine: PiEngine = { model: faux.getModel(), streamFn: faux.streamSimple };
+		const chat = createConfiguredChat("Test: no duplicate job steer across post-skip continue");
+		createdChats.push(chat.id);
+
+		const ack = await handleChatRequest(post(chat.id, { type: "text", text: "teach me" }), agentFactory(engine));
+		assert.equal(ack.status, 200);
+		await ack.text();
+		await waitFor(() => calls.length === 1, 8000, "call 1 reached");
+		const firstTurn = drainRunning(chat.id);
+
+		// Deliver a job steer mid-Turn-1 so it gets persisted BEFORE the quiz stops Turn 1.
+		const job = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-pre-quiz" });
+		jobStore.updateJob(job.id, { status: "done", result: { brief: "UNIQUE_JOB_BRIEF_689", sources: [] }, delivery: { kind: "result", status: "pending" } });
+		const steer = buildSubagentSteer(job, { brief: "UNIQUE_JOB_BRIEF_689", sources: [] });
+		const delivery = deliverJobResult(steer);
+		await new Promise((r) => setTimeout(r, 200));
+
+		release1();
+		await waitFor(() => calls.length === 2, 8000, "call 2 reached after job steer injection");
+
+		// Now park a quiz skip and type a post-skip message while Turn 1 is still live in call 2.
+		assert.equal((await dismissPost(chat.id, "call-quiz-after-job")).status, 202);
+		assert.equal((await steerPost(chat.id, { input: { type: "steer", id: "steer_after_job_skip", text: "move on to Mars" } })).status, 200);
+
+		release2();
+		await firstTurn;
+		await waitFor(() => calls.length === 3 && !isTurnRunning(chat.id), 8000, "continue turn finished");
+		await delivery;
+
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(
+			saved.messages.filter((m) => m.id === steer.id).length,
+			1,
+			"already-persisted job steer must not be injected a second time into the continue turn",
+		);
+		const briefOccurrences = (calls[2]!.join("\n").match(/UNIQUE_JOB_BRIEF_689/g) ?? []).length;
+		assert.equal(briefOccurrences, 1, "Turn 2 context must contain the job brief exactly once");
+	});
+
+	it("settleSteers with pumpRemaining=false removes delivered steers synchronously without firing an idle pump", async () => {
+		const chat = createConfiguredChat("Test: synchronous steer settlement before continue");
+		createdChats.push(chat.id);
+		let wakes = 0;
+		setTurnRunner(async () => {
+			wakes++;
+			return 200;
+		});
+
+		const steeredTo1: unknown[] = [];
+		const steeredTo2: unknown[] = [];
+		const fakeAgent1 = { state: { model: { provider: "openrouter", id: "test" } }, steer(msg: unknown) { steeredTo1.push(msg); } } as never;
+		const fakeAgent2 = { state: { model: { provider: "openrouter", id: "test" } }, steer(msg: unknown) { steeredTo2.push(msg); } } as never;
+
+		registerLiveAgent(chat.id, fakeAgent1);
+		const job1 = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-sync-1" });
+		jobStore.updateJob(job1.id, { status: "done", result: { brief: "delivered-in-turn-1", sources: [] }, delivery: { kind: "result", status: "pending" } });
+		const steer1 = buildSubagentSteer(job1, { brief: "delivered-in-turn-1", sources: [] });
+
+		const job2 = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-sync-2" });
+		jobStore.updateJob(job2.id, { status: "done", result: { brief: "still-pending", sources: [] }, delivery: { kind: "result", status: "pending" } });
+		const steer2 = buildSubagentSteer(job2, { brief: "still-pending", sources: [] });
+
+		let steer1Resolved = false;
+		const p1 = deliverJobResult(steer1).then(() => { steer1Resolved = true; });
+		const p2 = deliverJobResult(steer2);
+		await new Promise((r) => setTimeout(r, 100));
+
+		unregisterLiveAgent(chat.id);
+		// Synchronously clear steer1 (delivered) and reset steer2 (undelivered) WITHOUT pumping.
+		settleSteers(chat.id, [{ id: steer1.id }], false, fakeAgent1, false);
+		await p1;
+		assert.equal(steer1Resolved, true, "delivered steer resolved synchronously");
+		assert.equal(jobStore.getJob(job1.id)?.delivery?.status, "delivered", "delivered steer finalized");
+		assert.equal(wakes, 0, "no idle wake fired before continue claims the chat");
+
+		// Registering the next turn's agent hands ONLY steer2 (never steer1 again).
+		registerLiveAgent(chat.id, fakeAgent2);
+		assert.deepEqual(
+			steeredTo2.map((m) => (m as { id?: string }).id),
+			[steer2.id],
+			"already-delivered steer1 is never re-injected into the next agent",
+		);
+		unregisterLiveAgent(chat.id);
+		// Settle steer2 cleanly and verify pumpPendingSteers is safe when empty.
+		settleSteers(chat.id, [{ id: steer2.id }], false, fakeAgent2, false);
+		await p2;
+		pumpPendingSteers(chat.id);
+		assert.equal(wakes, 0);
 	});
 });
 

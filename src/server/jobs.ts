@@ -410,7 +410,7 @@ export function restoreUncommittedAutomatic(chatId: string, agent: Agent, automa
  * This is what makes the live hand-off safe: pi owns no retry for a marker
  * stranded in a settled agent's queue, so the registry stays the truth and
  * the dead agent's copy is simply abandoned (GC'd with the agent). */
-export function settleSteers(chatId: string, persisted: { id?: string }[], failed = false, settledAgent?: Agent): void {
+export function settleSteers(chatId: string, persisted: { id?: string }[], failed = false, settledAgent?: Agent, pumpRemaining = true): void {
 	const queue = state().queues.get(chatId);
 	if (!queue || queue.length === 0) return;
 	const deliveredIds = new Set(persisted.map((m) => m.id).filter(Boolean));
@@ -431,8 +431,14 @@ export function settleSteers(chatId: string, persisted: { id?: string }[], faile
 	if (remaining.length === 0) state().queues.delete(chatId);
 	else {
 		state().queues.set(chatId, remaining);
-		void pump(chatId);
+		if (pumpRemaining) void pump(chatId);
 	}
+}
+
+/** Kick the idle pump for any steers still waiting in the chat's queue. */
+export function pumpPendingSteers(chatId: string): void {
+	const queue = state().queues.get(chatId);
+	if (queue && queue.length > 0) void pump(chatId);
 }
 
 /** Result of an abort attempt — the endpoint maps these to HTTP. */
