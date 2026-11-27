@@ -65,4 +65,56 @@ describe("graphStore stat-validated read cache", () => {
 		assert.equal(graphStore.deleteSources(new Set(["s1"])), 1);
 		assert.equal(graphStore.readSources().length, 0);
 	});
+
+	it("isolates nested node aliases/provenance and source extractions returned from cache", () => {
+		graphStore.rewriteLedgers({
+			nodes: [
+				{
+					id: "n-iso",
+					name: "Gamma",
+					statement: "Gamma statement",
+					aliases: ["G"],
+					createdAt: "2026-01-01T00:00:00.000Z",
+					provenance: [{ chatId: "c1", messageId: "m1" }],
+				},
+			],
+		});
+
+		const nodes1 = graphStore.readNodes();
+		nodes1[0]?.aliases.push("MUTATED");
+		if (nodes1[0]?.provenance[0]) nodes1[0].provenance[0].chatId = "corrupted";
+
+		const nodes2 = graphStore.readNodes();
+		assert.deepEqual(nodes2[0]?.aliases, ["G"]);
+		assert.equal(nodes2[0]?.provenance[0]?.chatId, "c1");
+
+		graphStore.upsertSource({
+			id: "s-iso",
+			filePath: "/tmp/iso.md",
+			importedAt: "2026-01-01T00:00:00.000Z",
+			extractions: [
+				{
+					startedAt: "2026-01-01T00:00:01.000Z",
+					model: "test/m",
+					inputTokens: 10,
+					outputTokens: 5,
+					cost: 0.001,
+				},
+			],
+		});
+		const sources1 = graphStore.readSources();
+		sources1[0]?.extractions?.push({
+			startedAt: "2026-01-01T00:00:02.000Z",
+			model: "mutated/m",
+			inputTokens: 99,
+			outputTokens: 99,
+			cost: 9,
+		});
+		const sources2 = graphStore.readSources();
+		assert.equal(sources2[0]?.extractions?.length, 1);
+		assert.equal(sources2[0]?.extractions?.[0]?.model, "test/m");
+
+		graphStore.deleteSources(new Set(["s-iso"]));
+		graphStore.rewriteLedgers({ nodes: [] });
+	});
 });

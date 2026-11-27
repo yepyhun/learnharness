@@ -52,9 +52,21 @@ import type { GraphStore } from "../core/ports.ts";
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
 interface CachedFile<T> {
-	mtimeMs: number;
-	size: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+	size: bigint;
 	value: T;
+}
+
+function statMatches<T>(cached: CachedFile<T> | null | undefined, stat: fs.BigIntStats): cached is CachedFile<T> {
+	return (
+		cached != null &&
+		cached.mtimeNs === stat.mtimeNs &&
+		cached.ctimeNs === stat.ctimeNs &&
+		cached.ino === stat.ino &&
+		cached.size === stat.size
+	);
 }
 
 const ledgerCache = new Map<string, CachedFile<unknown[]>>();
@@ -98,20 +110,26 @@ const isString = (v: unknown): v is string => typeof v === "string";
 /** Strict shape guards — anything not matching a W4 ledger shape is skipped. */
 function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
-	let stat: fs.Stats;
+	let stat: fs.BigIntStats;
 	try {
-		stat = fs.statSync(file);
+		stat = fs.statSync(file, { bigint: true });
 	} catch {
 		ledgerCache.delete(file);
 		return [];
 	}
 	const cached = ledgerCache.get(file);
-	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-		return [...(cached.value as T[])];
+	if (statMatches(cached, stat)) {
+		return structuredClone(cached.value as T[]);
 	}
 	const rows = readRawLines(file).filter(isValid);
-	ledgerCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value: rows });
-	return [...rows];
+	ledgerCache.set(file, {
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		ino: stat.ino,
+		size: stat.size,
+		value: rows,
+	});
+	return structuredClone(rows);
 }
 
 /** Provenance points are (chatId, messageId) pairs — message-granular. */
@@ -271,14 +289,14 @@ function clonePositionMap(map: Record<string, Position>): Record<string, Positio
 }
 
 function readPositionMap(): Record<string, Position> {
-	let stat: fs.Stats;
+	let stat: fs.BigIntStats;
 	try {
-		stat = fs.statSync(POSITIONS_FILE);
+		stat = fs.statSync(POSITIONS_FILE, { bigint: true });
 	} catch {
 		positionsCache = null;
 		return {}; // no ledger yet — nothing has ever settled
 	}
-	if (positionsCache && positionsCache.mtimeMs === stat.mtimeMs && positionsCache.size === stat.size) {
+	if (statMatches(positionsCache, stat)) {
 		return clonePositionMap(positionsCache.value);
 	}
 	let raw: string;
@@ -290,12 +308,21 @@ function readPositionMap(): Record<string, Position> {
 	}
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed) || !isRecord(parsed.positions)) return {};
+		if (!isRecord(parsed) || !isRecord(parsed.positions)) {
+			positionsCache = null;
+			return {};
+		}
 		const out: Record<string, Position> = {};
 		for (const [id, value] of Object.entries(parsed.positions)) {
 			if (isPosition(value)) out[id] = { x: value.x, y: value.y };
 		}
-		positionsCache = { mtimeMs: stat.mtimeMs, size: stat.size, value: out };
+		positionsCache = {
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			ino: stat.ino,
+			size: stat.size,
+			value: out,
+		};
 		return clonePositionMap(out);
 	} catch {
 		positionsCache = null;
@@ -314,23 +341,17 @@ const isPosition = (v: unknown): v is Position =>
 
 /** sources.json — { id: NotesSource }. Read-modify-write, NOT append-only:
  *  the usage log lives inside the record (like a chat's JSON file). */
-function cloneSourceMap(map: Record<string, NotesSource>): Record<string, NotesSource> {
-	const copy: Record<string, NotesSource> = {};
-	for (const [id, src] of Object.entries(map)) copy[id] = { ...src };
-	return copy;
-}
-
 function readSourceMap(): Record<string, NotesSource> {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
-	let stat: fs.Stats;
+	let stat: fs.BigIntStats;
 	try {
-		stat = fs.statSync(SOURCES_FILE);
+		stat = fs.statSync(SOURCES_FILE, { bigint: true });
 	} catch {
 		sourcesCache = null;
 		return {};
 	}
-	if (sourcesCache && sourcesCache.mtimeMs === stat.mtimeMs && sourcesCache.size === stat.size) {
-		return cloneSourceMap(sourcesCache.value);
+	if (statMatches(sourcesCache, stat)) {
+		return structuredClone(sourcesCache.value);
 	}
 	let raw: string;
 	try {
@@ -341,13 +362,22 @@ function readSourceMap(): Record<string, NotesSource> {
 	}
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed)) return {};
+		if (!isRecord(parsed)) {
+			sourcesCache = null;
+			return {};
+		}
 		const out: Record<string, NotesSource> = {};
 		for (const [id, value] of Object.entries(parsed)) {
 			if (isNotesSource(value)) out[id] = value;
 		}
-		sourcesCache = { mtimeMs: stat.mtimeMs, size: stat.size, value: out };
-		return cloneSourceMap(out);
+		sourcesCache = {
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			ino: stat.ino,
+			size: stat.size,
+			value: out,
+		};
+		return structuredClone(out);
 	} catch {
 		sourcesCache = null;
 		return {};
