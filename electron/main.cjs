@@ -31,6 +31,7 @@ const { attachChatGPTChild, trustedSender, chatGPTControl } = require("./chatgpt
 const { createSubscriptions, loadSubscriptionSDK } = require("./subscriptions.cjs");
 const { attachSubscriptionChild, subscriptionControl } = require("./subscription-ipc.cjs");
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
+const { pickDesktopPort } = require("./desktop-port.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { prepareOutboundProxy, serverProxyEnv } = require("./outbound-proxy.cjs");
 const { randomBytes } = require("node:crypto");
@@ -887,7 +888,8 @@ async function main() {
 	// spawn, no packaging, full HMR. The rest of this shell still applies
 	// (guards, menu, single instance).
 	const devUrl = process.env.LH_DEV_URL;
-	const url = devUrl ?? `http://127.0.0.1:${await freePort()}`;
+	const serverPort = devUrl ? null : await pickDesktopPort({ env: process.env });
+	const url = devUrl ?? `http://127.0.0.1:${serverPort}`;
 	if (!devUrl) {
 		desktopAPISecret = randomBytes(32).toString("hex");
 		// Before provider login. Main-process fetch cannot see NODE_USE_ENV_PROXY
@@ -921,7 +923,7 @@ async function main() {
 		const cancelStartup = () => startup.abort(new Error("Packaged startup cancelled by application quit"));
 		app.once("before-quit", cancelStartup);
 		try {
-			const child = await startServer(new URL(url).port);
+			const child = await startServer(serverPort);
 			await Promise.all([
 				waitUntilUp(url, 150, { signal: startup.signal, child }),
 				subscriptions.ready,
