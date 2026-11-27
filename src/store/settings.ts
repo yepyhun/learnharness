@@ -70,23 +70,31 @@ function settingsAreAbsent(): boolean {
 }
 
 interface CachedSettingsEntry {
-	mtimeMs: number;
-	size: number;
-	record: UserSettings | null;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+	size: bigint;
+	record: UserSettings;
 	fileAccess: FileAccessSettingsResult;
 }
 
 let settingsCache: CachedSettingsEntry | null = null;
 
-function readCachedSettingsEntry(): CachedSettingsEntry | null {
-	let stat: fs.Stats;
+function readCachedSettingsEntry(): { record: UserSettings | null; fileAccess: FileAccessSettingsResult } | null {
+	let stat: fs.BigIntStats;
 	try {
-		stat = fs.statSync(/* turbopackIgnore: true */ SETTINGS_FILE);
+		stat = fs.statSync(/* turbopackIgnore: true */ SETTINGS_FILE, { bigint: true });
 	} catch {
 		settingsCache = null;
 		return null;
 	}
-	if (settingsCache && settingsCache.mtimeMs === stat.mtimeMs && settingsCache.size === stat.size) {
+	if (
+		settingsCache &&
+		settingsCache.mtimeNs === stat.mtimeNs &&
+		settingsCache.ctimeNs === stat.ctimeNs &&
+		settingsCache.ino === stat.ino &&
+		settingsCache.size === stat.size
+	) {
 		return settingsCache;
 	}
 	let raw: string;
@@ -100,14 +108,8 @@ function readCachedSettingsEntry(): CachedSettingsEntry | null {
 	try {
 		parsed = JSON.parse(raw);
 	} catch {
-		const entry: CachedSettingsEntry = {
-			mtimeMs: stat.mtimeMs,
-			size: stat.size,
-			record: null,
-			fileAccess: { ok: false, error: FILE_ACCESS_ERROR },
-		};
-		settingsCache = entry;
-		return entry;
+		settingsCache = null;
+		return null;
 	}
 	const fileAccess = fileAccessFromRecord(parsed);
 	const record = sanitizeUserSettings(parsed);
@@ -116,9 +118,19 @@ function readCachedSettingsEntry(): CachedSettingsEntry | null {
 		// malformed policy that would silently restore unrestricted reads.
 		record.agent = { ...record.agent, fileAccess: { restricted: true, folders: [] } };
 	}
-	const entry: CachedSettingsEntry = { mtimeMs: stat.mtimeMs, size: stat.size, record, fileAccess };
-	settingsCache = entry;
-	return entry;
+	if (record && fileAccess.ok) {
+		settingsCache = {
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			ino: stat.ino,
+			size: stat.size,
+			record,
+			fileAccess,
+		};
+		return settingsCache;
+	}
+	settingsCache = null;
+	return { record, fileAccess };
 }
 
 function cloneFileAccess(res: FileAccessSettingsResult): FileAccessSettingsResult {
