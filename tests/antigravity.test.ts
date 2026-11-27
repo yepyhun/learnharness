@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import type { SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import { getAntigravityBinary } from "../src/agent/antigravity/binary.ts";
 import { createAntigravityStream, parseActions, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
 import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
 import { sanitizeUserSettings } from "../src/core/settings.ts";
+import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
 import { toModelDto } from "../src/server/model-catalog.ts";
 import { callCost } from "../src/server/pricing.ts";
 import { SETTINGS_SECTIONS } from "../src/server/settings-body.ts";
@@ -17,13 +21,22 @@ const model = ANTIGRAVITY_MODELS[0]!;
 const tool: Tool = { name: "quiz", description: "Ask a quiz", parameters: { type: "object", properties: { question: { type: "string" } }, required: ["question"] } };
 const context = normalizeContext({ systemPrompt: "Teach carefully", tools: [tool], messages: [{ role: "user", content: "Teach addition", timestamp: 0 }] });
 
-function fakeRun(output: object, code = 0) {
+function fakeRun(output: object, code = 0, stderrText = "") {
 	const calls: { args: string[]; cwd: string; prompt: string; settings: Record<string, unknown> }[] = [];
 	const run: RunAntigravity = (_binary, args, options) => {
-		assert.equal(statSync(options.cwd).mode & 0o777, 0o700);
-		assert.equal(statSync(options.cwd + "/request.txt").mode & 0o777, 0o600);
-		calls.push({ args, cwd: options.cwd, prompt: readFileSync(options.cwd + "/request.txt", "utf8"), settings: JSON.parse(args[args.indexOf("--settings") + 1]!) });
-		return spawn(process.execPath, ["-e", `process.stdin.resume(); process.stdin.on('end', () => { process.stdout.write(${JSON.stringify(JSON.stringify({ event: "result", result: output }) + "\n")}); process.exitCode=${code}; });`], { stdio: "pipe" });
+		if (process.platform !== "win32") assert.equal(statSync(options.cwd).mode & 0o777, 0o700);
+		assert.equal(existsSync(path.join(options.cwd, "request.txt")), false, "prompt must not be written to request.txt on disk");
+		const entry = { args, cwd: options.cwd, prompt: "", settings: JSON.parse(args[args.indexOf("--settings") + 1]!) };
+		calls.push(entry);
+		const child = spawn(process.execPath, ["-e", `let data=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", c => data += c); process.stdin.on("end", () => { if (${JSON.stringify(stderrText)}) process.stderr.write(${JSON.stringify(stderrText)}); process.stdout.write(${JSON.stringify(JSON.stringify({ event: "result", result: output }) + "\n")}); process.exitCode=${code}; });`], { stdio: "pipe", windowsHide: true });
+		const origEnd = child.stdin.end.bind(child.stdin);
+		child.stdin.end = ((chunk?: unknown, ...rest: unknown[]) => {
+			if (typeof chunk === "string") {
+				try { entry.prompt = (JSON.parse(chunk) as { message?: { content?: string } }).message?.content ?? ""; } catch { entry.prompt = chunk; }
+			}
+			return (origEnd as (...a: unknown[]) => unknown)(chunk, ...rest);
+		}) as typeof child.stdin.end;
+		return child;
 	};
 	return { run, calls };
 }
@@ -123,4 +136,51 @@ test("Antigravity settings sanitize, validate, and report unknown prices and lim
 	assert.equal(dto.contextWindow, null);
 	assert.equal(dto.maxTokens, null);
 	assert.equal(callCost({ inputTokens: 100, outputTokens: 10 }, "antigravity:default"), null);
+});
+
+test("Antigravity catalog exposes real agy v1.5.18 slugs without dead 4.6 slugs", () => {
+	const ids = ANTIGRAVITY_MODELS.map((m) => m.id);
+	assert.ok(ids.includes("default"));
+	assert.ok(ids.includes("gemini-4-neon-high"));
+	assert.ok(ids.includes("gemini-3.8-flash-high"));
+	assert.ok(ids.includes("claude-opus-5-5-high"));
+	assert.ok(ids.includes("claude-sonnet-5-5-high"));
+	assert.ok(!ids.some((id) => id.includes("4-6")));
+});
+
+test("Antigravity sanitizes raw CLI stderr and normalizes image read_file paths with forward slashes", async () => {
+	const { run } = fakeRun({ status: "ERROR" }, 1, "SECRET_INTERNAL_TRACE_TOKEN=xyz");
+	const failed = await createAntigravityStream(run, () => "/fake/agy")(model, context).result();
+	assert.equal(failed.stopReason, "error");
+	assert.ok(!failed.errorMessage?.includes("SECRET_INTERNAL_TRACE_TOKEN"));
+
+	const imgContext = normalizeContext({
+		systemPrompt: "Inspect image",
+		tools: [],
+		messages: [{ role: "user", content: [{ type: "image", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64"), mimeType: "image/png" }], timestamp: 0 }],
+	});
+	const { run: runImg, calls } = fakeRun(success({ text: "Seen", toolCalls: [] }));
+	const ok = await createAntigravityStream(runImg, () => "/fake/agy")(model, imgContext).result();
+	assert.equal(ok.stopReason, "stop");
+	const allow = (calls[0]!.settings.permissions as { allow: string[] }).allow;
+	assert.equal(allow.length, 1);
+	assert.ok(!allow[0]!.includes("\\"), `expected forward-slash permission path, got ${allow[0]}`);
+});
+
+test("getAntigravityBinary falls back to Windows Path env var and status endpoint rejects when disabled", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "lh-agy-bin-"));
+	try {
+		const binName = process.platform === "win32" ? "agy.exe" : "agy";
+		const binPath = path.join(dir, binName);
+		writeFileSync(binPath, "stub", { mode: 0o755 });
+		const found = getAntigravityBinary({ Path: dir });
+		assert.equal(found, path.resolve(binPath));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+	const req = new Request("http://127.0.0.1:3000/api/antigravity", {
+		headers: { host: "127.0.0.1:3000", "x-learnharness-antigravity": "1" },
+	});
+	const res = await antigravityInstallationResponse(req);
+	assert.equal(res.status, 403);
 });

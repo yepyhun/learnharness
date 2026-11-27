@@ -16,14 +16,17 @@ export async function antigravityInstallationResponse(request: Request): Promise
 		|| (request.headers.has("origin") && request.headers.get("origin") !== origin)) {
 		return Response.json({ error: "Antigravity checks require a same-origin LearnHarness request." }, { status: 403 });
 	}
+	if (settingsStore.readSettings()?.antigravity?.enabled !== true) {
+		return Response.json({ error: "Google Antigravity CLI is disabled." }, { status: 403, headers: { "Cache-Control": "no-store" } });
+	}
 	const binary = getAntigravityBinary();
 	let status: AntigravityStatus = { state: "not-found", version: null };
 	if (binary) {
 		try {
 			const run = promisify(execFile);
-			const { stdout: help, stderr } = await run(binary, ["--help"], { timeout: 5000, maxBuffer: 64 * 1024, env: externalCliEnv() });
+			const { stdout: help, stderr } = await run(binary, ["--help"], { timeout: 5000, maxBuffer: 64 * 1024, env: externalCliEnv(), windowsHide: true });
 			const supported = (help + stderr).includes("--settings") && (help + stderr).includes("--json-schema");
-			const { stdout: version } = await run(binary, ["--version"], { timeout: 5000, maxBuffer: 4096, env: externalCliEnv() });
+			const { stdout: version } = await run(binary, ["--version"], { timeout: 5000, maxBuffer: 4096, env: externalCliEnv(), windowsHide: true });
 			status = { state: supported ? "ready" : "unsupported", version: /^\d+\.\d+\.\d+$/.test(version.trim()) ? version.trim() : null };
 		} catch { status = { state: "unsupported", version: null }; }
 	}
