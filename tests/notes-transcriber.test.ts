@@ -186,7 +186,7 @@ describe("notes transcriber", () => {
 		const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
 		const engine: PiEngine = {
 			model: { ...faux.getModel(), input: ["text", "image"] },
-			streamFn: ((_model, _context, options) => ({
+			streamFn: ((_model: unknown, _context: unknown, options?: { signal?: AbortSignal }) => ({
 				async *[Symbol.asyncIterator]() {
 					await new Promise((_resolve, reject) => {
 						options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
@@ -195,7 +195,7 @@ describe("notes transcriber", () => {
 				result: () => new Promise((_resolve, reject) => {
 					options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
 				}),
-			})) as PiEngine["streamFn"],
+			})) as unknown as PiEngine["streamFn"],
 		};
 		await assert.rejects(
 			transcribePdf(FIXTURE, await fixturePages(), [1], {

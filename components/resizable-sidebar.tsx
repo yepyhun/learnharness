@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { isSidebarWidth, SIDEBAR_DEFAULT_WIDTH as DEFAULT, SIDEBAR_MIN_WIDTH as MIN, SIDEBAR_MAX_WIDTH as MAX } from "@/src/core/sidebar-width";
+import { isSidebarWidth, SIDEBAR_DEFAULT_WIDTH as DEFAULT, SIDEBAR_MIN_WIDTH as MIN, SIDEBAR_MAX_WIDTH as MAX } from "@/src/core";
 import { cn } from "@/lib/utils";
 
 export function ResizableSidebar({ open, children }: { open: boolean; children: ReactNode }) {

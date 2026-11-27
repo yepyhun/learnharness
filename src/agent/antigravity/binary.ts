@@ -2,7 +2,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
-export function getAntigravityBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+export function getAntigravityBinary(env: Record<string, string | undefined> = process.env): string | null {
 	const pathValue = env.PATH ?? env.Path ?? "";
 	const dirs = [...pathValue.split(path.delimiter).filter(Boolean), path.join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
 	if (process.platform === "win32") dirs.push(path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "agy", "bin"));

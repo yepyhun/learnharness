@@ -116,7 +116,7 @@ describe("graphStore stat-validated read cache", () => {
 		});
 		const sources2 = graphStore.readSources();
 		assert.equal(sources2[0]?.extractions?.length, 1);
-		assert.equal(sources2[0]?.extractions?.[0]?.stages.extractor.model, "test/m");
+		assert.equal(sources2[0]?.extractions?.[0]?.stages.extractor?.model, "test/m");
 
 		graphStore.deleteSources(new Set(["s-iso"]));
 		graphStore.rewriteLedgers({ nodes: [] });
