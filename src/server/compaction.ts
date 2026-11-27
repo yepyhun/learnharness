@@ -69,14 +69,26 @@ export const COMPACTION_SUMMARY_TIMEOUT_MS = 4 * 60_000;
 /** Condensing a transcript does not need deep deliberation. At "max" a 100k-token
  *  span spent ~250 s in silent thinking before the first summary token (measured
  *  with the Claude Code provider) — all of it behind the structural gate. */
-export const SUMMARIZER_MAX_THINKING_LEVEL = "medium";
+export const SUMMARIZER_MAX_THINKING_LEVEL = "medium" as const;
 const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** The chat's own engine with its thinking level capped for the summary call. */
 export function summarizerEngine(engine: PiEngine): PiEngine {
 	const cap = THINKING_LEVEL_ORDER.indexOf(SUMMARIZER_MAX_THINKING_LEVEL);
 	if (!engine.level || THINKING_LEVEL_ORDER.indexOf(engine.level) <= cap) return engine;
-	return { ...engine, level: SUMMARIZER_MAX_THINKING_LEVEL as PiEngine["level"] };
+	return {
+		...engine,
+		level: SUMMARIZER_MAX_THINKING_LEVEL,
+		...(engine.streamFn ? {
+			streamFn: (model, context, options) => {
+				const requested = options?.reasoning;
+				const reasoning = requested !== undefined && THINKING_LEVEL_ORDER.indexOf(requested) <= cap
+					? requested
+					: SUMMARIZER_MAX_THINKING_LEVEL;
+				return engine.streamFn(model, context, { ...options, reasoning });
+			},
+		} : {}),
+	};
 }
 
 /** Race the summary against its deadline; on expiry abort the model call

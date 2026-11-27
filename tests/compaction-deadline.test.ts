@@ -10,6 +10,7 @@ import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
+import { createFauxCore, createProvider, fauxAssistantMessage, fauxText, type SimpleStreamOptions, type StreamFunction } from "@earendil-works/pi-ai";
 
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-compaction-deadline-"));
 process.env.LH_DATA_DIR = TMP_DATA;
@@ -17,6 +18,7 @@ process.env.LH_DATA_DIR = TMP_DATA;
 const { chatStore } = await import("../src/store/chats.ts");
 const { ensureCompacted, kickCompaction, awaitCompaction, compactionInFlight, summarizerEngine } = await import("../src/server/compaction.ts");
 import type { CompactionDeps } from "../src/server/compaction.ts";
+const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
 const { subscribe } = await import("../src/core/events.ts");
 const { activeCompactionOf, newUserMessage } = await import("../src/core/index.ts");
 
@@ -96,6 +98,50 @@ describe("the compaction summary deadline", () => {
 			const capped = summarizerEngine({ model, level } as never);
 			assert.equal(capped.level, expected);
 			assert.equal(capped.model, model);
+		}
+	});
+
+	it("a real piEngineForSpec max-thinking engine sends reasoning:'medium' during compaction", async () => {
+		const providerId = "compaction-thinking-cap-fixture";
+		const faux = createFauxCore({});
+		const entry = {
+			...faux.getModel(),
+			provider: providerId,
+			id: "thinker-max",
+			contextWindow: 1_000_000,
+			reasoning: true,
+			thinkingLevelMap: { low: "low", medium: "medium", high: "high", max: "max" },
+		};
+		const seen: SimpleStreamOptions[] = [];
+		const stream: StreamFunction = (m, c, options) => {
+			seen.push(options ?? {});
+			faux.setResponses([fauxAssistantMessage([fauxText("compacted summary")])]);
+			return faux.streamSimple(m, c, options);
+		};
+		piModels().setProvider(createProvider({
+			id: providerId,
+			models: [entry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream, streamSimple: stream },
+		}));
+		try {
+			const engine = piEngineForSpec({ provider: providerId, id: entry.id, thinkingLevel: "max" });
+			assert.equal(engine.level, "max");
+			const chatId = overThresholdChat("real engine thinking cap");
+			kickCompaction(() => ({
+				chatStore,
+				engine,
+				modelId: `${providerId}:${entry.id}`,
+				kind: "teach",
+				thresholdTokens: 40_000,
+				systemPromptTokens: 100,
+			}), chatId);
+			await awaitCompaction(chatId);
+			assert.equal(seen.length, 1);
+			assert.equal(seen[0]!.reasoning, "medium");
+			assert.ok(activeCompactionOf(chatStore.getChat(chatId)!.messages)?.content.endsWith("compacted summary"));
+		} finally {
+			piModels().deleteProvider(providerId);
 		}
 	});
 });
