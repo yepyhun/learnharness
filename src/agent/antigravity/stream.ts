@@ -13,6 +13,9 @@ export const AGY_SESSION_SETTINGS = {
 	permissions: { deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
 };
 
+const FIXED_EFFORT_SLUG = /-(?:low|medium|high|xhigh|max)$/i;
+const ALLOWED_EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
 // The CLI generates an action envelope. Pi executes the declared harness tools,
 // including questions that wait for the learner, then supplies results next turn.
 // No shell/MCP tools or global permission changes are needed.
@@ -107,10 +110,14 @@ export function createAntigravityStream(run: RunAntigravity = (binary, args, opt
 					`Available harness tools (JSON Schema): ${JSON.stringify(input.tools)}`,
 					"Conversation:", ...replay,
 				].join("\n\n");
+				const hasFixedEffort = model.id !== "default" && FIXED_EFFORT_SLUG.test(model.id);
+				const effort = options.reasoning && !hasFixedEffort
+					? (ALLOWED_EFFORT_LEVELS.has(options.reasoning) ? options.reasoning : "high")
+					: undefined;
 				const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
 					"--settings", JSON.stringify(settings), "--json-schema", JSON.stringify(actionSchema(input.tools)), "--print-timeout", "5m",
 					...(model.id === "default" ? [] : ["--model", model.id]),
-					...(options.reasoning ? ["--effort", ["low", "medium", "high"].includes(options.reasoning) ? options.reasoning : "high"] : []),
+					...(effort ? ["--effort", effort] : []),
 				];
 				if (options.signal?.aborted) throw new Error("Request was aborted");
 				const env = externalCliEnv();

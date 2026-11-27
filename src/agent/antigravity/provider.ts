@@ -31,14 +31,21 @@ const MODELS = [
 	["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
 ] as const;
 
-export const ANTIGRAVITY_MODELS: Model<Api>[] = MODELS.map(([id, name]) => ({
-	id, name, api: "antigravity-cli", provider: ANTIGRAVITY_PROVIDER, baseUrl: "",
-	input: ["text", "image"], reasoning: true,
-	thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
-	// Internal compaction budgets only; effective CLI limits and prices are unknown.
-	contextWindow: 128_000, maxTokens: 16_384,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-}));
+const FIXED_EFFORT_SLUG = /-(?:low|medium|high|xhigh|max)$/i;
+
+export const ANTIGRAVITY_MODELS: Model<Api>[] = MODELS.map(([id, name]) => {
+	const configurableEffort = id === "default" || !FIXED_EFFORT_SLUG.test(id);
+	return {
+		id, name, api: "antigravity-cli", provider: ANTIGRAVITY_PROVIDER, baseUrl: "",
+		input: ["text", "image"], reasoning: configurableEffort,
+		...(configurableEffort
+			? { thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null } }
+			: {}),
+		// Internal compaction budgets only; effective CLI limits and prices are unknown.
+		contextWindow: 128_000, maxTokens: 16_384,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+});
 
 export function createAntigravityProvider(stream: StreamFunction<Api, SimpleStreamOptions>) {
 	return createProvider({

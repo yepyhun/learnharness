@@ -184,3 +184,35 @@ test("getAntigravityBinary falls back to Windows Path env var and status endpoin
 	const res = await antigravityInstallationResponse(req);
 	assert.equal(res.status, 403);
 });
+
+test("Antigravity omits --effort for effort-suffixed slugs and preserves it for default", async () => {
+	const fixed = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon-high")!;
+	const { run: runFixed, calls: fixedCalls } = fakeRun(success({ text: "Fixed", toolCalls: [] }));
+	await createAntigravityStream(runFixed, () => "/fake/agy")(fixed, context, { reasoning: "medium" }).result();
+	assert.equal(fixedCalls[0]!.args[fixedCalls[0]!.args.indexOf("--model") + 1], "gemini-4-neon-high");
+	assert.ok(!fixedCalls[0]!.args.includes("--effort"), `expected no --effort for fixed slug, got ${fixedCalls[0]!.args.join(" ")}`);
+
+	const { run: runDefault, calls: defaultCalls } = fakeRun(success({ text: "Default", toolCalls: [] }));
+	await createAntigravityStream(runDefault, () => "/fake/agy")(model, context, { reasoning: "medium" }).result();
+	const effortIdx = defaultCalls[0]!.args.indexOf("--effort");
+	assert.notEqual(effortIdx, -1);
+	assert.equal(defaultCalls[0]!.args[effortIdx + 1], "medium");
+
+	const { run: runXhigh, calls: xhighCalls } = fakeRun(success({ text: "XHigh", toolCalls: [] }));
+	await createAntigravityStream(runXhigh, () => "/fake/agy")(model, context, { reasoning: "xhigh" }).result();
+	const xhighIdx = xhighCalls[0]!.args.indexOf("--effort");
+	assert.notEqual(xhighIdx, -1);
+	assert.equal(xhighCalls[0]!.args[xhighIdx + 1], "xhigh");
+});
+
+test("Antigravity catalog marks effort-suffixed slugs non-reasoning while keeping default configurable", () => {
+	assert.equal(model.id, "default");
+	assert.equal(model.reasoning, true);
+	assert.ok(model.thinkingLevelMap);
+	const fixedModels = ANTIGRAVITY_MODELS.filter((m) => m.id !== "default");
+	assert.ok(fixedModels.length > 0);
+	for (const fixed of fixedModels) {
+		assert.equal(fixed.reasoning, false, `expected ${fixed.id} reasoning=false`);
+		assert.equal(fixed.thinkingLevelMap, undefined, `expected ${fixed.id} to omit thinkingLevelMap`);
+	}
+});
