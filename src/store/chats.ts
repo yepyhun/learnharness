@@ -61,6 +61,18 @@ interface CachedChatSummary {
 }
 
 const summaryCache = new Map<string, CachedChatSummary>();
+const chatFileInvalidators = new Set<(file: string) => void>();
+
+/** Register a synchronous cache invalidator invoked on every writeChat / deleteChat. */
+export function onChatFileInvalidated(listener: (file: string) => void): () => void {
+	chatFileInvalidators.add(listener);
+	return () => { chatFileInvalidators.delete(listener); };
+}
+
+function invalidateChatFile(file: string): void {
+	summaryCache.delete(file);
+	for (const invalidate of chatFileInvalidators) invalidate(file);
+}
 
 function projectChatSummary(record: ChatRecord): ChatSummary | null {
 	const { messages, tree: _tree, turns: _turns, extractions: _extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, ...summary } = record;
@@ -104,7 +116,7 @@ function projectChatSummary(record: ChatRecord): ChatSummary | null {
 function writeChat(record: ChatRecord): void {
 	const file = chatFile(record.id);
 	writeFileAtomicSync(file, JSON.stringify({ ...record, version: CURRENT_CHAT_VERSION }, null, "\t"), { allowInPlaceFallback: true });
-	summaryCache.delete(file);
+	invalidateChatFile(file);
 }
 
 function getChat(id: string): ChatRecord | null {
@@ -271,7 +283,7 @@ function deleteChat(id: string): boolean {
 	try {
 		const file = chatFile(id);
 		fs.unlinkSync(file);
-		summaryCache.delete(file);
+		invalidateChatFile(file);
 		removeLeftoverTemps(file);
 		emit("chats-changed", {}); // only a real removal — the present-entry law
 		return true;

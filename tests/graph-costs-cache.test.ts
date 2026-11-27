@@ -39,4 +39,28 @@ describe("graphCosts per-chat extraction cache", () => {
 		assert.equal(chatStore.deleteChat(chat.id), true);
 		assert.equal(graphCosts().runs.length, 0);
 	});
+
+	it("immediately reflects same-length renameChat (Physics notes -> Biology notes) in graphCosts", () => {
+		const chat = chatStore.createChat("Physics notes");
+		chatStore.appendExtractionUsage(chat.id, {
+			startedAt: 2000,
+			at: "2026-01-01T00:00:00.000Z",
+			durationMs: 50,
+			stages: {
+				extractor: { model: "openai:gpt-4o-mini", steps: [] },
+				auditor: { model: "openai:gpt-4o-mini", steps: [] },
+			},
+		});
+
+		// Warm cache, then rename to an equal-length title immediately (and pin mtime to expose missing write-path invalidation).
+		const file = path.join(TMP_DATA, "chats", `${chat.id}.json`);
+		const fixedTime = new Date(1700000010000);
+		fs.utimesSync(file, fixedTime, fixedTime);
+		assert.equal(graphCosts().runs[0]?.title, "Physics notes");
+		chatStore.renameChat(chat.id, "Biology notes");
+		fs.utimesSync(file, fixedTime, fixedTime);
+		assert.equal(graphCosts().runs[0]?.title, "Biology notes");
+
+		assert.equal(chatStore.deleteChat(chat.id), true);
+	});
 });

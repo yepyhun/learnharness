@@ -11,6 +11,7 @@ import {
 	type NodeDeletionStats,
 } from "../core/graph-deletion.ts";
 import { extractionStatuses } from "../agent/subagents/extraction.ts";
+import { onChatFileInvalidated } from "../store/chats.ts";
 import { stores } from "./stores.ts";
 import { callCost } from "./pricing.ts";
 
@@ -33,12 +34,17 @@ export function graphView(): GraphSnapshot {
  *  dollars are inferred by the pure core fold (core/cost-summary.ts +
  *  prices.ts) — nothing here stores or caches money. */
 interface CachedChatExtraction {
-	mtimeMs: number;
-	size: number;
-	entry: { title: string; extractions: ExtractionRunUsage[] } | null;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
+	size: bigint;
+	entry: { title: string; extractions: ExtractionRunUsage[] };
 }
 
 const chatExtractionCache = new Map<string, CachedChatExtraction>();
+onChatFileInvalidated((file) => {
+	chatExtractionCache.delete(file);
+});
 
 export function graphCosts(): GraphCostSummary {
 	const summaries = stores.chatStore.listChats();
@@ -47,16 +53,22 @@ export function graphCosts(): GraphCostSummary {
 	for (const summary of summaries) {
 		const file = path.join(/* turbopackIgnore: true */ PATHS.chats, `${summary.id}.json`);
 		seen.add(file);
-		let stat: fs.Stats | null = null;
+		let stat: fs.BigIntStats | null = null;
 		try {
-			stat = fs.statSync(/* turbopackIgnore: true */ file);
+			stat = fs.statSync(/* turbopackIgnore: true */ file, { bigint: true });
 		} catch {
 			chatExtractionCache.delete(file);
 		}
 		if (stat) {
 			const cached = chatExtractionCache.get(file);
-			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-				if (cached.entry) chats.push(cached.entry);
+			if (
+				cached &&
+				cached.mtimeNs === stat.mtimeNs &&
+				cached.ctimeNs === stat.ctimeNs &&
+				cached.ino === stat.ino &&
+				cached.size === stat.size
+			) {
+				chats.push(structuredClone(cached.entry));
 				continue;
 			}
 		}
@@ -64,10 +76,20 @@ export function graphCosts(): GraphCostSummary {
 		const entry = record?.extractions?.length
 			? { title: record.title ?? summary.id, extractions: record.extractions }
 			: null;
-		if (stat) {
-			chatExtractionCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, entry });
+		if (entry) {
+			if (stat) {
+				chatExtractionCache.set(file, {
+					mtimeNs: stat.mtimeNs,
+					ctimeNs: stat.ctimeNs,
+					ino: stat.ino,
+					size: stat.size,
+					entry,
+				});
+			}
+			chats.push(structuredClone(entry));
+		} else {
+			chatExtractionCache.delete(file);
 		}
-		if (entry) chats.push(entry);
 	}
 	for (const key of chatExtractionCache.keys()) {
 		if (!seen.has(key)) chatExtractionCache.delete(key);
