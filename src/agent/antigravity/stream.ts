@@ -18,6 +18,7 @@ import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { externalCliEnv } from "../../core/auth-env.ts";
 import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
 import { toClaudeInput, type ClaudeContentBlock } from "../claude-code/transcript.ts";
+import { reportStreamActivity } from "../stream-watchdog.ts";
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
 import { getAntigravityBinary } from "./binary.ts";
 import {
@@ -196,7 +197,7 @@ function buildAgyArgs(
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
 		"--settings", JSON.stringify(settings),
-		"--print-timeout", "5m",
+		"--print-timeout", "30m",
 		...(modelId === "default" ? [] : ["--model", modelId]),
 		...(effort ? ["--effort", effort] : []),
 		...(resumeConversationId ? ["--resume", resumeConversationId] : []),
@@ -430,11 +431,14 @@ function createAntigravityStreamWithOwner(
 							}
 							if (event.event === "step_update" && event.step_update && typeof event.step_update === "object") {
 								const update = event.step_update as Record<string, unknown>;
-								if (typeof update.thought_delta === "string" && update.thought_delta) {
-									emitThinkingDelta(update.thought_delta);
+								const hasThought = typeof update.thought_delta === "string" && update.thought_delta.length > 0;
+								const hasText = typeof update.text_delta === "string" && update.text_delta.length > 0;
+								reportStreamActivity(options.signal, hasThought || hasText ? "content" : "progress");
+								if (hasThought) {
+									emitThinkingDelta(update.thought_delta as string);
 								}
-								if (typeof update.text_delta === "string" && update.text_delta) {
-									handleTextDelta(update.text_delta);
+								if (hasText) {
+									handleTextDelta(update.text_delta as string);
 								}
 							} else if (event.event === "result" && event.result && typeof event.result === "object") {
 								resultEvent = event.result as Record<string, unknown>;
@@ -593,7 +597,11 @@ function createAntigravityStreamWithOwner(
 					emitStartOnce();
 					return await live.sendTurn(
 						JSON.stringify({ event: "user", message: { content: prompt } }),
-						{ onThoughtDelta: emitThinkingDelta, onTextDelta: handleTextDelta },
+						{
+							onThoughtDelta: emitThinkingDelta,
+							onTextDelta: handleTextDelta,
+							onStepActivity: (kind) => reportStreamActivity(options.signal, kind),
+						},
 					);
 				};
 
@@ -621,7 +629,11 @@ function createAntigravityStreamWithOwner(
 					emitStartOnce();
 					return await activeLive.sendTurn(
 						JSON.stringify({ event: "user", message: { content: prompt } }),
-						{ onThoughtDelta: emitThinkingDelta, onTextDelta: handleTextDelta },
+						{
+							onThoughtDelta: emitThinkingDelta,
+							onTextDelta: handleTextDelta,
+							onStepActivity: (kind) => reportStreamActivity(options.signal, kind),
+						},
 					);
 				};
 

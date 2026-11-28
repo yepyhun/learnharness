@@ -61,6 +61,7 @@ const DISPOSE_CLOSE_WAIT_MS = 1000;
 export interface TurnCallbacks {
 	onThoughtDelta: (delta: string) => void;
 	onTextDelta: (delta: string) => void;
+	onStepActivity?: (kind: "progress" | "content") => void;
 }
 
 interface ActiveTurn {
@@ -226,11 +227,14 @@ export class LiveAgyProcess {
 			const turn = this.activeTurn;
 			if (!turn) return;
 			const update = event.step_update as Record<string, unknown>;
-			if (typeof update.thought_delta === "string" && update.thought_delta) {
-				turn.callbacks.onThoughtDelta(update.thought_delta);
+			const hasThought = typeof update.thought_delta === "string" && update.thought_delta.length > 0;
+			const hasText = typeof update.text_delta === "string" && update.text_delta.length > 0;
+			turn.callbacks.onStepActivity?.(hasThought || hasText ? "content" : "progress");
+			if (hasThought) {
+				turn.callbacks.onThoughtDelta(update.thought_delta as string);
 			}
-			if (typeof update.text_delta === "string" && update.text_delta) {
-				turn.callbacks.onTextDelta(update.text_delta);
+			if (hasText) {
+				turn.callbacks.onTextDelta(update.text_delta as string);
 			}
 			return;
 		}

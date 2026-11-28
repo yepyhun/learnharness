@@ -3,6 +3,7 @@ import type { SearchContext } from "../core/search.ts";
 import { chatGPTModel } from "./chatgpt-bridge.ts";
 import { chatGPTStream } from "./chatgpt-stream.ts";
 import { piModels } from "./models.ts";
+import { streamWatchdog } from "./stream-watchdog.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { workerRequestStream } from "./worker-request-admission.ts";
 
@@ -21,7 +22,7 @@ export async function openAIWebSearch(query: string, count: number, { model: job
 	// reasoning off would otherwise run at the provider's default; "low",
 	// not "minimal", because hosted search is refused at minimal effort.
 	const reasoning = model.reasoning && model.thinkingLevelMap?.off === null ? "low" as const : undefined;
-	const stream: StreamFunction = (target, context, options) => route(target, context, { ...options, reasoning });
+	const stream: StreamFunction = streamWatchdog((target, context, options) => route(target, context, { ...options, reasoning }));
 	const prompt = `Search the web for: ${query}\n\nList the ${count} most relevant results, one per line: one sentence on what the page says, followed by its citation.`;
 	let output: unknown;
 	const message = await workerRequestStream(stream)(model, normalizeContext({ messages: [{ role: "user", content: prompt, timestamp: Date.now() }] }), {

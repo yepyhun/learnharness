@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ import { antigravitySessionConfig, computeUsageDelta, disposeAllAntigravitySessi
 import { createAntigravityStream, parseToolCalls, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
 import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
 import { streamSideAnswer } from "../src/agent/side-chat.ts";
+import { streamWatchdog, type WatchdogTimer } from "../src/agent/stream-watchdog.ts";
 import { createWorkerRequestScope } from "../src/agent/worker-request-admission.ts";
 import { sanitizeUserSettings } from "../src/core/settings.ts";
 import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
@@ -928,4 +930,227 @@ test("Antigravity idle timeout triggers gracefulClose + --resume, concurrent inF
 	await lruCase.spawns[2]!.closePromise;
 	assert.equal(existsSync(lruCase.spawns[1]!.cwd), false);
 	assert.equal(existsSync(lruCase.spawns[2]!.cwd), false);
+});
+
+// ---------------------------------------------------------------------------
+// E6: Antigravity 30m ceiling, inToolBlock + non-delta step_update activity,
+//     and stall abort (0 Cold fallback + clean disposeSession)
+// ---------------------------------------------------------------------------
+
+function createWatchdogFakeClock() {
+	let now = 0;
+	let nextId = 1;
+	let scheduleCount = 0;
+	const timers = new Map<number, { id: number; dueAt: number; cb: () => void; cleared: boolean }>();
+	const waiters: Array<() => void> = [];
+
+	const handleMap = new WeakMap<WatchdogTimer, { id: number; dueAt: number; cb: () => void; cleared: boolean }>();
+	const setTimeoutFn = (cb: () => void, ms: number): WatchdogTimer => {
+		const id = nextId++;
+		scheduleCount++;
+		const entry = { id, dueAt: now + ms, cb, cleared: false };
+		timers.set(id, entry);
+		const handle: WatchdogTimer = { unref() {} };
+		handleMap.set(handle, entry);
+		for (const w of waiters.splice(0)) w();
+		return handle;
+	};
+	const clearTimeoutFn = (handle: WatchdogTimer): void => {
+		const entry = handleMap.get(handle);
+		if (entry) {
+			entry.cleared = true;
+			timers.delete(entry.id);
+		}
+	};
+
+	return {
+		get scheduleCount() { return scheduleCount; },
+		get activeCount() { return timers.size; },
+		setTimeoutFn,
+		clearTimeoutFn,
+		waitForScheduleCount(target: number): Promise<void> {
+			if (scheduleCount >= target) return Promise.resolve();
+			return new Promise<void>((resolve) => {
+				const check = () => {
+					if (scheduleCount >= target) resolve();
+					else waiters.push(check);
+				};
+				waiters.push(check);
+			});
+		},
+		advance(ms: number): void {
+			const target = now + ms;
+			while (true) {
+				let earliest: { id: number; dueAt: number; cb: () => void; cleared: boolean } | undefined;
+				for (const entry of timers.values()) {
+					if (entry.dueAt <= target && (!earliest || entry.dueAt < earliest.dueAt)) earliest = entry;
+				}
+				if (!earliest) break;
+				now = earliest.dueAt;
+				timers.delete(earliest.id);
+				if (!earliest.cleared) earliest.cb();
+			}
+			now = target;
+		},
+	};
+}
+
+test("E6: Antigravity passes --print-timeout 30m on both one-shot and persistent spawns", async (t) => {
+	t.after(async () => { await disposeAllAntigravitySessions(); });
+
+	const oneShot = fakeStreamRun(success("One-shot ok", ["One-shot ok"]));
+	const oneShotResult = await createAntigravityStream(oneShot.run, () => "/fake/agy")(model, context).result();
+	assert.equal(oneShotResult.stopReason, "stop");
+	const oneShotIdx = oneShot.calls[0]!.args.indexOf("--print-timeout");
+	assert.notEqual(oneShotIdx, -1);
+	assert.equal(oneShot.calls[0]!.args[oneShotIdx + 1], "30m");
+
+	const persistent = fakePersistentRun([
+		[{ conversationId: "conv-30m", events: turnEvents("Persistent ok", { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0 }, { conversationId: "conv-30m" }) }],
+	]);
+	t.after(() => { for (const s of persistent.spawns) s.kill(); });
+	const persResult = await createAntigravityStream(persistent.run, () => "/fake/agy")(model, context, { sessionId: "sess-30m" }).result();
+	assert.equal(persResult.stopReason, "stop");
+	const persIdx = persistent.spawns[0]!.args.indexOf("--print-timeout");
+	assert.notEqual(persIdx, -1);
+	assert.equal(persistent.spawns[0]!.args[persIdx + 1], "30m");
+});
+
+test("E6: inToolBlock JSON deltas and non-delta step_update frames keep watchdog alive on one-shot and persistent paths", { timeout: 10_000 }, async (t) => {
+	t.after(async () => { await disposeAllAntigravitySessions(); });
+
+	const toolSteps: Record<string, unknown>[] = [
+		// 1) Non-delta progress step_update during first-event phase (must keep 120s budget!)
+		{ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "planner_progress" } },
+		// 2) Enters inToolBlock === true (swallowed from text_delta emissions)
+		{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "<lh_tool_calls>\n" } },
+		// 3..6) Long tool JSON chunks while inToolBlock === true (never emitted as Pi events!)
+		{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: '[{"name":"quiz",' } },
+		{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: '"arguments":{' } },
+		{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: '"question":"40+2?"}}]' } },
+		{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "\n</lh_tool_calls>" } },
+	];
+	const fullRaw = '<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"40+2?"}}]\n</lh_tool_calls>';
+
+	for (const mode of ["one-shot", "persistent"] as const) {
+		const clock = createWatchdogFakeClock();
+		const children: ChildProcessWithoutNullStreams[] = [];
+		const run: RunAntigravity = () => {
+			const script = `
+				const events = ${JSON.stringify(toolSteps)};
+				const fullRaw = ${JSON.stringify(fullRaw)};
+				const persistent = ${mode === "persistent"};
+				let released = 0;
+				let waiters = [];
+				process.on("message", () => {
+					const w = waiters.shift();
+					if (w) w();
+					else released++;
+				});
+				const waitRelease = () => released > 0 ? (released--, Promise.resolve()) : new Promise((r) => waiters.push(r));
+				const emitAll = async () => {
+					if (persistent) {
+						process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-e6" }) + "\\n");
+					}
+					for (let i = 0; i < events.length; i++) {
+						process.stdout.write(JSON.stringify(events[i]) + "\\n");
+						process.send({ step: i });
+						await waitRelease();
+					}
+					process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: fullRaw, usage: { input_tokens: 20, output_tokens: 10, cache_read_tokens: 0 }, conversation_id: "conv-e6" } }) + "\\n");
+					if (!persistent) process.exit(0);
+				};
+				process.stdin.setEncoding("utf8");
+				if (persistent) {
+					let buf = "";
+					process.stdin.on("data", (chunk) => {
+						buf += chunk;
+						if (buf.includes("\\n")) { buf = ""; void emitAll(); }
+					});
+					process.stdin.on("end", () => process.exit(0));
+				} else {
+					process.stdin.on("data", () => {});
+					process.stdin.on("end", () => { void emitAll(); });
+				}
+			`;
+			const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe", "ipc"], windowsHide: true }) as ChildProcessWithoutNullStreams;
+			t.after(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } });
+			children.push(child);
+			return child;
+		};
+
+		const watched = streamWatchdog(createAntigravityStream(run, () => "/fake/agy"), {
+			firstEventTimeoutMs: 120_000,
+			idleEventTimeoutMs: 60_000,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+
+		const stream = watched(model, context, mode === "persistent" ? { sessionId: "sess-e6-toolblock" } : {});
+		const resultPromise = stream.result();
+
+		while (children.length === 0) await new Promise((r) => setImmediate(r));
+		const child = children[0]!;
+
+		let expectedSchedules = 2; // 1 initial arm + 1 for first step_update
+		for (let i = 0; i < toolSteps.length; i++) {
+			await Promise.all([once(child, "message"), clock.waitForScheduleCount(expectedSchedules)]);
+			// Step 0 is non-delta progress during first-event: advance 90s (> 60s idle, < 120s first-event!)
+			// Steps 1..5 are inToolBlock content deltas: advance 45s each (5 * 45s = 225s > 60s idle!)
+			clock.advance(i === 0 ? 90_000 : 45_000);
+			expectedSchedules++;
+			child.send({ next: i });
+		}
+
+		const result = await resultPromise;
+		assert.equal(result.stopReason, "toolUse", `${mode}: must complete toolUse without stalling`);
+		assert.equal(clock.activeCount, 0);
+	}
+});
+
+test("E6: mid-turn Antigravity stall kills child, skips Tier-3 Cold fallback, and disposes session cleanly", { timeout: 10_000 }, async (t) => {
+	const clock = createWatchdogFakeClock();
+	const { run, spawns } = fakePersistentRun([
+		[
+			{ conversationId: "conv-e6-stall", events: turnEvents("Turn 1 ok", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-e6-stall" }) },
+			{ hang: true },
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+
+	const watched = streamWatchdog(createAntigravityStream(run, () => "/fake/agy"), {
+		firstEventTimeoutMs: 120_000,
+		idleEventTimeoutMs: 60_000,
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+
+	const r1 = await watched(model, context, { sessionId: "sess-e6-stall" }).result();
+	assert.equal(r1.stopReason, "stop");
+	assert.equal(spawns.length, 1);
+	const sessionCwd = spawns[0]!.cwd;
+	assert.equal(existsSync(sessionCwd), true);
+
+	// Turn 2 on hot persistent process hangs silently
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, r1, { role: "user", content: "Hang now", timestamp: 1 }],
+	});
+	const turn2Stream = watched(model, ctx2, { sessionId: "sess-e6-stall" });
+	const turn2ResultPromise = turn2Stream.result();
+	// Wait until turn 2 prompt has been written to stdin
+	while (spawns[0]!.prompts.length < 2) await new Promise((r) => setImmediate(r));
+
+	clock.advance(120_000);
+	const r2 = await turn2ResultPromise;
+
+	assert.equal(r2.stopReason, "error");
+	assert.match(r2.errorMessage ?? "", /Stream stalled: timed out/);
+	await spawns[0]!.closePromise;
+	// Allow brief async rm(cwd) from disposeSession
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(spawns.length, 1, "stall abort must NOT run Tier-3 Cold fallback");
+	assert.equal(existsSync(sessionCwd), false, "disposeSession must clean up session cwd on stall");
+	assert.equal(clock.activeCount, 0);
 });
