@@ -60,12 +60,14 @@ function fakeHeadless(): HeadlessApi & { rendered: number[] } {
 }
 
 describe("notes transcriber", () => {
-	it("needsVision flags math-heavy, image-bearing and text-poor pages only", () => {
+	it("needsVision flags math-heavy, image-bearing, vector-figure and text-poor pages only", () => {
 		const page = { page: 1, text_length: 2000, image_count: 0, math_density: 0 };
-		assert.equal(needsVision(page), false, "a text-rich page keeps its pdfjs text");
+		assert.equal(needsVision(page), false, "a text-rich page without has_vector_figures keeps its pdfjs text (backwards compatible)");
 		assert.equal(needsVision({ ...page, math_density: 0.05 }), true);
 		assert.equal(needsVision({ ...page, image_count: 1 }), true);
 		assert.equal(needsVision({ ...page, text_length: 40 }), true, "scans and vector handwriting are text-poor");
+		assert.equal(needsVision({ ...page, has_vector_figures: false }), false, "a table-only page (has_vector_figures: false) does not trigger vision");
+		assert.equal(needsVision({ ...page, has_vector_figures: true }), true, "a vector-figure page (has_vector_figures: true) triggers vision");
 	});
 
 	it("a PDF transcribes its flagged pages in page order, billing each call", async () => {

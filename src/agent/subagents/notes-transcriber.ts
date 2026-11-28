@@ -66,8 +66,10 @@ export interface TranscribeOptions {
 }
 
 /** Pages whose pdfjs text can't stand in for the page itself. */
-export function needsVision(page: PdfPageInfo): boolean {
-	return page.math_density >= 0.03 || page.image_count > 0 || page.text_length < TEXT_POOR_BELOW;
+export function needsVision(
+	page: Pick<PdfPageInfo, "text_length" | "image_count" | "math_density"> & Partial<Pick<PdfPageInfo, "has_vector_figures">>,
+): boolean {
+	return page.math_density >= 0.03 || page.image_count > 0 || Boolean(page.has_vector_figures) || page.text_length < TEXT_POOR_BELOW;
 }
 
 /** One vision call over one image; returns the transcription text. */
