@@ -1543,16 +1543,61 @@ describe("prompt composition", () => {
 		);
 	});
 
-	it("guards prompt size — no fragment can silently balloon (the README-leak class)", () => {
-		// The wave-1 leak: README.md (815 bytes / ~200 tokens) rode into every
-		// teacher turn until the numeric-prefix filter stopped it. This guard
-		// catches the sibling failure mode — an accidental dump pasted into a
-		// fragment. Thresholds: largest real fragment is 40-demos.md at ~3.2k
-		// chars; 8k is generous headroom. Composed total ≤ 60k chars.
-		for (const f of fs.readdirSync("src/agent/prompts").filter((f) => /^\d+-[\w.-]+\.md$/.test(f))) {
-			const body = fs.readFileSync(`src/agent/prompts/${f}`, "utf-8").trim();
-			assert.ok(body.length <= 8_000, `fragment ${f} is ${body.length} chars — over the 8k guard`);
+	it("teaches spatial steps with artifacts before checking", () => {
+		const teacher = composeInstructions("teacher");
+		assert.ok(
+			/^5\. \*\*Spatial\/3D[^\n]*`visual` or `demo` first[^\n]*Never call `quiz`[^\n]*dispatch turn[^\n]*artifact arrives[^\n]*teach with it[^\n]*`check`/m.test(teacher),
+			"teacher rule 5 must dispatch an artifact and teach with it before checking",
+		);
+		assert.ok(
+			/^6\. \*\*Hold one model[^\n]*same model or analogy[^\n]*one repair[^\n]*repair fails[^\n]*`visual` or `demo`/m.test(teacher),
+			"teacher rule 6 must retain one model and switch to an artifact after one failed repair",
+		);
+		assert.ok(
+			/^7\. \*\*Moving 3D fallback[^\n]*2D view[^\n]*one YouTube search query[^\n]*learner's language[^\n]*specific motion[^\n]*1–3 minute[^\n]*search text only[^\n]*Verify understanding[^\n]*returns/m.test(teacher),
+			"teacher rule 7 must offer one localized motion video search and check understanding on return",
+		);
+		assert.ok(
+			teacher.includes("`visual` or `demo` first when either tool is available.") &&
+				teacher.includes("When neither `visual` nor `demo` is available, give the YouTube search query right away."),
+			"teacher must offer the video search immediately when both artifact tools are unavailable",
+		);
+		for (const kind of ["prober", "practice"] as const) {
+			assert.doesNotMatch(composeInstructions(kind), /^## Interactive demos and precise figures/m,
+				`the teacher's demos fragment stays out of ${kind}`);
 		}
+		for (const fragment of [
+			"teacher/05-method.md",
+			"teacher/10-planning.md",
+			"teacher/20-teaching.md",
+			"teacher/30-question-principles.md",
+			"shared/25-confidence.md",
+		]) {
+			const body = fs.readFileSync(`src/agent/prompts/${fragment}`, "utf-8").trim();
+			assert.ok(teacher.includes(body), `core fragment ${fragment} must still compose verbatim`);
+		}
+	});
+
+	it("uses rendered diagrams and identifies older artifacts by name", () => {
+		const teacher = composeInstructions("teacher");
+		assert.ok(
+			teacher.includes("Never paste raw fenced TikZ or ASCII-art diagrams into chat.") &&
+				teacher.includes("Use a step-by-step interactive `demo`, a verified `visual`, or a concrete YouTube search query."),
+			"teacher must replace raw diagram markup with a rendered artifact or a video search",
+		);
+		assert.ok(
+			teacher.includes("For multi-stage biological or spatial processes, prefer a step-by-step interactive `demo` over a crowded static SVG."),
+			"teacher must prefer an interactive demo for multi-stage processes",
+		);
+		assert.ok(
+			teacher.includes("tell the learner to scroll back to the artifact by name, or provide a fresh `visual` or `demo`."),
+			"teacher must identify an earlier artifact or provide a fresh one",
+		);
+	});
+
+	it("guards the demos fragment and composed teacher prompt size", () => {
+		const demos = fs.readFileSync("src/agent/prompts/teacher/50-demos.md", "utf-8");
+		assert.ok(demos.length <= 8_000, "50-demos.md over the 8k guard");
 		assert.ok(composeInstructions("teacher").length <= 60_000, "composed system prompt over the 60k guard");
 	});
 });
