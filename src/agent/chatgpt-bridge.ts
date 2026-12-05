@@ -14,6 +14,7 @@ interface Pending { op: string; resolve: (v: unknown) => void; reject: (e: Error
 interface BridgeState {
  status: ChatGPTStatus; stamp: Stamp; models: ChatGPTModel[]; catalogAccount: string | null;
  pending: Map<string, Pending>; controllers: Map<AbortController, boolean>; listeners: Set<() => void>; counter: number; catalogRequest: number;
+ catalogRefresh?: { sequence: number; completion: Promise<void> };
 }
 const key = Symbol.for("lh.chatgpt.bridge");
 const unavailable = (): ChatGPTStatus => ({ available: false, pending: false, allowBackgroundUse: true, activeId: null, accounts: [], error: null });
@@ -119,24 +120,37 @@ export async function refreshChatGPTModels(supported: Model<"openai-responses">[
  const state = bridge();
  if (!runtimeConnected()) { clearCatalog(state); return; }
  const sequence = ++state.catalogRequest;
- try {
-  const value = await chatGPTRequest<ModelsValue>("models");
-  if (sequence !== state.catalogRequest || !validStamp(value)) return;
-  acceptStatus(state, value);
-  if (value.epoch !== state.stamp.epoch || value.authorityRevision !== state.stamp.authorityRevision || value.accountId !== state.status.activeId || !chatGPTConnected()) return;
-  state.catalogAccount = value.accountId;
-  state.models = value.models.flatMap((entry) => {
-   const known = supported.find((m) => m.id === entry.id && m.api === "openai-responses");
-   if (!known) return [];
-   const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0 && n <= 10_000_000;
-   const contextWindow = valid(entry.contextWindow) ? entry.contextWindow : undefined;
-   const maxContextWindow = contextWindow !== undefined && valid(entry.maxContextWindow) && entry.maxContextWindow >= contextWindow ? entry.maxContextWindow : undefined;
-   return [{ ...known, provider: "chatgpt", name: entry.name, headers: undefined, samplingParams: undefined, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    [CATALOG_SCOPE]: { accountId: value.accountId!, epoch: value.epoch, authorityRevision: value.authorityRevision, selectedModelId: entry.id },
-    ...(contextWindow !== undefined ? { contextWindow, contextWindowSource: "account" as const } : {}),
-    ...(maxContextWindow !== undefined ? { maxContextWindow } : {}) }];
-  });
- } catch { if (sequence === state.catalogRequest) clearCatalog(state); }
+ const completion = (async () => {
+  try {
+   const value = await chatGPTRequest<ModelsValue>("models");
+   if (sequence !== state.catalogRequest || !validStamp(value)) return;
+   acceptStatus(state, value);
+   if (value.epoch !== state.stamp.epoch || value.authorityRevision !== state.stamp.authorityRevision || value.accountId !== state.status.activeId || !chatGPTConnected()) return;
+   state.catalogAccount = value.accountId;
+   state.models = value.models.flatMap((entry) => {
+    const known = supported.find((m) => m.id === entry.id && m.api === "openai-responses");
+    if (!known) return [];
+    const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0 && n <= 10_000_000;
+    const contextWindow = valid(entry.contextWindow) ? entry.contextWindow : undefined;
+    const maxContextWindow = contextWindow !== undefined && valid(entry.maxContextWindow) && entry.maxContextWindow >= contextWindow ? entry.maxContextWindow : undefined;
+    return [{ ...known, provider: "chatgpt", name: entry.name, headers: undefined, samplingParams: undefined, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+     [CATALOG_SCOPE]: { accountId: value.accountId!, epoch: value.epoch, authorityRevision: value.authorityRevision, selectedModelId: entry.id },
+     ...(contextWindow !== undefined ? { contextWindow, contextWindowSource: "account" as const } : {}),
+     ...(maxContextWindow !== undefined ? { maxContextWindow } : {}) }];
+   });
+  } catch { if (sequence === state.catalogRequest) clearCatalog(state); }
+ })();
+ state.catalogRefresh = { sequence, completion };
+ await completion;
+ // A superseded response is deliberately discarded. Its caller must not
+ // mistake that completion for a hydrated catalog while the winning read
+ // is still pending. Follow only actual newer requests, not invalidations.
+ let awaited = sequence;
+ while (state.catalogRefresh && state.catalogRefresh.sequence === state.catalogRequest && state.catalogRefresh.sequence > awaited) {
+  const current = state.catalogRefresh;
+  awaited = current.sequence;
+  await current.completion;
+ }
 }
 export function chatGPTAbortController(background = true): { controller: AbortController; release: () => void } {
  const state = bridge(); const controller = new AbortController(); state.controllers.set(controller, background);

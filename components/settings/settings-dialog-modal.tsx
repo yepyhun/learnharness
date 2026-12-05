@@ -19,8 +19,10 @@ import { HostDialog } from "@/components/host-dialog";
 import type { CloseOutcome } from "@/components/interaction-layers";
 import {
 	CURRENT_SETTINGS_VERSION,
+	resolveExpandByDefault,
 	type AppearanceSettings,
 	type CompactionSettings,
+	type DisclosureKind,
 	type GraphSettings,
 	type ModelsSettings,
 	type UserSettings,
@@ -33,7 +35,7 @@ import { MENU_CLOSE_EVENT, MENU_OPEN_EVENT } from "@/components/menu-shell";
 import { notifySettingsSaved } from "@/components/settings-signal";
 import { KeysSection } from "./keys-section.tsx";
 import { Hint } from "@/components/ui/hint";
-import { AppearanceSection, GraphSection } from "./appearance-section.tsx";
+import { AppearanceSection, GraphSection, StartExpandedSwitches } from "./appearance-section.tsx";
 import { KeyboardSection } from "./keyboard-section.tsx";
 import { PluginsSection } from "./plugins-section.tsx";
 import { PluginSettingsPage } from "./plugin-settings-page.tsx";
@@ -397,6 +399,15 @@ export function SettingsDialogBody({
 		}
 	}
 
+	// Each click flips the last acknowledged value via the host's serialized queue.
+	function toggleDisclosure(kind: DisclosureKind) {
+		void write("appearance", (current) => {
+			const appearance = current?.appearance;
+			const open = resolveExpandByDefault(appearance?.expandByDefault)[kind];
+			return { ...appearance, expandByDefault: { ...appearance?.expandByDefault, [kind]: !open } };
+		});
+	}
+
 	const frame = (
 		<div
 			tabIndex={-1}
@@ -563,6 +574,7 @@ export function SettingsDialogBody({
 											write("appearance", next)
 										}
 									/>
+									<StartExpandedSwitches onToggle={toggleDisclosure} />
 								</SettingsSection>
 							)}
 							{active === "graph" && (

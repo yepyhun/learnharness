@@ -141,15 +141,16 @@ export const extraction = createExtractionPipeline({
 	getChunkTokens: () => effectiveSettings().graph.extractionChunkTokens,
 	getLanguage: () => effectiveSettings().agent.language,
 	stageProvider: (role) => resolveStageProvider(role),
-	prepareStages: async () => {
-		const providers = new Set<string>();
-		for (const role of ["extractor", "auditor"] as const) {
-			const provider = resolveStageProvider(role);
-			if (provider && isSubscriptionProvider(provider)) providers.add(provider);
-		}
-		for (const provider of providers) {
-			await refreshConnectionCatalog(provider);
-		}
+	prepareStages: () => {
+		const providers = [resolveStageProvider("extractor"), resolveStageProvider("auditor")];
+		// Do not contact a catalog when one stage has no configured model.
+		if (providers.some((provider) => !provider)) return undefined;
+		const chatGPT = providers.includes("chatgpt");
+		const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
+		if (!chatGPT && !native) return undefined;
+		// The native provider IDs share one snapshot transport. Refresh each
+		// needed transport once, through the existing catalog owner.
+		return refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native);
 	},
 	// BYOK (owner, 2026-09-22): the extraction stages resolve the chain —
 	// role override → slot → NOTHING — read FRESH per stage call; an empty

@@ -5,6 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
+import { ActivityProvider, useActivity } from "../components/activity-dock.tsx";
+import { ServerEventsProvider } from "../components/server-events.tsx";
 import {
 	CoverageMenuBlock,
 	CoverageMenuBody,
@@ -314,8 +316,95 @@ describe("requestExtract (manual extract HTTP contract)", () => {
 	});
 });
 
-describe("CoverageMenuBlock — fast failure leaves Running state cleanly", () => {
-	it("exits optimistic Running state and renders error when extraction fails before coverage poll sees running:true", async () => {
+describe("CoverageMenuBlock — overlapping activity, poll and POST reads", () => {
+	it("reconciles after a POST and publishes slow reads without poll starvation", async (t) => {
+		const dom = parseHTML("<html><body><div id='root'></div></body></html>");
+		const pending: ((response: Response) => void)[] = [];
+		let holdReads = false;
+		const globals = {
+			window: dom.window,
+			document: dom.document,
+			HTMLElement: dom.window.HTMLElement,
+			Element: dom.window.Element,
+			Node: dom.window.Node,
+			SVGElement: dom.window.SVGElement,
+			IS_REACT_ACT_ENVIRONMENT: true,
+			fetch: async (input: unknown, init?: RequestInit) => {
+				const url = String(input);
+				if (url === "/api/activity") return Response.json({ jobs: [], extractions: [] });
+				if (url === "/api/chats/chat_overlap") {
+					if (holdReads) return new Promise<Response>(resolve => pending.push(resolve));
+					return Response.json({ coverage: coverage() });
+				}
+				if (url === "/api/graph/coverage/extract" && init?.method === "POST") {
+					return Response.json({ started: true }, { status: 202 });
+				}
+				throw new Error(`Unexpected fetch: ${url}`);
+			},
+		};
+		const saved = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+		for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+		const { createRoot } = await import("react-dom/client");
+		const root = createRoot(dom.document.getElementById("root")!);
+		const connect = () => ({ close() {}, onOpen() {}, onEvent() {} });
+		function RefreshActivity() {
+			const { refresh } = useActivity();
+			return <button id="refresh" onClick={refresh}>Refresh activity</button>;
+		}
+		const extract = () => dom.document.querySelector('[data-testid="ctx-extract"]') as HTMLButtonElement;
+		const refresh = () => (dom.document.querySelector("#refresh") as HTMLButtonElement).click();
+		const reply = async (response: Response) => {
+			assert.equal(pending.length, 1, "at most one coverage request in flight");
+			await act(async () => pending.shift()!(response));
+		};
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		try {
+			await act(async () => root.render(<ServerEventsProvider connect={connect}><ActivityProvider><RefreshActivity /><CoverageMenuBlock chatId="chat_overlap" /></ActivityProvider></ServerEventsProvider>));
+			assert.equal(extract().disabled, false);
+			holdReads = true;
+			await act(async () => refresh()); // a pre-POST activity read is pending
+			assert.equal(pending.length, 1);
+			await act(async () => extract().click()); // POST + activity refresh overlap that read
+			assert.equal(extract().textContent, "Running");
+			await reply(Response.json({ coverage: coverage() }));
+			assert.equal(extract().textContent, "Running", "pre-POST snapshot cannot settle the click");
+			await reply(new Response(null, { status: 503 }));
+			assert.equal(extract().disabled, false);
+			assert.match(dom.document.body.textContent!, /Could not refresh extraction status/);
+
+			await act(async () => refresh());
+			await reply(Response.json({ coverage: coverage({ running: true }) }));
+			assert.equal(extract().textContent, "Running");
+			await act(async () => t.mock.timers.tick(2000));
+			await act(async () => t.mock.timers.tick(6000)); // more polls due while a GET is held
+			await reply(Response.json({ coverage: coverage({ running: false }) }));
+			assert.equal(extract().textContent, "Extract", "slow completed read must not be superseded by later poll starts");
+			assert.equal(extract().disabled, false);
+			await reply(Response.json({ coverage: coverage() }));
+			assert.equal(pending.length, 0);
+		} finally {
+			await act(async () => root.unmount());
+			for (const resolve of pending) resolve(new Response(null, { status: 503 }));
+			t.mock.timers.reset();
+			for (const [k, desc] of saved) {
+				if (desc) Object.defineProperty(globalThis, k, desc);
+				else delete (globalThis as Record<string, unknown>)[k];
+			}
+		}
+	});
+});
+
+describe("CoverageMenuBlock — settles the click even without a running observation", () => {
+	const failure = "Extraction failed. Check the server logs for details.";
+	const refusal = "No model configured — set up your models first";
+	const cases = [
+		{ name: "fast failure", post: () => Response.json({ started: true }, { status: 202 }), before: null, after: failure, error: failure },
+		{ name: "fresh refusal with an older server error", post: () => Response.json({ error: refusal }, { status: 503 }), before: failure, after: failure, error: refusal },
+		{ name: "nothing uncovered", post: () => Response.json({ started: false }, { status: 200 }), before: null, after: null, error: null },
+		{ name: "already finished after 409", post: () => Response.json({ error: "Already running" }, { status: 409 }), before: null, after: null, error: null },
+		{ name: "failed status read after admission", post: () => Response.json({ started: true }, { status: 202 }), before: null, after: null, error: "Could not refresh extraction status.", readFailed: true },
+	];
+	for (const scenario of cases) it(scenario.name, async () => {
 		const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 		let coverageReads = 0;
 		const globals = {
@@ -330,16 +419,17 @@ describe("CoverageMenuBlock — fast failure leaves Running state cleanly", () =
 				const url = String(input);
 				if (url === "/api/chats/chat_fast_fail" && (!init?.method || init.method === "GET")) {
 					coverageReads++;
+					if (coverageReads >= 2 && scenario.readFailed) return new Response(null, { status: 503 });
 					return Response.json({
 						coverage: coverage({
 							running: false,
 							uncoveredTokens: 2048,
-							lastError: coverageReads >= 2 ? "Extraction failed. Check the server logs for details." : null,
+							lastError: coverageReads >= 2 ? scenario.after : scenario.before,
 						}),
 					});
 				}
 				if (url === "/api/graph/coverage/extract" && init?.method === "POST") {
-					return Response.json({ started: true }, { status: 202 });
+					return scenario.post();
 				}
 				throw new Error(`Unexpected fetch: ${url}`);
 			},
@@ -363,11 +453,10 @@ describe("CoverageMenuBlock — fast failure leaves Running state cleanly", () =
 				button.click();
 			});
 			const btnAfter = dom.document.querySelector('[data-testid="ctx-extract"]') as HTMLButtonElement;
-			assert.equal(btnAfter.textContent, "Extract", "fast failure must NOT remain stuck in Running");
+			assert.equal(btnAfter.textContent, "Extract", "completed POST must NOT remain stuck in Running");
 			assert.equal(btnAfter.disabled, false, "Extract button is re-enabled for retry");
 			const errEl = dom.document.querySelector('[data-testid="ctx-coverage-error"]');
-			assert.ok(errEl, "error message surfaces after fast failure");
-			assert.match(errEl.textContent ?? "", /Extraction failed/);
+			assert.equal(errEl?.textContent ?? null, scenario.error);
 		} finally {
 			await act(async () => {
 				root.unmount();

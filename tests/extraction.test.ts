@@ -51,7 +51,6 @@ import {
 	ExtractionStageUnavailableError,
 	formatExtractionError,
 	isChatExtractionRunning,
-	normalizeSessionAnchor,
 	NotesImportError,
 	extractionStatuses,
 	transcriptView,
@@ -2555,6 +2554,25 @@ describe("notes import completion and retry reliability", () => {
 		await assert.rejects(createExtractionPipeline({ chatStore, graphStore: ledgers, extractor: submitModel("submit_findings", NOTES_FINDINGS), auditor: submitModel("submit_review", NOTES_VERDICT), providerKeyMissing: () => providerKeyMissing("openai", ["cheap"]) }).importNotes(input), ProviderKeyMissingError);
 	});
 
+	it("readiness refusals do not persist a phantom source record", async () => {
+		const unconfigured = memoryLedgers();
+		await assert.rejects(createExtractionPipeline({ chatStore, graphStore: unconfigured }).importNotes(input), ModelsNotConfiguredError);
+		assert.deepEqual(unconfigured.readSources(), []);
+
+		const keyless = memoryLedgers();
+		await assert.rejects(
+			createExtractionPipeline({
+				chatStore,
+				graphStore: keyless,
+				extractor: submitModel("submit_findings", NOTES_FINDINGS),
+				auditor: submitModel("submit_review", NOTES_VERDICT),
+				providerKeyMissing: () => providerKeyMissing("openai", ["cheap"]),
+			}).importNotes(input),
+			ProviderKeyMissingError,
+		);
+		assert.deepEqual(keyless.readSources(), []);
+	});
+
 	it("isolates an ordinary failed chunk, reports partial, and keeps earlier/later merges and usage", async () => {
 		const ledgers = memoryLedgers();
 		let calls = 0;
@@ -2879,61 +2897,10 @@ describe("PDF and image imports (issue #285): transcription before extraction", 
 	});
 });
 
-// ─── #934 & #568: anchor normalization, readiness order, error lifecycle, startExtraction ──
-
-describe("normalizeSessionAnchor & session anchor normalization (#934)", () => {
-	it("unwraps TEACHER [id] and [id] wrappers while rejecting adversarial inputs", () => {
-		assert.equal(normalizeSessionAnchor("msg_1"), "msg_1");
-		assert.equal(normalizeSessionAnchor("  msg_1  "), "msg_1");
-		assert.equal(normalizeSessionAnchor("[msg_1]"), "msg_1");
-		assert.equal(normalizeSessionAnchor("[ msg_1 ]"), "msg_1");
-		assert.equal(normalizeSessionAnchor("TEACHER [msg_1]"), "msg_1");
-		assert.equal(normalizeSessionAnchor("teacher [ msg_1 ]"), "msg_1");
-		// Adversarial strings do NOT unwrap into valid bare ids:
-		assert.equal(normalizeSessionAnchor(""), "");
-		assert.equal(normalizeSessionAnchor("   "), "");
-		assert.equal(normalizeSessionAnchor("[]"), "[]");
-		assert.equal(normalizeSessionAnchor("[a b]"), "[a b]");
-		assert.equal(normalizeSessionAnchor("TEACHER [msg_1] trailing"), "TEACHER [msg_1] trailing");
-		assert.equal(normalizeSessionAnchor("[[msg_1]]"), "[[msg_1]]");
-		assert.equal(normalizeSessionAnchor("LEARNER [msg_1]"), "LEARNER [msg_1]");
-	});
-
-	it("accepts wrapped TEACHER [a2] in session submit while still refusing adversarial anchors", async () => {
-		const { chatId } = fixtureChat();
-		const ledgers = memoryLedgers();
-		const submit = (messageId: string): FauxResponseStep => () =>
-			fauxAssistantMessage(
-				[
-					fauxToolCall(
-						"submit_findings",
-						{
-							propositions: [{ id: "p1", name: "Normalized", statement: "Normalized anchor claim.", aliases: [], messageId }],
-							chains: [],
-						} as ToolCall["arguments"],
-						{ id: "norm-call" },
-					),
-				],
-				{ stopReason: "toolUse" },
-			);
-		const pipeline = createExtractionPipeline({
-			chatStore,
-			graphStore: ledgers,
-			extractor: fauxEngine([
-				submit("LEARNER [a2]"),
-				submit("TEACHER [a2] extra"),
-				submit("TEACHER [u1]"),
-				submit("  TEACHER [ a2 ]  "),
-			]),
-			auditor: submitModel("submit_review", { links: [] }),
-		});
-		assert.deepEqual(await pipeline.runExtraction(chatId), { nodes: 1, chains: 0 });
-		assert.deepEqual(ledgers.readNodes()[0]!.provenance, [{ chatId, messageId: "a2" }]);
-	});
-});
+// ─── #934: readiness order, error lifecycle, startExtraction ──
 
 describe("prepareStages, stageProvider readiness order, and sanitized errors (#934)", () => {
-	it("runs prepareStages BEFORE re-reading the chat and BEFORE readiness checks; concurrent delete → not_found without setting lastError", async () => {
+	it("claims and advertises the run during catalog preparation; concurrent deletion prevents work", async () => {
 		const { chatId } = fixtureChat();
 		const ledgers = memoryLedgers();
 		const order: string[] = [];
@@ -2959,6 +2926,7 @@ describe("prepareStages, stageProvider readiness order, and sanitized errors (#9
 
 		const pending = pipeline.startExtraction(chatId);
 		assert.equal(isChatExtractionRunning(chatId), true, "in-flight during prepareStages");
+		assert.equal(extractionStatuses().find((run) => run.chatId === chatId)?.phase, "queued");
 		assert.deepEqual(await pipeline.startExtraction(chatId), { status: "already_running" }, "single-flight blocks during prepareStages");
 		// Delete chat while prepareStages is awaiting
 		chatStore.deleteChat(chatId);
@@ -2970,6 +2938,28 @@ describe("prepareStages, stageProvider readiness order, and sanitized errors (#9
 		assert.equal(extractionError(chatId), null, "not_found must not write lastError");
 	});
 
+	it("abort during catalog preparation prevents any stage admission or usage, then releases the claim", async () => {
+		const { chatId } = fixtureChat();
+		const ledgers = memoryLedgers();
+		let release!: () => void;
+		const preparation = new Promise<void>((resolve) => { release = resolve; });
+		const pipeline = createExtractionPipeline({
+			chatStore, graphStore: ledgers, prepareStages: () => preparation,
+			engineFor: () => { throw new Error("cancelled run must not resolve engines"); },
+		});
+		const pending = pipeline.startExtraction(chatId);
+		try {
+			assert.equal(abortExtraction(chatId), true);
+		} finally {
+			release();
+		}
+		assert.deepEqual(await pending, { status: "cancelled" });
+		assert.equal(isChatExtractionRunning(chatId), false);
+		assert.equal(extractionStatuses().some((run) => run.chatId === chatId), false);
+		assert.equal(extractionError(chatId), null);
+		assert.equal(ledgers.readCoverage().length, 0);
+		assert.equal(chatStore.getChat(chatId)?.extractions?.length ?? 0, 0);
+	});
 	it("checks config -> providerKeyMissing -> engineFor strictly, and sanitizes ExtractionStageUnavailableError secrets", async () => {
 		const { chatId } = fixtureChat();
 		const ledgers = memoryLedgers();
@@ -3029,7 +3019,7 @@ describe("prepareStages, stageProvider readiness order, and sanitized errors (#9
 });
 
 describe("formatExtractionError, lastError lifecycle, and 200-entry LRU (#934)", () => {
-	it("never leaks raw error messages, secrets, or stack traces; allows curated subscription errors <= 240 chars", () => {
+	it("classifies errors without returning raw error messages, secrets, or stack traces", () => {
 		const secretErr = new Error("Upstream exploded: Authorization: Bearer eyJhbGciOi.secret key=sk-proj-abc123456789\n  at foo (bar.ts:1:1)");
 		const formatted = formatExtractionError(secretErr);
 		assert.ok(!formatted.includes("Bearer"));
@@ -3038,7 +3028,7 @@ describe("formatExtractionError, lastError lifecycle, and 200-entry LRU (#934)",
 		assert.equal(formatted, "Extraction failed. Check the server logs for details.");
 
 		const curated = "ChatGPT plan usage limit reached. Manage usage at https://chatgpt.com/settings/usage. No API-key fallback was used.";
-		assert.equal(formatExtractionError(new Error(curated)), curated);
+		assert.equal(formatExtractionError(new Error(curated)), "Extraction was rate-limited by the provider. Try again later.");
 
 		const poisonedCurated = "Leaked sk-proj-abc123456789 No API-key fallback was used.";
 		assert.equal(formatExtractionError(new Error(poisonedCurated)), "Extraction failed. Check the server logs for details.");

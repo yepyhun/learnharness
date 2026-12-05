@@ -187,84 +187,41 @@ export interface AgentBuildOptions {
  * learner cannot answer while a turn is in flight (per-chat 409), so a
  * cleanly-posed question MUST always end the turn. Practice's problem pose
  * has the same wait-for-the-learner contract, including mixed output/problem
- * batches; failed poses must still retry. maxTurns is gone
+ * batches; failed poses must still retry. Prober's `probe_done` has the same
+ * clean-stop contract: once `probe_done` concludes cleanly (`!isError` and
+ * `details.ok !== false`), the turn ends immediately so the queued handoff
+ * steer wakes the teacher without a redundant closing turn. A batch with
+ * only refused or errored `probe_done` calls can still retry; any matching
+ * clean result has already concluded the probe. maxTurns is gone
  * (owner ruling 2026-09-25: no maximum-agent-turns net on the teaching
  * turn).
  */
 function makeQuestionStopper(kind: AgentKind) {
 	return (context: {
 		message: { content: Array<{ type: string; id?: string; name?: string }> };
-		toolResults: Array<{ toolCallId: string; isError?: boolean }>;
+		toolResults: Array<{ toolCallId: string; isError?: boolean; details?: unknown }>;
 	}): boolean => {
-		const called = new Set(
-			context.message.content
-				.filter((c) => c.type === "toolCall" && c.name !== undefined && (
-					(QUESTION_TOOLS as readonly string[]).includes(c.name) ||
-					(kind === "practice" && c.name === PRACTICE_PROBLEM_TOOL)
-				))
-				.map((c) => c.id!),
-		);
-		if (called.size === 0) return false;
-		// Stop only when every question/problem pose resolved cleanly.
-		for (const result of context.toolResults) {
-			if (called.has(result.toolCallId) && result.isError) return false;
-		}
-		return true;
-	};
-}
-
-const EMPTY_REACTION_REMINDER =
-	"The learner has answered the question. Your previous response was empty. Start the next turn now: respond to that answer and continue the lesson without waiting for another learner message.";
-const PREDICTION_CHECK_REMINDER =
-	"The learner answered your prediction and you resolved it, but your turn ended without the step's check. Continue now: finish teaching the step if anything is missing, then pose its check, without waiting for another learner message.";
-const EMPTY_TWICE_ERROR = "The model returned an empty response twice. Retry to continue from your saved answer.";
-
-/**
- * One bounded continuation after a learner's question answer (#482, ported
- * from #480). Some models complete the answer reaction with nothing for the
- * learner, or (teacher, after a prediction) resolve it in prose and stop
- * without the step's check; either way the lesson idles until "go on".
- *
- * Owed only when the run starts from a successful built-in question answer
- * in the prober or teacher. Practice, plugin questions and the Claude Code
- * engine (which drops system messages, so the reminder could not reach it)
- * keep the normal stop. At most one continuation per answer: a second empty
- * reaction becomes a failed turn with Retry; a second prose-only reaction
- * stands as teaching.
- */
-function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage[], provider: string) {
-	const last = messages.at(-1);
-	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER || last?.role !== "toolResult" || last.isError ||
-		!(QUESTION_TOOLS as readonly string[]).includes(last.toolName) || !needsContinuation(messages as LhMessage[])) return undefined;
-	const afterPrediction = kind === "teacher" && answeredQuestionType(messages) === "predict";
-	let delivered = false;
-	let used: "empty" | "prediction" | undefined;
-	let reminder: string | undefined;
-	const terminal = (message: AgentMessage) => message.role === "assistant" && message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
-	return {
-		/** message_end: track learner-facing output; classify a second empty reaction
-		 * before the loop and downstream listeners consume it (existing Retry path). */
-		observe(message: AgentMessage): void {
-			if (deliversLearnerOutput(message)) delivered = true;
-			else if (used === "empty" && !delivered && terminal(message)) {
-				Object.assign(message, { stopReason: "error", errorMessage: EMPTY_TWICE_ERROR });
+		const questionCalled = new Set<string>();
+		const probeDoneCalled = new Set<string>();
+		for (const c of context.message.content) {
+			if (c.type !== "toolCall" || c.name === undefined || c.id === undefined) continue;
+			if ((QUESTION_TOOLS as readonly string[]).includes(c.name) || (kind === "practice" && c.name === PRACTICE_PROBLEM_TOOL)) {
+				questionCalled.add(c.id);
+			} else if (kind === "prober" && c.name === "probe_done") {
+				probeDoneCalled.add(c.id);
 			}
-		},
-		finish(turn: AgentTurnContext, signal: AbortSignal | undefined, requestCycle: AgentBuildOptions["requestCycle"]): AgentTurnDecision | undefined {
-			if (used || signal?.aborted || !terminal(turn.message)) return undefined;
-			if (!delivered) { used = "empty"; reminder = EMPTY_REACTION_REMINDER; }
-			else if (afterPrediction) { used = "prediction"; reminder = PREDICTION_CHECK_REMINDER; }
-			else return undefined;
-			// Normal admission, usage and steering still apply; no learner input or tool replay.
-			requestCycle?.oweForegroundContinuation();
-			return { action: "continue" };
-		},
-		/** The hidden reminder rides the continuation request only; settlement filters system messages. */
-		takeReminder(): AgentMessage | undefined {
-			const text = reminder;
-			reminder = undefined;
-			return text ? { role: "system", content: text, timestamp: Date.now() } : undefined;
-		},
+		}
+		if (questionCalled.size === 0 && probeDoneCalled.size === 0) return false;
+		const resultsById = new Map(context.toolResults.map((result) => [result.toolCallId, result]));
+		const allQuestionsClean = questionCalled.size > 0 && [...questionCalled].every((id) => {
+			const result = resultsById.get(id);
+			return result !== undefined && !result.isError;
+		});
+		const anyProbeDoneClean = [...probeDoneCalled].some((id) => {
+			const result = resultsById.get(id);
+			return result !== undefined && !result.isError && (result.details as { ok?: unknown } | null | undefined)?.ok !== false;
+		});
+		return allQuestionsClean || anyProbeDoneClean;
 	};
 }
 
@@ -277,18 +234,13 @@ function isEmptyLengthResponse(message: AssistantMessage): boolean {
 	);
 }
 
-function emptyLengthErrorMessage(message: AssistantMessage, model: Model<Api>): string {
-	const limit = Number.isFinite(model.maxTokens) && model.maxTokens > 0
-		? `${model.maxTokens}-token output limit`
-		: "output token limit";
-	const hasThinking = message.content.some((block) => block.type === "thinking");
-	const summary = hasThinking
-		? `The model reached its ${limit} while reasoning and produced no visible reply.`
-		: `The model reached its ${limit} before producing a reply.`;
-	const guidance = model.provider === CUSTOM_PROVIDER.id
-		? "Raise the model's max output tokens in Settings → Providers → Custom endpoint, lower the reasoning effort, or retry."
-		: "Lower the reasoning effort or retry.";
-	return `${summary} ${guidance}`;
+function emptyLengthErrorMessage(model: Model<Api>): string {
+	// The engine's model metadata is not necessarily the limit used by the
+	// provider for this call (custom endpoint pins can change mid-run).
+	const customGuidance = model.provider === CUSTOM_PROVIDER.id
+		? " Check the model's maximum output in Settings → Providers → Custom endpoint."
+		: "";
+	return `The model hit an output limit before this response produced a reply. Lower the thinking level if supported.${customGuidance} If Retry isn't available, send a new message to continue.`;
 }
 
 function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Api>): AssistantMessage {
@@ -296,7 +248,7 @@ function normalizeEmptyLengthResponse(message: AssistantMessage, model: Model<Ap
 	return {
 		...message,
 		stopReason: "error",
-		errorMessage: emptyLengthErrorMessage(message, model),
+		errorMessage: emptyLengthErrorMessage(model),
 	};
 }
 
@@ -365,6 +317,61 @@ function guardEmptyLengthStream(streamFn: StreamFunction): StreamFunction {
 			}
 		})();
 		return output;
+	};
+}
+
+const EMPTY_REACTION_REMINDER =
+	"The learner has answered the question. Your previous response was empty. Start the next turn now: respond to that answer and continue the lesson without waiting for another learner message.";
+const PREDICTION_CHECK_REMINDER =
+	"The learner answered your prediction and you resolved it, but your turn ended without the step's check. Continue now: finish teaching the step if anything is missing, then pose its check, without waiting for another learner message.";
+const EMPTY_TWICE_ERROR = "The model returned an empty response twice. Retry to continue from your saved answer.";
+
+/**
+ * One bounded continuation after a learner's question answer (#482, ported
+ * from #480). Some models complete the answer reaction with nothing for the
+ * learner, or (teacher, after a prediction) resolve it in prose and stop
+ * without the step's check; either way the lesson idles until "go on".
+ *
+ * Owed only when the run starts from a successful built-in question answer
+ * in the prober or teacher. Practice, plugin questions and the Claude Code
+ * engine (which drops system messages, so the reminder could not reach it)
+ * keep the normal stop. At most one continuation per answer: a second empty
+ * reaction becomes a failed turn with Retry; a second prose-only reaction
+ * stands as teaching.
+ */
+function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage[], provider: string) {
+	const last = messages.at(-1);
+	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER || last?.role !== "toolResult" || last.isError ||
+		!(QUESTION_TOOLS as readonly string[]).includes(last.toolName) || !needsContinuation(messages as LhMessage[])) return undefined;
+	const afterPrediction = kind === "teacher" && answeredQuestionType(messages) === "predict";
+	let delivered = false;
+	let used: "empty" | "prediction" | undefined;
+	let reminder: string | undefined;
+	const terminal = (message: AgentMessage) => message.role === "assistant" && message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
+	return {
+		/** message_end: track learner-facing output; classify a second empty reaction
+		 * before the loop and downstream listeners consume it (existing Retry path). */
+		observe(message: AgentMessage): void {
+			if (deliversLearnerOutput(message)) delivered = true;
+			else if (used === "empty" && !delivered && terminal(message)) {
+				Object.assign(message, { stopReason: "error", errorMessage: EMPTY_TWICE_ERROR });
+			}
+		},
+		finish(turn: AgentTurnContext, signal: AbortSignal | undefined, requestCycle: AgentBuildOptions["requestCycle"]): AgentTurnDecision | undefined {
+			if (used || signal?.aborted || !terminal(turn.message)) return undefined;
+			if (!delivered) { used = "empty"; reminder = EMPTY_REACTION_REMINDER; }
+			else if (afterPrediction) { used = "prediction"; reminder = PREDICTION_CHECK_REMINDER; }
+			else return undefined;
+			// Normal admission, usage and steering still apply; no learner input or tool replay.
+			requestCycle?.oweForegroundContinuation();
+			return { action: "continue" };
+		},
+		/** The hidden reminder rides the continuation request only; settlement filters system messages. */
+		takeReminder(): AgentMessage | undefined {
+			const text = reminder;
+			reminder = undefined;
+			return text ? { role: "system", content: text, timestamp: Date.now() } : undefined;
+		},
 	};
 }
 
