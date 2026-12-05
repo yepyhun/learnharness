@@ -11,7 +11,15 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { getAntigravityBinary } from "../src/agent/antigravity/binary.ts";
 import { antigravitySessionConfig, computeUsageDelta, disposeAllAntigravitySessions } from "../src/agent/antigravity/live-processes.ts";
-import { createAntigravityStream, parseToolCalls, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
+import {
+	AGY_HARD_TURN_BYTE_LIMIT,
+	buildChunkedTurnPayloads,
+	createAntigravityStream,
+	MAX_AGY_USER_TURN_BYTES,
+	parseToolCalls,
+	splitUtf8ByByteLimit,
+	type RunAntigravity,
+} from "../src/agent/antigravity/stream.ts";
 import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
 import { streamSideAnswer } from "../src/agent/side-chat.ts";
 import { streamWatchdog, type WatchdogTimer } from "../src/agent/stream-watchdog.ts";
@@ -337,6 +345,7 @@ test("Antigravity forwards --model and --effort for family slugs and omits --eff
 interface PersistentTurnScript {
 	conversationId?: string;
 	events?: Record<string, unknown>[];
+	delayMs?: number;
 	exitCode?: number;
 	exitAfter?: boolean;
 	hang?: boolean;
@@ -347,6 +356,7 @@ interface PersistentSpawnRecord {
 	cwd: string;
 	settings: Record<string, unknown>;
 	prompts: string[];
+	rawLines: string[];
 	closed: boolean;
 	closePromise: Promise<void>;
 	kill: () => void;
@@ -364,6 +374,7 @@ function fakePersistentRun(spawnsSpec: PersistentTurnScript[][]) {
 			cwd: options.cwd,
 			settings: JSON.parse(args[args.indexOf("--settings") + 1]!),
 			prompts: [],
+			rawLines: [],
 			closed: false,
 			closePromise,
 			kill: () => {},
@@ -379,6 +390,9 @@ function fakePersistentRun(spawnsSpec: PersistentTurnScript[][]) {
 				if (!turn) { process.exit(1); return; }
 				if (turn.conversationId) {
 					process.stdout.write(JSON.stringify({ event: "init", conversation_id: turn.conversationId }) + "\\n");
+				}
+				if (turn.delayMs) {
+					await new Promise((r) => setTimeout(r, turn.delayMs));
 				}
 				if (turn.hang) {
 					setInterval(() => {}, 1000);
@@ -408,11 +422,17 @@ function fakePersistentRun(spawnsSpec: PersistentTurnScript[][]) {
 		const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
 		record.kill = () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } };
 		child.once("close", () => { record.closed = true; resolveClose(); });
+		let stdinCaptureBuf = "";
 		const capturePrompt = (chunk: unknown) => {
 			if (typeof chunk === "string") {
-				for (const line of chunk.split("\n")) {
-					const t = line.trim();
+				stdinCaptureBuf += chunk;
+				let nl: number;
+				while ((nl = stdinCaptureBuf.indexOf("\n")) !== -1) {
+					const rawLine = stdinCaptureBuf.slice(0, nl + 1);
+					stdinCaptureBuf = stdinCaptureBuf.slice(nl + 1);
+					const t = rawLine.trim();
 					if (!t) continue;
+					record.rawLines.push(rawLine);
 					try {
 						const parsed = JSON.parse(t) as { message?: { content?: string } };
 						record.prompts.push(parsed.message?.content ?? t);
@@ -863,12 +883,7 @@ test("Antigravity idle timeout triggers gracefulClose + --resume, concurrent inF
 	assert.ok(idleCase.spawns[1]!.args.includes("--resume"));
 	assert.equal(idleCase.spawns[1]!.cwd, idleCase.spawns[0]!.cwd);
 
-	// Config change (different reasoning) disposes old session before Cold
-	const ctxIdle3 = normalizeContext({
-		systemPrompt: "Teach carefully",
-		tools: [tool],
-		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, i1, { role: "user", content: "Resume me", timestamp: 1 }, i2, { role: "user", content: "Switch effort", timestamp: 2 }],
-	});
+	// Non-effort config change (different systemPrompt with matching prefix) disposes old session before Cold
 	const cfgCase = fakePersistentRun([
 		[{ conversationId: "conv-cfg-1", events: turnEvents("Cfg 1", { input_tokens: 100, output_tokens: 5, cache_read_tokens: 0 }, { conversationId: "conv-cfg-1" }) }],
 		[{ conversationId: "conv-cfg-2", events: turnEvents("Cfg 2", { input_tokens: 120, output_tokens: 6, cache_read_tokens: 0 }, { conversationId: "conv-cfg-2" }) }],
@@ -877,11 +892,16 @@ test("Antigravity idle timeout triggers gracefulClose + --resume, concurrent inF
 	const c1 = await cfgStream(model, context, { sessionId: "sess-cfg", reasoning: "low" }).result();
 	assert.equal(c1.stopReason, "stop");
 	const c1Cwd = cfgCase.spawns[0]!.cwd;
-	const c2 = await cfgStream(model, ctxIdle3, { sessionId: "sess-cfg", reasoning: "high" }).result();
+	const ctxCfgMismatch = normalizeContext({
+		systemPrompt: "Teach with a totally different rubric",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, c1, { role: "user", content: "Continue", timestamp: 1 }],
+	});
+	const c2 = await cfgStream(model, ctxCfgMismatch, { sessionId: "sess-cfg", reasoning: "low" }).result();
 	assert.equal(c2.stopReason, "stop");
 	assert.equal(cfgCase.spawns.length, 2);
 	assert.ok(!cfgCase.spawns[1]!.args.includes("--resume"));
-	assert.equal(existsSync(c1Cwd), false, "config mismatch must dispose old session before Cold");
+	assert.equal(existsSync(c1Cwd), false, "non-effort config mismatch must dispose old session before Cold");
 
 	// Concurrent inFlight runs detached one-shot without disturbing active session
 	const concCase = fakePersistentRun([
@@ -1153,4 +1173,621 @@ test("E6: mid-turn Antigravity stall kills child, skips Tier-3 Cold fallback, an
 	assert.equal(spawns.length, 1, "stall abort must NOT run Tier-3 Cold fallback");
 	assert.equal(existsSync(sessionCwd), false, "disposeSession must clean up session cwd on stall");
 	assert.equal(clock.activeCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// lh-r70: UTF-8 & JSON-wire chunked turn delivery + Tier-2 Warm effort switch
+// ---------------------------------------------------------------------------
+
+function createSeededRng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function countValidSurrogatePairs(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length - 1; i++) {
+		const hi = text.charCodeAt(i);
+		const lo = text.charCodeAt(i + 1);
+		if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+			count++;
+			i++;
+		}
+	}
+	return count;
+}
+
+function ndjsonWireBytes(content: string): number {
+	return Buffer.byteLength(JSON.stringify({ event: "user", message: { content } }) + "\n", "utf8");
+}
+
+function stripChunkFrame(wrapped: string, idx: number, total: number): string {
+	const isFinal = idx === total - 1;
+	const n = idx + 1;
+	const prefix = isFinal
+		? `[LearnHarness input part ${total}/${total} (final) \u2014 absorb verbatim and now respond normally to the full input above.]\n\n`
+		: `[LearnHarness input part ${n}/${total} \u2014 absorb verbatim and reply ONLY "ACK". Do not answer or call tools yet.]\n\n`;
+	const suffix = isFinal
+		? `\n\n[End of input part ${total}/${total} (final). All parts received \u2014 do NOT reply "ACK"; now respond normally.]`
+		: `\n\n[End of input part ${n}/${total}. Reply ONLY "ACK".]`;
+	assert.ok(wrapped.startsWith(prefix), `chunk ${n}/${total} missing expected header`);
+	assert.ok(wrapped.endsWith(suffix), `chunk ${n}/${total} missing expected footer`);
+	return wrapped.slice(prefix.length, wrapped.length - suffix.length);
+}
+
+test("lh-r70 S1: splitUtf8ByByteLimit and buildChunkedTurnPayloads preserve lossless UTF-8, surrogate pairs, and exact NDJSON wire limits across >= 200 seeded cases", () => {
+	assert.equal(AGY_HARD_TURN_BYTE_LIMIT, 191_581);
+	assert.equal(MAX_AGY_USER_TURN_BYTES, 160_000);
+
+	const hardLimit = AGY_HARD_TURN_BYTE_LIMIT;
+	const defaultLimit = MAX_AGY_USER_TURN_BYTES;
+
+	// Explicit RangeError validation
+	assert.throws(() => splitUtf8ByByteLimit("hello", 3), RangeError);
+	assert.throws(() => splitUtf8ByByteLimit("hello", 0), RangeError);
+	assert.throws(() => splitUtf8ByByteLimit("hello", 4.5), RangeError);
+	assert.throws(() => buildChunkedTurnPayloads("hello", 100), RangeError);
+	assert.throws(() => buildChunkedTurnPayloads("hello", 512.5), RangeError);
+
+	// Boundary maxBytes = 4 on raw UTF-8 including 2B accented, 3B CJK, 4B emoji pairs, lone surrogates
+	const boundaryInput = "ab\u00e1\u0151\u0171\u4e2d\u{1F600}\u{1F1ED}\u{1F1FA}\uD800\uDFFF\uD800\uD800\uDC00xy";
+	const boundaryChunks = splitUtf8ByByteLimit(boundaryInput, 4);
+	assert.equal(boundaryChunks.join(""), boundaryInput);
+	assert.equal(
+		boundaryChunks.reduce((sum, c) => sum + countValidSurrogatePairs(c), 0),
+		countValidSurrogatePairs(boundaryInput),
+		"must never split valid surrogate pairs",
+	);
+	for (const chunk of boundaryChunks) {
+		assert.ok(Buffer.byteLength(chunk, "utf8") <= 4, `raw chunk exceeded 4 bytes: ${Buffer.byteLength(chunk, "utf8")}`);
+	}
+
+	// Clean-break preference: "\n\n" over "\n" over ASCII whitespace in second half
+	const paraInput = `${"a".repeat(40)}\n\n${"b".repeat(20)}\n${"c".repeat(20)} ${"d".repeat(20)}`;
+	const paraChunks = splitUtf8ByByteLimit(paraInput, 70);
+	assert.equal(paraChunks[0], `${"a".repeat(40)}\n\n`);
+	assert.equal(paraChunks.join(""), paraInput);
+
+	// Fixed-point digit growth (> 9999 chunks at maxBytes = 512 -> 5-digit chunk headers)
+	const manyChunksInput = "x".repeat(2_500_000);
+	const manyPayloads = buildChunkedTurnPayloads(manyChunksInput, 512);
+	assert.ok(manyPayloads.length >= 10_000, `expected >= 10000 chunks to test 4->5 digit fixed-point, got ${manyPayloads.length}`);
+	for (const payload of manyPayloads) {
+		assert.ok(ndjsonWireBytes(payload) <= 512);
+	}
+
+	// >= 200 seeded randomized cases covering ASCII, multi-byte accented/CJK, 4B emoji, JSON escapes, control chars, lone surrogates, giant unbroken lines
+	const rng = createSeededRng(0x523730);
+	const tokens = [
+		"alpha ", "beta", "\n", "\n\n", "\r\n", "\t", " ",
+		'"', "\\", "\b", "\f", "\x00", "\x01", "\x07", "\x1b", "\x1f",
+		"\u00e1\u00e9\u00ed\u00f3\u00f6\u0151\u00fa\u00fc\u0171",
+		"\u03b1\u03b2\u03b3", "\u4e2d\u6587", "\u2028", "\u2029", "\u20ac",
+		"\u{1F600}", "\u{1F1ED}\u{1F1FA}", "\u{1F680}",
+		"\uD800", "\uDBFF", "\uDC00", "\uDFFF", "\uD800\uD800\uDC00", "\uDC00\uD800",
+	];
+	const rawLimits = [4, 64, 128, 256, 512, 1024, 4096, 16_384, defaultLimit];
+	const wireLimits = [512, 1024, 4096, 16_384, 65_536, defaultLimit];
+
+	for (let c = 0; c < 220; c++) {
+		let input = "";
+		if (c % 25 === 0) {
+			// Giant unbroken line
+			const unit = tokens[c % tokens.length]!.replace(/[\s]/g, "Z") || "Z";
+			input = unit.repeat(400 + (c % 50) * 20);
+		} else {
+			const count = 40 + Math.floor(rng() * 500);
+			const parts: string[] = [];
+			for (let j = 0; j < count; j++) {
+				parts.push(tokens[Math.floor(rng() * tokens.length)]!);
+			}
+			input = parts.join("");
+		}
+
+		const rawLimit = rawLimits[c % rawLimits.length]!;
+		const rawChunks = splitUtf8ByByteLimit(input, rawLimit);
+		assert.equal(rawChunks.join(""), input, `case ${c}: raw split not lossless`);
+		assert.equal(
+			rawChunks.reduce((sum, ch) => sum + countValidSurrogatePairs(ch), 0),
+			countValidSurrogatePairs(input),
+			`case ${c}: raw split broke a surrogate pair`,
+		);
+		for (const ch of rawChunks) {
+			assert.ok(Buffer.byteLength(ch, "utf8") <= rawLimit, `case ${c}: raw chunk exceeded ${rawLimit}`);
+		}
+
+		const wireLimit = wireLimits[c % wireLimits.length]!;
+		const payloads = buildChunkedTurnPayloads(input, wireLimit);
+		if (ndjsonWireBytes(input) <= wireLimit) {
+			assert.deepEqual(payloads, [input], `case ${c}: small payload must return [input] verbatim`);
+		} else {
+			assert.ok(payloads.length >= 2, `case ${c}: oversized payload must split into >= 2 chunks`);
+			const stripped = payloads.map((p, idx) => {
+				const wire = ndjsonWireBytes(p);
+				assert.ok(wire <= wireLimit, `case ${c}: wire bytes ${wire} > ${wireLimit}`);
+				assert.ok(wire < hardLimit, `case ${c}: wire bytes ${wire} >= hard limit ${hardLimit}`);
+				return stripChunkFrame(p, idx, payloads.length);
+			});
+			assert.equal(stripped.join(""), input, `case ${c}: chunked payloads not lossless after stripping frames`);
+			assert.equal(
+				stripped.reduce((sum, ch) => sum + countValidSurrogatePairs(ch), 0),
+				countValidSurrogatePairs(input),
+				`case ${c}: wire split broke a surrogate pair`,
+			);
+		}
+	}
+});
+
+test("lh-r70 S2: persistent Cold (>220KB) and Hot oversized delta (>200KB) chunk cleanly under wire cap with zero ACK leaks, exact usage, and watchdog liveness", { timeout: 10_000 }, async (t) => {
+	const accentedChunk = 'Lesson line with "\u00e1\u00e9\u0151\u0171" and \\escaped\\ paths and \u{1F600} emoji.\n';
+	const hugeColdPrompt = `${accentedChunk.repeat(4000)}TAIL_MARKER_COLD_END`;
+	const hugeHotDelta = `${accentedChunk.repeat(3600)}TAIL_MARKER_HOT_END`;
+	assert.ok(Buffer.byteLength(hugeColdPrompt, "utf8") > 220_000);
+	assert.ok(Buffer.byteLength(hugeHotDelta, "utf8") > 200_000);
+
+	// Dynamic persistent mock that ACKs intermediate chunks and responds on final chunk
+	const spawns: { args: string[]; cwd: string; rawLines: string[]; prompts: string[]; kill: () => void }[] = [];
+	const run: RunAntigravity = (_binary, args, options) => {
+		const rec = { args, cwd: options.cwd, rawLines: [] as string[], prompts: [] as string[], kill: () => {} };
+		spawns.push(rec);
+		const script = `
+			let buf = "";
+			let turnNum = 0;
+			let totalIn = 0;
+			let totalOut = 0;
+			let totalCache = 0;
+			process.stdin.setEncoding("utf8");
+			process.stdin.on("data", (chunk) => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) !== -1) {
+					const raw = buf.slice(0, nl);
+					buf = buf.slice(nl + 1);
+					if (!raw.trim()) continue;
+					turnNum++;
+					const msg = JSON.parse(raw).message.content;
+					if (turnNum === 1) {
+						process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-s2" }) + "\\n");
+					}
+					const isIntermediate = msg.includes('Reply ONLY "ACK".]');
+					if (isIntermediate) {
+						totalIn += 5000;
+						totalOut += 5;
+						process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: "LEAK_INTERMEDIATE_THOUGHT" } }) + "\\n");
+						process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "ACK" } }) + "\\n");
+						process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ACK", usage: { input_tokens: totalIn, output_tokens: totalOut, cache_read_tokens: totalCache }, conversation_id: "conv-s2" } }) + "\\n");
+					} else {
+						const isCold = msg.includes("TAIL_MARKER_COLD_END");
+						const isHot = msg.includes("TAIL_MARKER_HOT_END");
+						totalIn += isCold ? 7000 : 8000;
+						totalOut += 40;
+						totalCache += isCold ? 4000 : 7000;
+						const reply = isCold ? "Cold final answer" : (isHot ? "Hot final answer" : "Unexpected missing tail");
+						process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: reply } }) + "\\n");
+						process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: reply, usage: { input_tokens: totalIn, output_tokens: totalOut, cache_read_tokens: totalCache }, conversation_id: "conv-s2" } }) + "\\n");
+					}
+				}
+			});
+			process.stdin.on("end", () => process.exit(0));
+		`;
+		const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
+		rec.kill = () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } };
+		let captureBuf = "";
+		const origWrite = child.stdin.write.bind(child.stdin);
+		child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+			if (typeof chunk === "string") {
+				captureBuf += chunk;
+				let nl: number;
+				while ((nl = captureBuf.indexOf("\n")) !== -1) {
+					const rawLine = captureBuf.slice(0, nl + 1);
+					captureBuf = captureBuf.slice(nl + 1);
+					rec.rawLines.push(rawLine);
+					rec.prompts.push((JSON.parse(rawLine) as { message: { content: string } }).message.content);
+				}
+			}
+			return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+		}) as typeof child.stdin.write;
+		return child;
+	};
+
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+
+	// Turn 1: Cold oversized prompt
+	const ctx1 = normalizeContext({ systemPrompt: "Teach carefully", tools: [], messages: [{ role: "user", content: hugeColdPrompt, timestamp: 0 }] });
+	const stream1 = streamFn(model, ctx1, { sessionId: "sess-s2" });
+	const events1 = [];
+	for await (const ev of stream1) events1.push(ev);
+	const m1 = await stream1.result();
+	assert.equal(m1.stopReason, "stop");
+	assert.equal(spawns.length, 1);
+	const coldTurnCount = spawns[0]!.rawLines.length;
+	assert.ok(coldTurnCount >= 2, `expected Cold prompt to split into >= 2 chunks, got ${coldTurnCount}`);
+	assert.ok(spawns[0]!.prompts[coldTurnCount - 1]!.includes("TAIL_MARKER_COLD_END"));
+	assert.ok(spawns[0]!.prompts[coldTurnCount - 1]!.includes('(final). All parts received \u2014 do NOT reply "ACK"; now respond normally.]'));
+	for (const rawLine of spawns[0]!.rawLines) {
+		const wireBytes = Buffer.byteLength(rawLine, "utf8");
+		assert.ok(wireBytes <= 160_000, `Cold wire line exceeded 160000: ${wireBytes}`);
+		assert.ok(wireBytes < 191_581, `Cold wire line exceeded 191581: ${wireBytes}`);
+	}
+	const deltas1 = events1.filter((e) => e.type === "text_delta" || e.type === "thinking_delta");
+	assert.ok(!JSON.stringify(deltas1).includes("ACK"), "must not leak ACK deltas");
+	assert.ok(!JSON.stringify(deltas1).includes("LEAK_INTERMEDIATE_THOUGHT"), "must not leak intermediate thoughts");
+	assert.equal(m1.content[0]?.type === "text" ? m1.content[0].text : "", "Cold final answer");
+	const expectedColdInput = (coldTurnCount - 1) * 5000 + 7000;
+	const expectedColdOutput = (coldTurnCount - 1) * 5 + 40;
+	assert.deepEqual(
+		{ input: m1.usage.input, output: m1.usage.output, cacheRead: m1.usage.cacheRead },
+		{ input: expectedColdInput, output: expectedColdOutput, cacheRead: 4000 },
+	);
+
+	// Turn 2: Hot oversized delta on SAME persistent process
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [],
+		messages: [{ role: "user", content: hugeColdPrompt, timestamp: 0 }, m1, { role: "user", content: hugeHotDelta, timestamp: 1 }],
+	});
+	const stream2 = streamFn(model, ctx2, { sessionId: "sess-s2" });
+	const events2 = [];
+	for await (const ev of stream2) events2.push(ev);
+	const m2 = await stream2.result();
+	assert.equal(m2.stopReason, "stop");
+	assert.equal(spawns.length, 1, "Turn 2 oversized delta must stay on same Hot persistent process");
+	const hotTurnCount = spawns[0]!.rawLines.length - coldTurnCount;
+	assert.ok(hotTurnCount >= 2, `expected Hot delta to split into >= 2 chunks, got ${hotTurnCount}`);
+	assert.ok(spawns[0]!.prompts.at(-1)!.includes("TAIL_MARKER_HOT_END"));
+	for (const rawLine of spawns[0]!.rawLines.slice(coldTurnCount)) {
+		const wireBytes = Buffer.byteLength(rawLine, "utf8");
+		assert.ok(wireBytes <= 160_000, `Hot wire line exceeded 160000: ${wireBytes}`);
+		assert.ok(wireBytes < 191_581, `Hot wire line exceeded 191581: ${wireBytes}`);
+	}
+	const deltas2 = events2.filter((e) => e.type === "text_delta" || e.type === "thinking_delta");
+	assert.ok(!JSON.stringify(deltas2).includes("ACK"), "must not leak ACK on Hot delta");
+	assert.ok(!JSON.stringify(deltas2).includes("LEAK_INTERMEDIATE_THOUGHT"), "must not leak intermediate thoughts on Hot delta");
+	assert.equal(m2.content[0]?.type === "text" ? m2.content[0].text : "", "Hot final answer");
+	const expectedHotInput = (hotTurnCount - 1) * 5000 + 8000;
+	const expectedHotOutput = (hotTurnCount - 1) * 5 + 40;
+	assert.deepEqual(
+		{ input: m2.usage.input, output: m2.usage.output, cacheRead: m2.usage.cacheRead },
+		{ input: expectedHotInput, output: expectedHotOutput, cacheRead: 7000 },
+	);
+
+	// Watchdog liveness across intermediate chunks (must keep 120s first-event budget via "progress")
+	const clock = createWatchdogFakeClock();
+	const ipcChildren: ChildProcessWithoutNullStreams[] = [];
+	const watchedRun: RunAntigravity = () => {
+		const script = `
+			let released = 0;
+			let waiters = [];
+			process.on("message", () => {
+				const w = waiters.shift();
+				if (w) w();
+				else released++;
+			});
+			const waitRelease = () => released > 0 ? (released--, Promise.resolve()) : new Promise((r) => waiters.push(r));
+			let buf = "";
+			let turnNum = 0;
+			process.stdin.setEncoding("utf8");
+			process.stdin.on("data", (chunk) => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) !== -1) {
+					const raw = buf.slice(0, nl);
+					buf = buf.slice(nl + 1);
+					if (!raw.trim()) continue;
+					const msg = JSON.parse(raw).message.content;
+					turnNum++;
+					void (async () => {
+						if (turnNum === 1) {
+							process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-s2-wd" }) + "\\n");
+						}
+						if (msg.includes('Reply ONLY "ACK".]')) {
+							process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "ACK" } }) + "\\n");
+							process.send({ phase: "ack-step", turnNum });
+							await waitRelease();
+							process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ACK", usage: { input_tokens: 100, output_tokens: 2, cache_read_tokens: 0 }, conversation_id: "conv-s2-wd" } }) + "\\n");
+						} else {
+							process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Watched ok" } }) + "\\n");
+							process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Watched ok", usage: { input_tokens: 200, output_tokens: 10, cache_read_tokens: 0 }, conversation_id: "conv-s2-wd" } }) + "\\n");
+						}
+					})();
+				}
+			});
+			process.stdin.on("end", () => process.exit(0));
+		`;
+		const child = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe", "ipc"], windowsHide: true }) as ChildProcessWithoutNullStreams;
+		t.after(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } });
+		ipcChildren.push(child);
+		return child;
+	};
+	const watched = streamWatchdog(createAntigravityStream(watchedRun, () => "/fake/agy"), {
+		firstEventTimeoutMs: 120_000,
+		idleEventTimeoutMs: 60_000,
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+	const wdPromise = watched(model, ctx1, { sessionId: "sess-s2-wd" }).result();
+	while (ipcChildren.length === 0) await new Promise((r) => setImmediate(r));
+	const wdChild = ipcChildren[0]!;
+	// Advance 90s (> 60s idle, < 120s first-event!) on intermediate ACK step_update
+	await Promise.all([once(wdChild, "message"), clock.waitForScheduleCount(2)]);
+	clock.advance(90_000);
+	wdChild.send({ ok: true });
+	const wdRes = await wdPromise;
+	assert.equal(wdRes.stopReason, "stop", "intermediate chunk progress must keep 120s watchdog budget alive");
+	assert.equal(clock.activeCount, 0);
+});
+
+test("lh-r70 S3: useOneShot chunks oversized raw (>220KB) and JSON-heavy (wire >160KB) prompts via LiveAgyProcess with cleanup, keeping fast stdin.end for single-chunk", { timeout: 10_000 }, async (t) => {
+	// Case A: Raw prompt > 220KB
+	const hugeRaw = `${"OneShot payload line.\n".repeat(10_500)}ONESHOT_RAW_TAIL`;
+	assert.ok(Buffer.byteLength(hugeRaw, "utf8") > 220_000);
+	const rawRun = fakePersistentRun([
+		[
+			{ events: turnEvents("ACK", { input_tokens: 4000, output_tokens: 4, cache_read_tokens: 0 }, { thoughts: ["Hidden"], deltas: ["ACK"] }) },
+			{ events: turnEvents("OneShot raw ok", { input_tokens: 9000, output_tokens: 30, cache_read_tokens: 2000 }, { deltas: ["OneShot raw ok"] }) },
+		],
+	]);
+	t.after(() => { for (const s of rawRun.spawns) s.kill(); });
+	const rawCtx = normalizeContext({ systemPrompt: "Summarize", tools: [], messages: [{ role: "user", content: hugeRaw, timestamp: 0 }] });
+	const rawStream = createAntigravityStream(rawRun.run, () => "/fake/agy")(model, rawCtx);
+	const rawEvents = [];
+	for await (const ev of rawStream) rawEvents.push(ev);
+	const rawRes = await rawStream.result();
+	assert.equal(rawRes.stopReason, "stop");
+	assert.equal(rawRun.spawns.length, 1);
+	assert.ok(rawRun.spawns[0]!.rawLines.length >= 2, "oversized one-shot must send >= 2 chunks");
+	for (const line of rawRun.spawns[0]!.rawLines) {
+		assert.ok(Buffer.byteLength(line, "utf8") <= 160_000);
+		assert.ok(Buffer.byteLength(line, "utf8") < 191_581);
+	}
+	assert.ok(rawRun.spawns[0]!.prompts.at(-1)!.includes("ONESHOT_RAW_TAIL"));
+	assert.ok(!JSON.stringify(rawEvents).includes("ACK"));
+	assert.ok(!JSON.stringify(rawEvents).includes("Hidden"));
+	assert.deepEqual(
+		{ input: rawRes.usage.input, output: rawRes.usage.output, cacheRead: rawRes.usage.cacheRead },
+		{ input: 9000, output: 30, cacheRead: 2000 },
+	);
+	await rawRun.spawns[0]!.closePromise;
+	assert.equal(existsSync(rawRun.spawns[0]!.cwd), false, "oversized one-shot must remove cwd in finally");
+
+	// Case B: JSON-heavy prompt where raw UTF-8 <= 160KB, but JSON wire > 160KB (via quotes/backslashes/newlines/control chars)
+	const jsonHeavy = `${'"\\\n\x01'.repeat(24_000)}ONESHOT_JSON_TAIL`;
+	assert.ok(Buffer.byteLength(jsonHeavy, "utf8") < 120_000, "raw bytes must be well under 160KB");
+	assert.ok(ndjsonWireBytes(jsonHeavy) > 200_000, "JSON wire bytes must exceed 160KB");
+	const jsonRun = fakePersistentRun([
+		[
+			{ events: turnEvents("ACK", { input_tokens: 3000, output_tokens: 3, cache_read_tokens: 0 }, { deltas: ["ACK"] }) },
+			{ events: turnEvents("OneShot json ok", { input_tokens: 7000, output_tokens: 20, cache_read_tokens: 1000 }, { deltas: ["OneShot json ok"] }) },
+		],
+	]);
+	t.after(() => { for (const s of jsonRun.spawns) s.kill(); });
+	const jsonCtx = normalizeContext({ systemPrompt: "Escape test", tools: [], messages: [{ role: "user", content: jsonHeavy, timestamp: 0 }] });
+	const jsonStream = createAntigravityStream(jsonRun.run, () => "/fake/agy")(model, jsonCtx);
+	const jsonEvents = [];
+	for await (const ev of jsonStream) jsonEvents.push(ev);
+	const jsonRes = await jsonStream.result();
+	assert.equal(jsonRes.stopReason, "stop");
+	assert.ok(jsonRun.spawns[0]!.rawLines.length >= 2, "JSON-heavy prompt must split into >= 2 wire-safe chunks");
+	for (const line of jsonRun.spawns[0]!.rawLines) {
+		assert.ok(Buffer.byteLength(line, "utf8") <= 160_000);
+		assert.ok(Buffer.byteLength(line, "utf8") < 191_581);
+	}
+	assert.ok(jsonRun.spawns[0]!.prompts.at(-1)!.includes("ONESHOT_JSON_TAIL"));
+	assert.ok(!JSON.stringify(jsonEvents).includes("ACK"));
+	await jsonRun.spawns[0]!.closePromise;
+	assert.equal(existsSync(jsonRun.spawns[0]!.cwd), false, "JSON-heavy one-shot must remove cwd in finally");
+
+	// Case C: Normal single-chunk one-shot still uses fast stdin.end() path
+	const fast = fakeStreamRun(success("Fast path ok", ["Fast path ok"]));
+	const fastRes = await createAntigravityStream(fast.run, () => "/fake/agy")(model, context).result();
+	assert.equal(fastRes.stopReason, "stop");
+	assert.equal(fast.calls.length, 1);
+});
+
+test("lh-r70 S4: effort-only switch uses Tier-2 Warm --resume in same cwd, Turn 3 stays Tier-1 Hot, pre-delta failure falls back once to Cold, and non-effort change disposes to Cold", async (t) => {
+	const neon = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon")!;
+	const effortCase = fakePersistentRun([
+		[
+			{ conversationId: "conv-effort-1", events: turnEvents("Turn 1 xhigh", { input_tokens: 1000, output_tokens: 20, cache_read_tokens: 0 }, { conversationId: "conv-effort-1" }) },
+		],
+		[
+			{ conversationId: "conv-effort-1", events: turnEvents("Turn 2 high warm", { input_tokens: 1200, output_tokens: 35, cache_read_tokens: 900 }, { conversationId: "conv-effort-1" }) },
+			{ events: turnEvents("Turn 3 high hot", { input_tokens: 1400, output_tokens: 50, cache_read_tokens: 1100 }, { conversationId: "conv-effort-1" }) },
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of effortCase.spawns) s.kill(); });
+	const streamFn = createAntigravityStream(effortCase.run, () => "/fake/agy");
+
+	const r1 = await streamFn(neon, context, { sessionId: "sess-effort", reasoning: "xhigh" }).result();
+	assert.equal(r1.stopReason, "stop");
+	assert.equal(effortCase.spawns.length, 1);
+	assert.equal(effortCase.spawns[0]!.args[effortCase.spawns[0]!.args.indexOf("--effort") + 1], "xhigh");
+
+	// Turn 2: effort-only change (xhigh -> high) must use Tier-2 Warm --resume in same cwd sending delta only
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, r1, { role: "user", content: "Now explain subtraction", timestamp: 1 }],
+	});
+	const r2 = await streamFn(neon, ctx2, { sessionId: "sess-effort", reasoning: "high" }).result();
+	assert.equal(r2.stopReason, "stop");
+	assert.equal(effortCase.spawns.length, 2, "effort-only switch must spawn Tier-2 Warm --resume");
+	await effortCase.spawns[0]!.closePromise;
+	assert.equal(effortCase.spawns[0]!.closed, true, "prior live process must close gracefully before Warm spawn");
+	assert.equal(effortCase.spawns[1]!.args[effortCase.spawns[1]!.args.indexOf("--resume") + 1], "conv-effort-1");
+	assert.equal(effortCase.spawns[1]!.args[effortCase.spawns[1]!.args.indexOf("--effort") + 1], "high");
+	assert.equal(effortCase.spawns[1]!.cwd, effortCase.spawns[0]!.cwd, "Warm effort switch must keep the same cwd");
+	assert.ok(!effortCase.spawns[1]!.prompts[0]!.includes("Teach carefully"), "Warm effort switch must send delta only");
+	assert.ok(effortCase.spawns[1]!.prompts[0]!.includes("Now explain subtraction"));
+
+	// Turn 3: same new effort ("high") must stay Tier-1 Hot (0 3rd spawn)
+	const ctx3 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			r1,
+			{ role: "user", content: "Now explain subtraction", timestamp: 1 },
+			r2,
+			{ role: "user", content: "One more example", timestamp: 2 },
+		],
+	});
+	const r3 = await streamFn(neon, ctx3, { sessionId: "sess-effort", reasoning: "high" }).result();
+	assert.equal(r3.stopReason, "stop");
+	assert.equal(effortCase.spawns.length, 2, "Turn 3 with updated effort must stay Tier-1 Hot");
+	assert.equal(effortCase.spawns[1]!.prompts.length, 2);
+
+	// Sub-case B: pre-delta failure on effort-only Warm --resume falls back once to Tier-3 Cold
+	const fallbackEffort = fakePersistentRun([
+		[{ conversationId: "conv-eff-fb", events: turnEvents("Init xhigh", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-eff-fb" }) }],
+		[{ exitCode: 1 }],
+		[{ conversationId: "conv-eff-cold", events: turnEvents("Cold high recovered", { input_tokens: 200, output_tokens: 15, cache_read_tokens: 0 }, { conversationId: "conv-eff-cold" }) }],
+	]);
+	t.after(() => { for (const s of fallbackEffort.spawns) s.kill(); });
+	const fbStream = createAntigravityStream(fallbackEffort.run, () => "/fake/agy");
+	const f1 = await fbStream(neon, context, { sessionId: "sess-effort-fb", reasoning: "xhigh" }).result();
+	const oldCwd = fallbackEffort.spawns[0]!.cwd;
+	const ctxFb2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, f1, { role: "user", content: "Try high", timestamp: 1 }],
+	});
+	const f2 = await fbStream(neon, ctxFb2, { sessionId: "sess-effort-fb", reasoning: "high" }).result();
+	assert.equal(f2.stopReason, "stop");
+	assert.equal(fallbackEffort.spawns.length, 3, "Warm effort pre-delta failure must fall back once to Cold");
+	assert.ok(fallbackEffort.spawns[1]!.args.includes("--resume"));
+	assert.ok(!fallbackEffort.spawns[2]!.args.includes("--resume"), "fallback must be Cold without --resume");
+	assert.equal(fallbackEffort.spawns[2]!.args[fallbackEffort.spawns[2]!.args.indexOf("--effort") + 1], "high");
+	assert.equal(existsSync(oldCwd), false, "failed Warm session cwd must be disposed before Cold fallback");
+});
+
+test("lh-r70 S5: mid-chunk aborts stop immediately with cleanup and 0 fallback; Warm chunk-1 crash leaks 0 text and recovers via single Cold fallback", { timeout: 10_000 }, async (t) => {
+	const hugeText = `${"Chunk abort payload line.\n".repeat(9_000)}ABORT_TAIL`;
+	assert.ok(Buffer.byteLength(hugeText, "utf8") > 220_000);
+	const hugeCtx = normalizeContext({ systemPrompt: "Be concise", tools: [], messages: [{ role: "user", content: hugeText, timestamp: 0 }] });
+
+	// Case A: Abort mid-chunk 1 on persistent Cold
+	const coldAbort = fakePersistentRun([[{ conversationId: "conv-s5-a", hang: true }]]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of coldAbort.spawns) s.kill(); });
+	const ctrlA = new AbortController();
+	setTimeout(() => ctrlA.abort(), 40);
+	const resA = await createAntigravityStream(coldAbort.run, () => "/fake/agy")(model, hugeCtx, { sessionId: "sess-s5-a", signal: ctrlA.signal }).result();
+	assert.equal(resA.stopReason, "aborted");
+	assert.equal(coldAbort.spawns.length, 1);
+	assert.equal(coldAbort.spawns[0]!.rawLines.length, 1, "abort during chunk 1 must not send later chunks");
+	await coldAbort.spawns[0]!.closePromise;
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(existsSync(coldAbort.spawns[0]!.cwd), false);
+
+	// Case B: Abort mid-chunk 1 on oversized useOneShot
+	const oneShotAbort = fakePersistentRun([[{ hang: true }]]);
+	t.after(() => { for (const s of oneShotAbort.spawns) s.kill(); });
+	const ctrlB = new AbortController();
+	setTimeout(() => ctrlB.abort(), 40);
+	const resB = await createAntigravityStream(oneShotAbort.run, () => "/fake/agy")(model, hugeCtx, { signal: ctrlB.signal }).result();
+	assert.equal(resB.stopReason, "aborted");
+	assert.equal(oneShotAbort.spawns.length, 1);
+	assert.equal(oneShotAbort.spawns[0]!.rawLines.length, 1, "one-shot abort during chunk 1 must not send later chunks");
+	await oneShotAbort.spawns[0]!.closePromise;
+	assert.equal(existsSync(oneShotAbort.spawns[0]!.cwd), false);
+
+	// Case C: Abort right as final chunk resolves in oversized useOneShot (post-sendChunkedTurn abort check)
+	const ctrlC = new AbortController();
+	let abortCwd = "";
+	let abortChildClosed!: Promise<void>;
+	const oneShotFinalAbortRun: RunAntigravity = (_binary, _args, options) => {
+		abortCwd = options.cwd;
+		let resolveClose!: () => void;
+		abortChildClosed = new Promise<void>((r) => { resolveClose = r; });
+		const script = `
+			let buf = "";
+			let turn = 0;
+			process.stdin.setEncoding("utf8");
+			process.stdin.on("data", (chunk) => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) !== -1) {
+					const raw = buf.slice(0, nl);
+					buf = buf.slice(nl + 1);
+					if (!raw.trim()) continue;
+					turn++;
+					if (turn === 1) {
+						process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ACK", usage: { input_tokens: 100, output_tokens: 2, cache_read_tokens: 0 } } }) + "\\n");
+					} else {
+						process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Finalizing", usage: { input_tokens: 200, output_tokens: 5, cache_read_tokens: 0 } } }) + "\\n");
+					}
+				}
+			});
+			process.stdin.on("end", () => process.exit(0));
+		`;
+		const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
+		t.after(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } });
+		child.once("close", () => resolveClose());
+		// Attach after LiveAgyProcess so LiveAgyProcess resolves final chunk first,
+		// then ctrlC aborts before await sendChunkedTurn resumes.
+		queueMicrotask(() => {
+			child.stdout.on("data", (chunk: string | Buffer) => {
+				if (String(chunk).includes("Finalizing")) ctrlC.abort();
+			});
+		});
+		return child;
+	};
+	const streamC = createAntigravityStream(oneShotFinalAbortRun, () => "/fake/agy")(model, hugeCtx, { signal: ctrlC.signal });
+	for await (const _ev of streamC) { /* drain */ }
+	const resC = await streamC.result();
+	assert.equal(resC.stopReason, "aborted");
+	await abortChildClosed;
+	assert.equal(existsSync(abortCwd), false, "post-final-chunk abort must remove one-shot cwd");
+
+	// Case D: Non-abort Warm chunk-1 crash leaks 0 text/thoughts and recovers via 1 Cold fallback
+	const hugeDelta = `${"Warm oversized delta line.\n".repeat(8_200)}WARM_DELTA_TAIL`;
+	assert.ok(Buffer.byteLength(hugeDelta, "utf8") > 200_000);
+	const warmCrash = fakePersistentRun([
+		// Spawn 0: Turn 1 Cold succeeds, then exits while parked -> Turn 2 routes to Warm
+		[{ conversationId: "conv-s5-warm", events: turnEvents("Turn 1 ok", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-s5-warm" }), exitAfter: true }],
+		// Spawn 1: Turn 2 Warm chunk 1 emits hidden thought + ACK, then crashes (exitCode 1)
+		[{
+			conversationId: "conv-s5-warm",
+			events: [
+				{ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: "HIDDEN_WARM_CRASH_THOUGHT" } },
+				{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "ACK" } },
+			],
+			exitCode: 1,
+		}],
+		// Spawn 2: Single Cold fallback handles chunked full prompt (2 chunks) and succeeds
+		[
+			{ conversationId: "conv-s5-cold", events: turnEvents("ACK", { input_tokens: 3000, output_tokens: 3, cache_read_tokens: 0 }, { deltas: ["ACK"], conversationId: "conv-s5-cold" }) },
+			{ events: turnEvents("Recovered from Warm chunk-1 crash", { input_tokens: 6000, output_tokens: 25, cache_read_tokens: 0 }, { deltas: ["Recovered from Warm chunk-1 crash"], conversationId: "conv-s5-cold" }) },
+		],
+	]);
+	t.after(() => { for (const s of warmCrash.spawns) s.kill(); });
+	const warmStream = createAntigravityStream(warmCrash.run, () => "/fake/agy");
+	const w1 = await warmStream(model, context, { sessionId: "sess-s5-warm" }).result();
+	assert.equal(w1.stopReason, "stop");
+	await warmCrash.spawns[0]!.closePromise;
+	const warmOldCwd = warmCrash.spawns[0]!.cwd;
+
+	const ctxWarm2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, w1, { role: "user", content: hugeDelta, timestamp: 1 }],
+	});
+	const w2Stream = warmStream(model, ctxWarm2, { sessionId: "sess-s5-warm" });
+	const w2Events = [];
+	for await (const ev of w2Stream) w2Events.push(ev);
+	const w2 = await w2Stream.result();
+	assert.equal(w2.stopReason, "stop");
+	assert.equal(warmCrash.spawns.length, 3, "Warm chunk-1 crash must fall back once to Cold");
+	assert.ok(warmCrash.spawns[1]!.args.includes("--resume"));
+	assert.ok(!warmCrash.spawns[2]!.args.includes("--resume"));
+	assert.equal(existsSync(warmOldCwd), false, "failed Warm session cwd must be disposed before Cold fallback");
+	assert.ok(!JSON.stringify(w2Events).includes("ACK"), "must not leak ACK from crashed Warm chunk 1");
+	assert.ok(!JSON.stringify(w2Events).includes("HIDDEN_WARM_CRASH_THOUGHT"), "must not leak intermediate thought from crashed Warm chunk 1");
+	assert.equal(w2.content[0]?.type === "text" ? w2.content[0].text : "", "Recovered from Warm chunk-1 crash");
 });

@@ -34,8 +34,12 @@ import {
 	registerAndParkSession,
 	registerInFlightSession,
 	type AntigravitySession,
+	type TurnCallbacks,
 	type UsageCounts,
 } from "./live-processes.ts";
+
+export const AGY_HARD_TURN_BYTE_LIMIT = 191_581;
+export const MAX_AGY_USER_TURN_BYTES = 160_000;
 
 export const AGY_SESSION_SETTINGS = {
 	useG1Credits: false,
@@ -55,6 +59,204 @@ const IMAGE_MIME_TO_EXT: Record<string, string> = {
 	"image/gif": "gif",
 };
 const ZERO_USAGE: UsageCounts = { input: 0, output: 0, cacheRead: 0 };
+
+type SplitByteMode = "raw-utf8" | "json-wire";
+
+function splitByByteBudget(text: string, maxBytes: number, mode: SplitByteMode): string[] {
+	const minUnit = mode === "json-wire" ? 6 : 4;
+	if (!Number.isInteger(maxBytes) || maxBytes < minUnit) {
+		throw new RangeError(`maxBytes must be an integer >= ${minUnit} for ${mode} splitting (got ${maxBytes}).`);
+	}
+	if (text.length === 0) return [""];
+
+	const chunks: string[] = [];
+	const halfLimit = maxBytes / 2;
+	let offset = 0;
+
+	while (offset < text.length) {
+		let i = offset;
+		let bytes = 0;
+		let lastParagraph = -1;
+		let lastNewline = -1;
+		let lastWhitespace = -1;
+
+		while (i < text.length) {
+			const code = text.charCodeAt(i);
+			const isSurrogatePair =
+				code >= 0xd800
+				&& code <= 0xdbff
+				&& i + 1 < text.length
+				&& text.charCodeAt(i + 1) >= 0xdc00
+				&& text.charCodeAt(i + 1) <= 0xdfff;
+			const step = isSurrogatePair ? 2 : 1;
+
+			let unitBytes: number;
+			if (isSurrogatePair) {
+				unitBytes = 4;
+			} else if (mode === "raw-utf8") {
+				unitBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3;
+			} else if (
+				code === 0x22
+				|| code === 0x5c
+				|| code === 0x08
+				|| code === 0x0c
+				|| code === 0x0a
+				|| code === 0x0d
+				|| code === 0x09
+			) {
+				unitBytes = 2;
+			} else if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
+				unitBytes = 6;
+			} else if (code <= 0x7f) {
+				unitBytes = 1;
+			} else if (code <= 0x7ff) {
+				unitBytes = 2;
+			} else {
+				unitBytes = 3;
+			}
+
+			if (bytes + unitBytes > maxBytes) break;
+			bytes += unitBytes;
+			const nextIdx = i + step;
+
+			if (bytes >= halfLimit && step === 1) {
+				if (code === 0x0a) {
+					lastNewline = nextIdx;
+					if (
+						(i > offset && text.charCodeAt(i - 1) === 0x0a)
+						|| (i >= offset + 2 && text.charCodeAt(i - 1) === 0x0d && text.charCodeAt(i - 2) === 0x0a)
+					) {
+						lastParagraph = nextIdx;
+					}
+				}
+				if (code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a) {
+					lastWhitespace = nextIdx;
+				}
+			}
+
+			i = nextIdx;
+		}
+
+		const hardEnd = i;
+		const splitAt = hardEnd === text.length
+			? text.length
+			: lastParagraph !== -1
+				? lastParagraph
+				: lastNewline !== -1
+					? lastNewline
+					: lastWhitespace !== -1
+						? lastWhitespace
+						: hardEnd;
+		chunks.push(text.slice(offset, splitAt));
+		offset = splitAt;
+	}
+
+	return chunks;
+}
+
+export function splitUtf8ByByteLimit(text: string, maxBytes: number): string[] {
+	return splitByByteBudget(text, maxBytes, "raw-utf8");
+}
+
+function ndjsonLineBytes(content: string): number {
+	return Buffer.byteLength(JSON.stringify({ event: "user", message: { content } }) + "\n", "utf8");
+}
+
+function wrapIntermediateChunk(part: string, index: number | string, total: number | string): string {
+	return `[LearnHarness input part ${index}/${total} \u2014 absorb verbatim and reply ONLY "ACK". Do not answer or call tools yet.]\n\n${part}\n\n[End of input part ${index}/${total}. Reply ONLY "ACK".]`;
+}
+
+function wrapFinalChunk(part: string, index: number | string, total: number | string): string {
+	return `[LearnHarness input part ${index}/${total} (final) \u2014 absorb verbatim and now respond normally to the full input above.]\n\n${part}\n\n[End of input part ${index}/${total} (final). All parts received \u2014 do NOT reply "ACK"; now respond normally.]`;
+}
+
+function frameWireReserve(digits: number): number {
+	const placeholder = "9".repeat(digits);
+	return Math.max(
+		ndjsonLineBytes(wrapIntermediateChunk("", placeholder, placeholder)),
+		ndjsonLineBytes(wrapFinalChunk("", placeholder, placeholder)),
+	);
+}
+
+export function buildChunkedTurnPayloads(text: string, maxBytes = MAX_AGY_USER_TURN_BYTES): string[] {
+	const minMaxBytes = frameWireReserve(4) + 6;
+	if (!Number.isInteger(maxBytes) || maxBytes < minMaxBytes) {
+		throw new RangeError(`maxBytes must be an integer >= ${minMaxBytes} (got ${maxBytes}).`);
+	}
+	if (ndjsonLineBytes(text) <= maxBytes) {
+		return [text];
+	}
+
+	let digits = 4;
+	let parts: string[];
+	while (true) {
+		const bodyBudget = maxBytes - frameWireReserve(digits);
+		if (bodyBudget < 6) {
+			throw new RangeError(`maxBytes (${maxBytes}) is too small for ${digits}-digit chunk framing.`);
+		}
+		parts = splitByByteBudget(text, bodyBudget, "json-wire");
+		const neededDigits = String(parts.length).length;
+		if (neededDigits <= digits) break;
+		digits = neededDigits;
+	}
+
+	const total = parts.length;
+	const wrapped = parts.map((part, idx) => (
+		idx === total - 1
+			? wrapFinalChunk(part, total, total)
+			: wrapIntermediateChunk(part, idx + 1, total)
+	));
+	for (const chunk of wrapped) {
+		const wireBytes = ndjsonLineBytes(chunk);
+		if (wireBytes > maxBytes) {
+			throw new Error(`Chunked Antigravity payload exceeded wire limit (${wireBytes} > ${maxBytes} bytes).`);
+		}
+	}
+	return wrapped;
+}
+
+function encodeUserTurnPayload(content: string): string {
+	const encoded = JSON.stringify({ event: "user", message: { content } });
+	const wireBytes = Buffer.byteLength(encoded + "\n", "utf8");
+	if (wireBytes > MAX_AGY_USER_TURN_BYTES || wireBytes >= AGY_HARD_TURN_BYTE_LIMIT) {
+		throw new Error(
+			`Antigravity user turn payload exceeded wire byte limit (${wireBytes} > ${MAX_AGY_USER_TURN_BYTES} bytes).`,
+		);
+	}
+	return encoded;
+}
+
+async function sendChunkedTurn(
+	live: LiveAgyProcess,
+	payloads: string[],
+	callbacks: Pick<TurnCallbacks, "onThoughtDelta" | "onTextDelta">,
+	signal: AbortSignal | undefined,
+): Promise<Record<string, unknown>> {
+	if (payloads.length === 0) {
+		throw new Error("Antigravity chunked turn received no payloads.");
+	}
+	for (let i = 0; i < payloads.length; i++) {
+		if (signal?.aborted) throw new Error("Request was aborted");
+		const encoded = encodeUserTurnPayload(payloads[i]!);
+		const isFinal = i === payloads.length - 1;
+		if (!isFinal) {
+			await live.sendTurn(encoded, {
+				onThoughtDelta: () => {},
+				onTextDelta: () => {},
+				onStepActivity: () => reportStreamActivity(signal, "progress"),
+			});
+			if (signal?.aborted) throw new Error("Request was aborted");
+			reportStreamActivity(signal, "progress");
+		} else {
+			return await live.sendTurn(encoded, {
+				onThoughtDelta: callbacks.onThoughtDelta,
+				onTextDelta: callbacks.onTextDelta,
+				onStepActivity: (kind) => reportStreamActivity(signal, kind),
+			});
+		}
+	}
+	throw new Error("Antigravity chunked turn ended without a final chunk.");
+}
 
 // Single-pass prompt protocol: learner-facing Markdown streams directly via NDJSON
 // `step_update.text_delta`; optional harness tool calls are emitted in a trailing
@@ -379,8 +581,14 @@ function createAntigravityStreamWithOwner(
 				let terminal: AssistantMessageEvent | undefined;
 				let cwd: string | undefined;
 				let child: ChildProcessWithoutNullStreams | undefined;
+				let oneShotLive: LiveAgyProcess | undefined;
+				let oneShotSucceeded = false;
 				let killTimer: NodeJS.Timeout | undefined;
 				const abort = () => {
+					if (oneShotLive) {
+						oneShotLive.abortActiveTurn(new Error("Request was aborted"));
+						return;
+					}
 					killProcessTree(child, false);
 					if (process.platform !== "win32") {
 						killTimer = setTimeout(() => killProcessTree(child, true), 2000);
@@ -396,6 +604,7 @@ function createAntigravityStreamWithOwner(
 					cwd = await createSessionWorkspace();
 					const { parts, wroteImages } = await materializeBlocks(input.userContent, cwd, 0);
 					const prompt = buildColdPrompt(input.systemPrompt, tools, parts);
+					const payloads = buildChunkedTurnPayloads(prompt, MAX_AGY_USER_TURN_BYTES);
 					const hasFixedEffort = model.id !== "default" && FIXED_EFFORT_SLUG.test(model.id);
 					const effort = options.reasoning && !hasFixedEffort
 						? (ALLOWED_EFFORT_LEVELS.has(options.reasoning) ? options.reasoning : "high")
@@ -404,88 +613,109 @@ function createAntigravityStreamWithOwner(
 					if (options.signal?.aborted) throw new Error("Request was aborted");
 					const env = buildAgyEnv();
 					child = run(binary, args, { cwd, env });
-					options.signal?.addEventListener("abort", abort, { once: true });
-					emitStartOnce();
 
-					const envelope = await new Promise<Record<string, unknown>>((resolve, reject) => {
-						let lineBuf = "";
-						let stdoutBytes = 0;
-						let stderr = "";
-						let resultEvent: Record<string, unknown> | undefined;
-						let settled = false;
-						const fail = (error: unknown) => {
-							if (settled) return;
-							settled = true;
-							reject(error);
-						};
-						const processLine = (line: string) => {
-							const trimmed = line.trim();
-							if (!trimmed) return;
-							let event: Record<string, unknown>;
-							try {
-								event = JSON.parse(trimmed) as Record<string, unknown>;
-							} catch {
-								abort();
-								fail(new Error("Antigravity emitted malformed stream output."));
-								return;
-							}
-							if (event.event === "step_update" && event.step_update && typeof event.step_update === "object") {
-								const update = event.step_update as Record<string, unknown>;
-								const hasThought = typeof update.thought_delta === "string" && update.thought_delta.length > 0;
-								const hasText = typeof update.text_delta === "string" && update.text_delta.length > 0;
-								reportStreamActivity(options.signal, hasThought || hasText ? "content" : "progress");
-								if (hasThought) {
-									emitThinkingDelta(update.thought_delta as string);
-								}
-								if (hasText) {
-									handleTextDelta(update.text_delta as string);
-								}
-							} else if (event.event === "result" && event.result && typeof event.result === "object") {
-								resultEvent = event.result as Record<string, unknown>;
-							}
-						};
-						child!.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-							if (settled) return;
-							stdoutBytes += chunk.length;
-							if (stdoutBytes > MAX_STDOUT_BYTES) {
-								abort();
-								fail(new Error("Antigravity output exceeded 16 MiB."));
-								return;
-							}
-							lineBuf += chunk;
-							let nl: number;
-							while ((nl = lineBuf.indexOf("\n")) !== -1) {
-								const line = lineBuf.slice(0, nl);
-								lineBuf = lineBuf.slice(nl + 1);
-								processLine(line);
-								if (settled) return;
-							}
-						});
-						child!.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8192); });
-						child!.once("error", fail);
-						child!.stdin.on("error", fail);
-						child!.once("close", (code) => {
-							if (settled) return;
-							if (options.signal?.aborted) return fail(new Error("Request was aborted"));
-							if (lineBuf.trim()) {
-								processLine(lineBuf);
-								lineBuf = "";
-								if (settled) return;
-							}
-							if (code !== 0 || !resultEvent || resultEvent.status !== "SUCCESS") {
-								if (stderr.trim()) console.error("[antigravity] CLI stderr:", stderr.trim());
-								const detail = typeof resultEvent?.error === "string" && resultEvent.error.trim()
-									? resultEvent.error.trim()
-									: `Antigravity ended without a successful result (exit code ${code ?? "unknown"}).`;
-								return fail(new Error(detail));
-							}
-							settled = true;
-							resolve(resultEvent);
-						});
-						child!.stdin.end(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n");
-					});
+					let envelope: Record<string, unknown>;
+					if (payloads.length === 1) {
+						const encodedTurn = encodeUserTurnPayload(payloads[0]!);
+						options.signal?.addEventListener("abort", abort, { once: true });
+						emitStartOnce();
 
+						envelope = await new Promise<Record<string, unknown>>((resolve, reject) => {
+							let lineBuf = "";
+							let stdoutBytes = 0;
+							let stderr = "";
+							let resultEvent: Record<string, unknown> | undefined;
+							let settled = false;
+							const fail = (error: unknown) => {
+								if (settled) return;
+								settled = true;
+								reject(error);
+							};
+							const processLine = (line: string) => {
+								const trimmed = line.trim();
+								if (!trimmed) return;
+								let event: Record<string, unknown>;
+								try {
+									event = JSON.parse(trimmed) as Record<string, unknown>;
+								} catch {
+									abort();
+									fail(new Error("Antigravity emitted malformed stream output."));
+									return;
+								}
+								if (event.event === "step_update" && event.step_update && typeof event.step_update === "object") {
+									const update = event.step_update as Record<string, unknown>;
+									const hasThought = typeof update.thought_delta === "string" && update.thought_delta.length > 0;
+									const hasText = typeof update.text_delta === "string" && update.text_delta.length > 0;
+									reportStreamActivity(options.signal, hasThought || hasText ? "content" : "progress");
+									if (hasThought) {
+										emitThinkingDelta(update.thought_delta as string);
+									}
+									if (hasText) {
+										handleTextDelta(update.text_delta as string);
+									}
+								} else if (event.event === "result" && event.result && typeof event.result === "object") {
+									resultEvent = event.result as Record<string, unknown>;
+								}
+							};
+							child!.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+								if (settled) return;
+								stdoutBytes += chunk.length;
+								if (stdoutBytes > MAX_STDOUT_BYTES) {
+									abort();
+									fail(new Error("Antigravity output exceeded 16 MiB."));
+									return;
+								}
+								lineBuf += chunk;
+								let nl: number;
+								while ((nl = lineBuf.indexOf("\n")) !== -1) {
+									const line = lineBuf.slice(0, nl);
+									lineBuf = lineBuf.slice(nl + 1);
+									processLine(line);
+									if (settled) return;
+								}
+							});
+							child!.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8192); });
+							child!.once("error", fail);
+							child!.stdin.on("error", fail);
+							child!.once("close", (code) => {
+								if (settled) return;
+								if (options.signal?.aborted) return fail(new Error("Request was aborted"));
+								if (lineBuf.trim()) {
+									processLine(lineBuf);
+									lineBuf = "";
+									if (settled) return;
+								}
+								if (code !== 0 || !resultEvent || resultEvent.status !== "SUCCESS") {
+									if (stderr.trim()) console.error("[antigravity] CLI stderr:", stderr.trim());
+									const detail = typeof resultEvent?.error === "string" && resultEvent.error.trim()
+										? resultEvent.error.trim()
+										: `Antigravity ended without a successful result (exit code ${code ?? "unknown"}).`;
+									return fail(new Error(detail));
+								}
+								settled = true;
+								resolve(resultEvent);
+							});
+							child!.stdin.end(encodedTurn + "\n");
+						});
+					} else {
+						oneShotLive = new LiveAgyProcess(child);
+						options.signal?.addEventListener("abort", abort, { once: true });
+						emitStartOnce();
+						envelope = await sendChunkedTurn(
+							oneShotLive,
+							payloads,
+							{
+								onThoughtDelta: emitThinkingDelta,
+								onTextDelta: handleTextDelta,
+							},
+							options.signal,
+						);
+						if (options.signal?.aborted) throw new Error("Request was aborted");
+					}
+
+					if (options.signal?.aborted) throw new Error("Request was aborted");
 					const { stopReason } = finalizeMessage(envelope, ZERO_USAGE);
+					oneShotSucceeded = true;
 					terminal = { type: "done", reason: stopReason, message };
 				} catch (error) {
 					message.stopReason = options.signal?.aborted ? "aborted" : "error";
@@ -494,8 +724,17 @@ function createAntigravityStreamWithOwner(
 				} finally {
 					options.signal?.removeEventListener("abort", abort);
 					if (killTimer) clearTimeout(killTimer);
-					killProcessTree(child, true);
-					await waitForChildClose(child, 1000);
+					if (oneShotLive) {
+						if (oneShotSucceeded && !options.signal?.aborted) {
+							await oneShotLive.gracefulClose();
+						} else {
+							oneShotLive.forceKill();
+							await oneShotLive.waitForClose(1000);
+						}
+					} else {
+						killProcessTree(child, true);
+						await waitForChildClose(child, 1000);
+					}
 					if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
 					if (terminal) stream.push(terminal);
 					stream.end();
@@ -520,9 +759,10 @@ function createAntigravityStreamWithOwner(
 				const effort = options.reasoning && !hasFixedEffort
 					? (ALLOWED_EFFORT_LEVELS.has(options.reasoning) ? options.reasoning : "high")
 					: undefined;
+				const effortKey = effort ?? "";
 				const env = buildAgyEnv();
-				const configuration = JSON.parse(JSON.stringify({
-					request: configurationForReuse(model, context, effort ?? ""),
+				const baseConfiguration = JSON.parse(JSON.stringify({
+					request: configurationForReuse(model, context, ""),
 					binary,
 					env,
 				})) as unknown;
@@ -532,7 +772,7 @@ function createAntigravityStreamWithOwner(
 				const canContinue = Boolean(
 					existing
 					&& !existing.disposed
-					&& isDeepStrictEqual(existing.configuration, configuration)
+					&& isDeepStrictEqual(existing.baseConfiguration, baseConfiguration)
 					&& conversation.length > existing.conversation.length
 					&& isDeepStrictEqual(conversation.slice(0, existing.conversation.length), existing.conversation),
 				);
@@ -547,7 +787,7 @@ function createAntigravityStreamWithOwner(
 					// Validate MIME types before mutating existing.inFlight or spawning.
 					validateImageBlocks(deltaBlocks);
 					deltaHasImages = deltaBlocks.some((block) => block.type === "image");
-					if (existing.live?.isAlive && (!deltaHasImages || existing.hasImageReadPermission)) {
+					if (existing.effort === effortKey && existing.live?.isAlive && (!deltaHasImages || existing.hasImageReadPermission)) {
 						mode = "hot";
 					} else if (existing.conversationId) {
 						mode = "warm";
@@ -572,6 +812,7 @@ function createAntigravityStreamWithOwner(
 					orphanCwd = cwd;
 					const materialized = await materializeBlocks(fullInput.userContent, cwd, 0);
 					const prompt = buildColdPrompt(fullInput.systemPrompt, tools, materialized.parts);
+					const payloads = buildChunkedTurnPayloads(prompt, MAX_AGY_USER_TURN_BYTES);
 					const args = buildAgyArgs(model.id, effort, cwd, materialized.wroteImages);
 					if (options.signal?.aborted) throw new Error("Request was aborted");
 					const child = run(binary, args, { cwd, env });
@@ -580,7 +821,8 @@ function createAntigravityStreamWithOwner(
 						owner,
 						sessionId,
 						cwd,
-						configuration,
+						baseConfiguration,
+						effort: effortKey,
 						conversation: [],
 						cumulativeUsage: { ...ZERO_USAGE },
 						nextImageIndex: materialized.nextImageIndex,
@@ -595,13 +837,14 @@ function createAntigravityStreamWithOwner(
 					activeLive = live;
 					registerInFlightSession(session);
 					emitStartOnce();
-					return await live.sendTurn(
-						JSON.stringify({ event: "user", message: { content: prompt } }),
+					return await sendChunkedTurn(
+						live,
+						payloads,
 						{
 							onThoughtDelta: emitThinkingDelta,
 							onTextDelta: handleTextDelta,
-							onStepActivity: (kind) => reportStreamActivity(options.signal, kind),
 						},
+						options.signal,
 					);
 				};
 
@@ -611,6 +854,7 @@ function createAntigravityStreamWithOwner(
 					const materialized = await materializeBlocks(deltaBlocks!, session.cwd, session.nextImageIndex);
 					session.nextImageIndex = materialized.nextImageIndex;
 					const prompt = materialized.parts.join("\n\n");
+					const payloads = buildChunkedTurnPayloads(prompt, MAX_AGY_USER_TURN_BYTES);
 
 					if (targetMode === "warm") {
 						const previousLive = session.live;
@@ -627,13 +871,14 @@ function createAntigravityStreamWithOwner(
 					activeLive = session.live;
 					if (!activeLive) throw new Error("Antigravity live process unavailable.");
 					emitStartOnce();
-					return await activeLive.sendTurn(
-						JSON.stringify({ event: "user", message: { content: prompt } }),
+					return await sendChunkedTurn(
+						activeLive,
+						payloads,
 						{
 							onThoughtDelta: emitThinkingDelta,
 							onTextDelta: handleTextDelta,
-							onStepActivity: (kind) => reportStreamActivity(options.signal, kind),
 						},
+						options.signal,
 					);
 				};
 
@@ -666,6 +911,7 @@ function createAntigravityStreamWithOwner(
 				// 1) Remove per-turn abort listener so WorkerRequestStream cleanup cannot kill the parked child.
 				options.signal?.removeEventListener("abort", abort);
 				// 2) Update session snapshot & usage baseline, mark idle, register & park.
+				session.effort = effortKey;
 				session.conversation = structuredClone([
 					...conversation,
 					...JSON.parse(JSON.stringify(conversationForReuse([message]))),
