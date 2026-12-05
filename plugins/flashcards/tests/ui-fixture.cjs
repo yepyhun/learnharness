@@ -120,7 +120,12 @@ function fixture(document) {
           deckCount: 1,
         };
       }
-      if (operation === 'save-settings') { state.settings = { ...state.settings, ...input }; if (state.settings.thinkingOverride === null) delete state.settings.thinkingOverride; }
+      if (operation === 'save-settings') {
+        state.settings = { ...state.settings, ...input };
+        if (state.settings.thinkingOverride === null) delete state.settings.thinkingOverride;
+        if (state.settings.customInstructions === null || state.settings.customInstructions === undefined || (typeof state.settings.customInstructions === 'string' && !state.settings.customInstructions.trim())) delete state.settings.customInstructions;
+        else if (typeof state.settings.customInstructions === 'string') state.settings.customInstructions = state.settings.customInstructions.replace(/\r\n?/g, '\n').trim();
+      }
       if (operation === 'save-deck') Object.assign(state.decks.find(d => d.id === input.id), input);
       if (operation === 'save-cue') { Object.assign(state.propositions[0].cues[0], { question: input.question, answer: input.answer }); state.propositions[0].version++; }
       if (operation === 'delete-content') {
