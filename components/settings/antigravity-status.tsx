@@ -9,7 +9,7 @@ export function antigravityStatusLabel(status: AntigravityStatus | null): string
 	switch (status?.state) {
 		case "not-found": return "Not found";
 		case "ready": return `Version ${status.version ?? "unknown"} · installed`;
-		case "unsupported": return "Update agy to a version supporting --settings and --json-schema";
+		case "unsupported": return "Update agy to a version supporting --input-format, --output-format, --settings, and --resume";
 		default: return "Version could not be checked";
 	}
 }
