@@ -16,6 +16,7 @@ import {
 	type JsonObject,
 	type Message,
 	type Model,
+	type SimpleStreamOptions,
 	type StreamFunction,
 	type Tool,
 	type ToolResultMessage,
@@ -25,6 +26,8 @@ import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-s
 import {
 	DEFAULT_FIRST_EVENT_TIMEOUT_MS,
 	DEFAULT_IDLE_EVENT_TIMEOUT_MS,
+	HIGH_THINKING_FIRST_EVENT_TIMEOUT_MS,
+	defaultFirstEventTimeoutMs,
 	reportStreamActivity,
 	streamWatchdog,
 	type WatchdogTimer,
@@ -1024,4 +1027,170 @@ test("E5: hanging Claude CLI child triggers stall error and kills child process"
 	assert.equal(events.at(-1)?.type, "error");
 	await waitForExit(child);
 	assert.equal(clock.activeCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// lh-5ld: Thinking-aware initial stream timeout (240s for high/xhigh/max, 120s otherwise)
+// ---------------------------------------------------------------------------
+
+test("lh-5ld: defaultFirstEventTimeoutMs returns 240s for high/xhigh/max and 120s otherwise", () => {
+	assert.equal(DEFAULT_FIRST_EVENT_TIMEOUT_MS, 120_000);
+	assert.equal(HIGH_THINKING_FIRST_EVENT_TIMEOUT_MS, 240_000);
+
+	for (const level of [undefined, "off", "minimal", "low", "medium", "unknown"]) {
+		assert.equal(defaultFirstEventTimeoutMs(level), 120_000, `expected 120s for ${String(level)}`);
+	}
+	for (const level of ["high", "xhigh", "max"]) {
+		assert.equal(defaultFirstEventTimeoutMs(level), 240_000, `expected 240s for ${level}`);
+	}
+});
+
+test("lh-5ld: default firstEventTimeoutMs scales to 240s for high/xhigh/max and isolates per-call reasoning", async () => {
+	const clock = new FakeClock();
+	let source!: AssistantMessageEventStream;
+	let innerSignal!: AbortSignal;
+
+	const wrapped = streamWatchdog((_model, _context, options) => {
+		source = new AssistantMessageEventStream();
+		innerSignal = options!.signal!;
+		return source;
+	}, {
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+
+	for (const level of ["high", "xhigh", "max"] as const) {
+		// Survives 130s silent reasoning after `start` and completes cleanly
+		const okStream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
+		const okEvents = collect(okStream);
+		await tick();
+
+		const partial = makeMessage({ stopReason: "pending", content: [] });
+		source.push({ type: "start", partial });
+		await tick();
+
+		clock.advance(130_000);
+		await tick();
+		assert.equal(innerSignal.aborted, false, `${level} must survive 130s before first content`);
+
+		const finalMsg = makeMessage({ content: [{ type: "text", text: "done" }] });
+		source.push({ type: "text_delta", contentIndex: 0, delta: "done", partial });
+		source.push({ type: "done", reason: "stop", message: finalMsg });
+		source.end();
+		const [, okResult] = await Promise.all([okEvents, okStream.result()]);
+		assert.equal(okResult.stopReason, "stop");
+		assert.equal(clock.activeCount, 0);
+
+		// Separate silent call survives 239s and stalls at 240s
+		const stallStream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
+		const stallEvents = collect(stallStream);
+		await tick();
+
+		clock.advance(239_000);
+		await tick();
+		assert.equal(innerSignal.aborted, false, `${level} must survive 239s`);
+
+		clock.advance(1_000);
+		const [events, stallResult] = await Promise.all([stallEvents, stallStream.result()]);
+		assert.equal(innerSignal.aborted, true, `${level} must stall at 240s`);
+		assert.equal(stallResult.stopReason, "error");
+		assert.match(stallResult.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 240s/);
+		assert.equal(events.at(-1)?.type, "error");
+		assert.equal(clock.activeCount, 0);
+	}
+
+	// Same wrapped function switches cleanly back to 120s for non-high levels (zero cross-call bleed)
+	for (const level of [undefined, "minimal", "low", "medium"] as const) {
+		const callOpts = level === undefined ? undefined : ({ reasoning: level } as SimpleStreamOptions);
+		const stream = wrapped(MODEL, CONTEXT, callOpts);
+		const eventsPromise = collect(stream);
+		await tick();
+
+		clock.advance(119_000);
+		await tick();
+		assert.equal(innerSignal.aborted, false, `${String(level)} must survive 119s`);
+
+		clock.advance(1_000);
+		const [events, result] = await Promise.all([eventsPromise, stream.result()]);
+		assert.equal(innerSignal.aborted, true, `${String(level)} must stall at 120s`);
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 120s/);
+		assert.equal(events.at(-1)?.type, "error");
+		assert.equal(clock.activeCount, 0);
+	}
+});
+
+test("lh-5ld: high reasoning preserves 60s idle phase after first content and progress refreshes 240s first-event budget", async () => {
+	const clock = new FakeClock();
+	let source!: AssistantMessageEventStream;
+	let innerSignal!: AbortSignal;
+
+	const wrapped = streamWatchdog((_model, _context, options) => {
+		source = new AssistantMessageEventStream();
+		innerSignal = options!.signal!;
+		return source;
+	}, {
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+
+	const stream = wrapped(MODEL, CONTEXT, { reasoning: "high" } as SimpleStreamOptions);
+	const eventsPromise = collect(stream);
+	await tick();
+
+	// 150s silent survives 240s first-event timeout
+	clock.advance(150_000);
+	await tick();
+	assert.equal(innerSignal.aborted, false);
+
+	// Progress activity refreshes the full 240s first-event budget without narrowing to 60s
+	reportStreamActivity(innerSignal, "progress");
+	clock.advance(150_000);
+	await tick();
+	assert.equal(innerSignal.aborted, false, "progress must keep 240s first-event budget");
+
+	// First content event transitions to strict 60s idle phase
+	const partial = makeMessage({ stopReason: "pending", content: [{ type: "text", text: "hi" }] });
+	source.push({ type: "text_delta", contentIndex: 0, delta: "hi", partial });
+	await tick();
+
+	clock.advance(59_000);
+	await tick();
+	assert.equal(innerSignal.aborted, false);
+
+	clock.advance(1_000);
+	const [events, result] = await Promise.all([eventsPromise, stream.result()]);
+	assert.equal(innerSignal.aborted, true);
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /Stream stalled: timed out after 60s with no stream activity/);
+	assert.equal(events.at(-1)?.type, "error");
+	assert.equal(clock.activeCount, 0);
+});
+
+test("lh-5ld: explicit firstEventTimeoutMs always overrides thinking-level scaling", async () => {
+	const clock = new FakeClock();
+	let innerSignal!: AbortSignal;
+
+	const wrapped = streamWatchdog((_model, _context, options) => {
+		innerSignal = options!.signal!;
+		return new AssistantMessageEventStream();
+	}, {
+		firstEventTimeoutMs: 50,
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+
+	for (const level of ["high", "xhigh", "max"] as const) {
+		const stream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
+		const eventsPromise = collect(stream);
+		await tick();
+
+		clock.advance(50);
+		const [events, result] = await Promise.all([eventsPromise, stream.result()]);
+		assert.equal(innerSignal.aborted, true, `explicit 50ms override must stall ${level}`);
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 0\.05s/);
+		assert.equal(events.at(-1)?.type, "error");
+		assert.equal(clock.activeCount, 0);
+	}
 });

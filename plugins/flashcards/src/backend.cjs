@@ -21,6 +21,12 @@ const activeBatch = (s) => s.batches.findLast(b => ['running', 'cancelling'].inc
 const memberships = (s, id) => s.decks.filter(d => d.propositionIds.includes(id)).map(d => d.id);
 const isLocal = p => p.origin === 'file' || p.origin === 'manual';
 const reviewConfiguration = s => fingerprint({ retention: s.retention, learningSteps: s.learningSteps, relearningSteps: s.relearningSteps, dayStart: s.dayStart, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+const DEFAULT_THINKING_ORDER = ['medium', 'low', 'high', 'minimal', 'xhigh', 'max'];
+const HIGH_THINKING_LEVELS = new Set(['high', 'xhigh', 'max']);
+const effectiveThinkingLevel = (model, entry) => model?.thinkingLevel
+  ?? DEFAULT_THINKING_ORDER.find(level => entry?.supportedLevels?.includes(level))
+  ?? entry?.supportedLevels?.[0];
+const workerTimeoutMs = (model, entry) => HIGH_THINKING_LEVELS.has(effectiveThinkingLevel(model, entry)) ? 240000 : 120000;
 const fail = (message) => { throw new Error(message); };
 function requiredText(value, label) { if (typeof value !== 'string' || !value.trim()) fail(`${label} must not be blank.`); return value; }
 function validateSettings(patch, old) {
@@ -458,7 +464,7 @@ function activate(ctx) {
           if (store.get().batches.find(b => b.id === batchId).cancelRequested) return;
           const p = plan.plans[index];
           // Leave output sizing and context fit to native Pi/provider handling.
-          const task = ctx.workers.start(plan.kind === 'file' ? 'generate-file-facts-v1' : 'generate-cues-v1', { requestId: chunk.requestId, input: plan.kind === 'file' ? { ...p.input, sourceId: plan.sourceId } : p.input, prompt: p.prompt, model: plan.model, purpose: 'user', options: { timeoutMs: 120000, maxRetries: 0 } });
+          const task = ctx.workers.start(plan.kind === 'file' ? 'generate-file-facts-v1' : 'generate-cues-v1', { requestId: chunk.requestId, input: plan.kind === 'file' ? { ...p.input, sourceId: plan.sourceId } : p.input, prompt: p.prompt, model: plan.model, purpose: 'user', options: { timeoutMs: workerTimeoutMs(plan.model, resolved.entry), maxRetries: 0 } });
           change(s => { const c = s.batches.find(b => b.id === batchId).chunks.find(c => c.id === chunk.id); c.taskId = task.id; c.status = 'queued'; }, 'batch-changed');
           watch(batchId, chunk.id, task.id);
         } catch (error) {
