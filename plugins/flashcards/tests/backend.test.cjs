@@ -28,13 +28,15 @@ function workerService() {
     start(workerId, options) {
       assert.ok(definitions.has(workerId));
       assert.equal(options.purpose, 'user');
-      assert.deepEqual(options.options, { timeoutMs: 120000, maxRetries: 0 }, 'use native output handling without a plugin maxTokens override');
+      assert.deepEqual(Object.keys(options.options).sort(), ['maxRetries', 'timeoutMs'], 'use native output handling without a plugin maxTokens override');
+      assert.equal(options.options.maxRetries, 0);
+      assert.ok([120000, 240000].includes(options.options.timeoutMs));
       assert.equal(Object.hasOwn(options, 'maxTurns'), false, 'official workers omit the optional turn cap');
       assert.ok(options.requestId);
       const prior = [...tasks.values()].find(task => task.requestId === options.requestId);
       if (prior) return structuredClone(prior);
       starts++;
-      const task = { id: randomUUID(), workerId, requestId: options.requestId, input: structuredClone(options.input), status: 'running', turns: 0, activity: 'waiting' };
+      const task = { id: randomUUID(), workerId, requestId: options.requestId, input: structuredClone(options.input), options: structuredClone(options.options), status: 'running', turns: 0, activity: 'waiting' };
       tasks.set(task.id, task);
       return structuredClone(task);
     },
@@ -1297,4 +1299,58 @@ test('export-anki-tsv preserves stable GUIDs across cue/deck renames, filters ex
   await assert.rejects(h.call('export-anki-tsv', { cueIds: [] }), /No cards to export\./);
   h.graph = graph();
   await assert.rejects(h.call('export-anki-tsv', {}), /No cards to export\./);
+});
+
+test('worker options.timeoutMs scales to 240000 for high/xhigh/max thinking levels and stays 120000 otherwise across graph and file generation', async t => {
+  const h = harness(t, graph('p1'));
+  h.catalog.models[0].supportedLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  h.catalog.models.push({
+    provider: 'mock',
+    id: 'high-default',
+    name: 'Mock high default',
+    supportedLevels: ['off', 'high', 'max'],
+    contextWindow: 100000,
+    maxTokens: 8192,
+  });
+
+  let fileCounter = 0;
+  const runGraphAndFile = async (expectedTimeoutMs, label) => {
+    const [graphTask] = await h.start(['p1']);
+    assert.deepEqual(graphTask.options, { timeoutMs: expectedTimeoutMs, maxRetries: 0 }, `graph (${label})`);
+    await h.complete(graphTask, result(cards('p1', `Q-${label}`)));
+
+    const fileStarted = await h.startFile({ name: `notes-${++fileCounter}.md`, markdown: `Content for ${label} (${fileCounter})` });
+    assert.deepEqual(fileStarted.tasks[0].options, { timeoutMs: expectedTimeoutMs, maxRetries: 0 }, `file (${label})`);
+    await h.complete(fileStarted.tasks[0], fileResult(fileFact(`Fact ${label}`, `Stmt ${label}`, `Cue ${label}`)));
+  };
+
+  // Non-high explicit overrides stay at 120000
+  for (const level of ['off', 'minimal', 'low', 'medium']) {
+    await h.call('save-settings', { thinkingOverride: level });
+    await runGraphAndFile(120000, `override:${level}`);
+  }
+
+  // Unset thinkingLevel on a model supporting 'medium' resolves to 'medium' -> 120000
+  delete h.catalog.slots.cheap.thinkingLevel;
+  await h.call('save-settings', { thinkingOverride: null });
+  await runGraphAndFile(120000, 'unset-resolves-medium');
+
+  // High-effort explicit overrides scale to 240000
+  for (const level of ['high', 'xhigh', 'max']) {
+    await h.call('save-settings', { thinkingOverride: level });
+    await runGraphAndFile(240000, `override:${level}`);
+  }
+
+  // Slot-level thinkingLevel: 'high' with no override scales to 240000
+  h.catalog.slots.cheap.thinkingLevel = 'high';
+  await h.call('save-settings', { thinkingOverride: null });
+  await runGraphAndFile(240000, 'slot:high');
+
+  // Unset thinkingLevel on a high-default model (supportedLevels: ['off', 'high', 'max']) -> 240000
+  await h.call('save-settings', { modelOverride: { provider: 'mock', id: 'high-default' }, thinkingOverride: null });
+  await runGraphAndFile(240000, 'high-default-unset');
+
+  // Explicit 'off' override on the same high-default model drops back to 120000
+  await h.call('save-settings', { thinkingOverride: 'off' });
+  await runGraphAndFile(120000, 'high-default-off');
 });
