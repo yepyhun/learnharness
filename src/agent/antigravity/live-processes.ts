@@ -293,7 +293,8 @@ export interface AntigravitySession {
 	readonly owner: symbol;
 	readonly sessionId: string;
 	readonly cwd: string;
-	configuration: unknown;
+	baseConfiguration: unknown;
+	effort: string;
 	conversation: unknown[];
 	conversationId?: string;
 	cumulativeUsage: UsageCounts;
