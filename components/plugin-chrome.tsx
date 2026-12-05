@@ -2,7 +2,7 @@
 
 import { Children, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { EllipsisIcon, PuzzleIcon } from "lucide-react";
-import type { PluginAction, PluginActionContext } from "@/src/core";
+import type { PluginAction, PluginActionContext, PluginView } from "@/src/core";
 import type { FrontendPlugin } from "@/components/plugin-manager";
 import { usePlugins } from "@/components/plugins";
 import { useSidebar } from "@/components/sidebar";
@@ -15,6 +15,25 @@ export interface PlacedPluginAction {
 	pluginId: string;
 	action: PluginAction;
 	busy: boolean;
+}
+
+export interface PlacedSidebarWidget {
+	key: string;
+	pluginId: string;
+	revision: string;
+	widget: PluginView;
+}
+
+export function placedSidebarWidgets(plugins: readonly FrontendPlugin[]): PlacedSidebarWidget[] {
+	return plugins.flatMap(plugin => {
+		if (!plugin.info.enabled || plugin.phase !== "active") return [];
+		return (plugin.sidebarWidgets ?? []).map(widget => ({
+			key: `${plugin.info.id}/${widget.id}`,
+			pluginId: plugin.info.id,
+			revision: plugin.info.revision,
+			widget,
+		}));
+	});
 }
 
 /** Registration is not placement. View targets always belong to the placing plugin. */
@@ -80,6 +99,30 @@ export function PluginSidebarActions({ children }: { children: ReactNode }) {
 	return <div data-testid="sidebar-actions" className={`lh-plugin-scroll mx-3 mb-2 grid max-h-[10.25rem] shrink-0 gap-1.5 overflow-y-auto ${count >= 6 ? "grid-cols-2" : "grid-cols-1"}`}>
 		{children}
 		{actions.map(item => <ActionButton key={item.key} item={item} context={SIDEBAR_CONTEXT} className={SIDEBAR_BUTTON} />)}
+	</div>;
+}
+
+function SidebarWidgetSlot({ item }: { item: PlacedSidebarWidget }) {
+	const { manager } = usePlugins();
+	const container = useRef<HTMLDivElement>(null);
+	const [error, setError] = useState<string>();
+	useEffect(() => {
+		setError(undefined);
+		if (!manager || !container.current) return;
+		return manager.mount(item.pluginId, item.widget.mount, container.current, setError);
+	}, [manager, item.pluginId, item.widget.mount]);
+	return <div data-plugin-sidebar-widget={item.key} className="min-w-0">
+		{error && <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{item.widget.name}: {error}</p>}
+		<div ref={container} aria-label={item.widget.name} className="min-w-0" />
+	</div>;
+}
+
+export function PluginSidebarWidgets() {
+	const { snapshot } = usePlugins();
+	const widgets = placedSidebarWidgets(snapshot.plugins);
+	if (!widgets.length) return null;
+	return <div data-testid="plugin-sidebar-widgets" className="mx-3 mb-2 flex shrink-0 flex-col gap-2">
+		{widgets.map(item => <SidebarWidgetSlot key={`${item.key}/${item.revision}`} item={item} />)}
 	</div>;
 }
 
