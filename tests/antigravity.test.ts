@@ -1,35 +1,69 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { getSupportedThinkingLevels, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { getAntigravityBinary } from "../src/agent/antigravity/binary.ts";
-import { antigravitySessionConfig, computeUsageDelta, disposeAllAntigravitySessions } from "../src/agent/antigravity/live-processes.ts";
-import {
+import type { RunAntigravity } from "../src/agent/antigravity/stream.ts";
+import type { WatchdogTimer } from "../src/agent/stream-watchdog.ts";
+
+const scratchData = mkdtempSync(path.join(tmpdir(), "lh-agy-test-data-"));
+process.env.LH_DATA_DIR = scratchData;
+after(() => { rmSync(scratchData, { recursive: true, force: true }); });
+
+const { getAntigravityBinary } = await import("../src/agent/antigravity/binary.ts");
+const { AGY_STRIPPED_ENV_KEYS, buildAgyEnv } = await import("../src/agent/antigravity/env.ts");
+const {
+	ANTIGRAVITY_NOT_SIGNED_IN_ERROR,
+	antigravitySessionConfig,
+	computeUsageDelta,
+	disposeAllAntigravitySessions,
+	extractUsageCounts,
+	formatAntigravityCliError,
+} = await import("../src/agent/antigravity/live-processes.ts");
+const {
+	AGY_MODELS_NEGATIVE_TTL_MS,
+	AGY_MODELS_POSITIVE_TTL_MS,
+	parseAgyModelsOutput,
+	refreshAntigravityModels,
+	resetAntigravityModelsCache,
+} = await import("../src/agent/antigravity/models-discovery.ts");
+const {
+	AGY_MODELS_GLOBAL_KEY,
+	ANTIGRAVITY_MODELS,
+	getAntigravityModels,
+	setAntigravityModels,
+} = await import("../src/agent/antigravity/provider.ts");
+const {
 	AGY_HARD_TURN_BYTE_LIMIT,
 	buildChunkedTurnPayloads,
 	createAntigravityStream,
 	MAX_AGY_USER_TURN_BYTES,
 	parseToolCalls,
 	splitUtf8ByByteLimit,
-	type RunAntigravity,
-} from "../src/agent/antigravity/stream.ts";
-import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
-import { streamSideAnswer } from "../src/agent/side-chat.ts";
-import { streamWatchdog, type WatchdogTimer } from "../src/agent/stream-watchdog.ts";
-import { createWorkerRequestScope } from "../src/agent/worker-request-admission.ts";
-import { sanitizeUserSettings } from "../src/core/settings.ts";
-import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
-import { toModelDto, validateModelsSettings } from "../src/server/model-catalog.ts";
-import { createPluginInference } from "../src/server/plugin-inference.ts";
-import { callCost } from "../src/server/pricing.ts";
-import { SETTINGS_SECTIONS } from "../src/server/settings-body.ts";
+} = await import("../src/agent/antigravity/stream.ts");
+const { piModels } = await import("../src/agent/models.ts");
+const { streamSideAnswer } = await import("../src/agent/side-chat.ts");
+const { streamWatchdog } = await import("../src/agent/stream-watchdog.ts");
+const { createWorkerRequestScope } = await import("../src/agent/worker-request-admission.ts");
+const { authEnvRecord, externalCliEnv } = await import("../src/core/auth-env.ts");
+const { sanitizeUserSettings } = await import("../src/core/settings.ts");
+
+const { antigravityInstallationResponse, isAntigravityHelpSupported, REQUIRED_ANTIGRAVITY_FLAGS } = await import("../src/server/antigravity.ts");
+const { modelCatalog, toModelDto, validateModelsSettings } = await import("../src/server/model-catalog.ts");
+const { createPluginInference } = await import("../src/server/plugin-inference.ts");
+const { callCost } = await import("../src/server/pricing.ts");
+const { SETTINGS_SECTIONS } = await import("../src/server/settings-body.ts");
+const { settingsStore } = await import("../src/store/settings.ts");
+const { chatStore } = await import("../src/store/chats.ts");
+const { PUT: putSettingsSection } = await import("../app/api/settings/[section]/route.ts");
+const { PUT: putChatSettings } = await import("../app/api/chats/[id]/settings/route.ts");
+const { antigravityStatusLabel } = await import("../components/settings/antigravity-status.tsx");
 
 const model = ANTIGRAVITY_MODELS[0]!;
 const tool: Tool = { name: "quiz", description: "Ask a quiz", parameters: { type: "object", properties: { question: { type: "string" } }, required: ["question"] } };
@@ -214,7 +248,11 @@ test("CLI authentication errors remain errors, including nonzero exits", async (
 	const { run } = fakeRun({ status: "ERROR", error: "authentication required" }, 1);
 	const result = await createAntigravityStream(run, () => "/fake/agy")(model, context).result();
 	assert.equal(result.stopReason, "error");
-	assert.match(result.errorMessage!, /authentication required/);
+	assert.equal(result.errorMessage, ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
+	const { run: rateRun } = fakeRun({ status: "ERROR", error: "rate limit exceeded" }, 1);
+	const rateResult = await createAntigravityStream(rateRun, () => "/fake/agy")(model, context).result();
+	assert.equal(rateResult.stopReason, "error");
+	assert.equal(rateResult.errorMessage, "rate limit exceeded");
 	const missing = await createAntigravityStream(run, () => null)(model, context).result();
 	assert.match(missing.errorMessage!, /not found/);
 });
@@ -1790,4 +1828,518 @@ test("lh-r70 S5: mid-chunk aborts stop immediately with cleanup and 0 fallback; 
 	assert.ok(!JSON.stringify(w2Events).includes("ACK"), "must not leak ACK from crashed Warm chunk 1");
 	assert.ok(!JSON.stringify(w2Events).includes("HIDDEN_WARM_CRASH_THOUGHT"), "must not leak intermediate thought from crashed Warm chunk 1");
 	assert.equal(w2.content[0]?.type === "text" ? w2.content[0].text : "", "Recovered from Warm chunk-1 crash");
+});
+
+// ─── lh-m78 Hardening Tests (T1..T5) ─────────────────────────────────────────
+
+test("T1: parseAgyModelsOutput parses ANSI/bullet/table/bare outputs, collapses multi-variant families, keeps lone fixed-effort slugs, and rejects false positives", () => {
+	const raw = [
+		"\x1b[36mFetching available models...\x1b[0m",
+		"Available models:",
+		"MODEL                     NAME",
+		"────────────────────────  ──────────────────────────",
+		"  * \x1b[1mgemini-5-nova-low\x1b[0m       | Gemini 5 Nova (Low) (default)",
+		"  • gemini-5-nova-medium    — Gemini 5 Nova (Medium)",
+		"  ● gemini-5-nova-high      – Gemini 5 Nova (High)",
+		"  ▸ gemini-5-nova-xhigh     - Gemini 5 Nova (XHigh)",
+		"  ✓ gemini-5-nova-max       Gemini 5 Nova (Max)",
+		"  [x] claude-6-sonnet       Claude 6 Sonnet (current)",
+		"  [*] claude-6-sonnet-high  Claude 6 Sonnet High",
+		"  > gpt-oss-120b-medium     GPT-OSS 120B (Medium)",
+		"  - gemini-6-flash          Gemini 6 Flash (low, medium, high)",
+		"  v1.5.25",
+		"  1.5.25",
+		"  agy.EXE",
+		"  agy.exe",
+		"  agy.cmd",
+		"  default",
+		"  Usage: agy.EXE models [flags]",
+		"  Error: Please sign in to view available models.",
+	].join("\r\n");
+
+	const parsed = parseAgyModelsOutput(raw);
+	assert.ok(parsed, "expected valid parsed model list");
+	assert.equal(parsed[0]!.id, "default", "must always prepend default");
+	assert.deepEqual(
+		parsed.map((m) => m.id),
+		["default", "gemini-5-nova", "claude-6-sonnet", "gpt-oss-120b-medium", "gemini-6-flash"],
+	);
+
+	const nova = parsed.find((m) => m.id === "gemini-5-nova")!;
+	assert.equal(nova.reasoning, true);
+	assert.deepEqual(getSupportedThinkingLevels(nova), ["low", "medium", "high", "xhigh", "max"]);
+	assert.equal(nova.thinkingLevelMap?.max, "max");
+	assert.equal(nova.thinkingLevelMap?.off, null);
+	assert.equal(nova.thinkingLevelMap?.minimal, null);
+
+	const claude6 = parsed.find((m) => m.id === "claude-6-sonnet")!;
+	assert.equal(claude6.reasoning, true);
+	assert.deepEqual(getSupportedThinkingLevels(claude6), ["high"]);
+
+	const loneFixed = parsed.find((m) => m.id === "gpt-oss-120b-medium")!;
+	assert.equal(loneFixed.name, "GPT-OSS 120B (Medium)", "single parenthesized effort label in display name must not be stripped");
+	assert.equal(loneFixed.reasoning, false);
+	assert.equal(loneFixed.thinkingLevelMap, undefined);
+	assert.deepEqual(getSupportedThinkingLevels(loneFixed), ["off"]);
+
+	const flash6 = parsed.find((m) => m.id === "gemini-6-flash")!;
+	assert.equal(flash6.name, "Gemini 6 Flash");
+	assert.equal(flash6.reasoning, true);
+	assert.deepEqual(getSupportedThinkingLevels(flash6), ["low", "medium", "high"]);
+
+	// Display-name non-corruption regression: parenthesized prose/partial words must stay intact
+	const edgeParsed = parseAgyModelsOutput([
+		"gemini-5-pro     Gemini 5 Pro (high speed)",
+		"gemini-5-max     Gemini 5 (Maximal)",
+		"gpt-oss-120b-medium  GPT-OSS 120B (Medium)",
+		"gemini-5-custom  Gemini 5 Custom effort: low|xhigh",
+	].join("\n"));
+	assert.ok(edgeParsed);
+	const pro5 = edgeParsed.find((m) => m.id === "gemini-5-pro")!;
+	assert.equal(pro5.name, "Gemini 5 Pro (high speed)");
+	assert.deepEqual(getSupportedThinkingLevels(pro5), ["low", "medium", "high"]);
+	const max5 = edgeParsed.find((m) => m.id === "gemini-5-max")!;
+	assert.equal(max5.name, "Gemini 5 (Maximal)");
+	const oss5 = edgeParsed.find((m) => m.id === "gpt-oss-120b-medium")!;
+	assert.equal(oss5.name, "GPT-OSS 120B (Medium)");
+	const custom5 = edgeParsed.find((m) => m.id === "gemini-5-custom")!;
+	assert.equal(custom5.name, "Gemini 5 Custom");
+	assert.deepEqual(getSupportedThinkingLevels(custom5), ["low", "xhigh"]);
+
+	// False positives / signed-out / empty / header-only -> null
+	assert.equal(parseAgyModelsOutput(""), null);
+	assert.equal(parseAgyModelsOutput("Fetching available models...\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"), null);
+	assert.equal(parseAgyModelsOutput("1.5.25\nv1.5.25\n2.0\nagy.EXE\nagy.exe\nagy.cmd\nMODEL NAME\n--------\ndefault\n"), null);
+});
+
+test("T2: cross-bundle globalThis cache, single-flight race (including force), TTL/negative cache, binary change, and cold-start settings route refresh", async (t) => {
+	const origBinaryEnv = process.env.LH_AGY_BINARY;
+	t.after(() => {
+		resetAntigravityModelsCache();
+		if (origBinaryEnv === undefined) delete process.env.LH_AGY_BINARY;
+		else process.env.LH_AGY_BINARY = origBinaryEnv;
+	});
+	resetAntigravityModelsCache();
+
+	// 1) Concurrent calls (including force: true) for same binary share 1 subprocess
+	let execCount = 0;
+	let resolveExec!: (res: { stdout: string; stderr: string }) => void;
+	const deferredExec = () => {
+		execCount++;
+		return new Promise<{ stdout: string; stderr: string }>((resolve) => {
+			resolveExec = resolve;
+		});
+	};
+	let clock = 10_000;
+	const p1 = refreshAntigravityModels({ binary: "/fake/agy-1", exec: deferredExec, now: () => clock });
+	const p2 = refreshAntigravityModels({ binary: "/fake/agy-1", force: true, exec: deferredExec, now: () => clock });
+	const p3 = refreshAntigravityModels({ binary: "/fake/agy-1", exec: deferredExec, now: () => clock });
+	assert.equal(execCount, 1, "concurrent + forced refreshes for same binary must spawn exactly 1 subprocess");
+	resolveExec({ stdout: "gemini-5-nova-low\ngemini-5-nova-high\n", stderr: "" });
+	assert.deepEqual(await Promise.all([p1, p2, p3]), [true, true, true]);
+
+	// 2) Cross-bundle globalThis state updates piModels() & modelCatalog()
+	const globalState = (globalThis as Record<symbol, { models?: unknown } | undefined>)[AGY_MODELS_GLOBAL_KEY];
+	assert.ok(globalState?.models, "must populate globalThis[Symbol.for('lh.agy-models')]");
+	assert.ok(getAntigravityModels().some((m) => m.id === "gemini-5-nova"));
+	assert.ok(piModels().getModels("antigravity").some((m) => m.id === "gemini-5-nova"));
+	assert.equal(piModels().getModel("antigravity", "gemini-5-nova")?.id, "gemini-5-nova");
+
+	// 3) Positive TTL hit skips subprocess; expired TTL re-fetches
+	clock += AGY_MODELS_POSITIVE_TTL_MS - 1_000;
+	const hit = await refreshAntigravityModels({ binary: "/fake/agy-1", exec: async () => { execCount++; return { stdout: "", stderr: "" }; }, now: () => clock });
+	assert.equal(hit, true);
+	assert.equal(execCount, 1, "positive TTL hit must not spawn");
+
+	// 4) Negative cache preserves stale models and avoids hammering for 30s
+	clock += 2_000;
+	let failCount = 0;
+	const staleOk = await refreshAntigravityModels({
+		binary: "/fake/agy-1",
+		exec: async () => { failCount++; throw new Error("signed out"); },
+		now: () => clock,
+	});
+	assert.equal(staleOk, true, "failing refresh with stale valid models returns true and keeps stale list");
+	assert.equal(failCount, 1);
+	assert.ok(getAntigravityModels().some((m) => m.id === "gemini-5-nova"), "stale valid models preserved on failure");
+
+	// Cold negative cache (no valid models yet)
+	resetAntigravityModelsCache();
+	failCount = 0;
+	clock = 100_000;
+	const coldFail1 = await refreshAntigravityModels({
+		binary: "/fake/agy-neg",
+		exec: async () => { failCount++; throw new Error("signed out"); },
+		now: () => clock,
+	});
+	assert.equal(coldFail1, false);
+	assert.equal(failCount, 1);
+	assert.deepEqual(getAntigravityModels().map((m) => m.id), ANTIGRAVITY_MODELS.map((m) => m.id), "falls back to static catalog");
+	clock += AGY_MODELS_NEGATIVE_TTL_MS - 1_000;
+	const coldFail2 = await refreshAntigravityModels({
+		binary: "/fake/agy-neg",
+		exec: async () => { failCount++; return { stdout: "gemini-5-nova-high\n", stderr: "" }; },
+		now: () => clock,
+	});
+	assert.equal(coldFail2, false);
+	assert.equal(failCount, 1, "negative TTL must prevent immediate re-spawn");
+	clock += 2_000;
+	const recovered = await refreshAntigravityModels({
+		binary: "/fake/agy-neg",
+		exec: async () => { failCount++; return { stdout: "gemini-5-nova-high\ngemini-5-nova-low\n", stderr: "" }; },
+		now: () => clock,
+	});
+	assert.equal(recovered, true);
+	assert.equal(failCount, 2, "must retry after negative TTL expires");
+
+	// 5) Binary path change starts fresh fetch and stale finally never clears newer inFlight
+	resetAntigravityModelsCache();
+	let resolveA!: (res: { stdout: string; stderr: string }) => void;
+	let resolveB!: (res: { stdout: string; stderr: string }) => void;
+	let bCalls = 0;
+	const pA = refreshAntigravityModels({
+		binary: "/fake/agy-A",
+		exec: () => new Promise((r) => { resolveA = r; }),
+	});
+	const pB1 = refreshAntigravityModels({
+		binary: "/fake/agy-B",
+		exec: () => { bCalls++; return new Promise((r) => { resolveB = r; }); },
+	});
+	// Finish A first — must NOT clobber B's inFlight entry!
+	resolveA({ stdout: "gemini-old-low\ngemini-old-high\n", stderr: "" });
+	await pA;
+	const pB2 = refreshAntigravityModels({
+		binary: "/fake/agy-B",
+		exec: async () => { bCalls++; return { stdout: "", stderr: "" }; },
+	});
+	assert.equal(bCalls, 1, "finishing stale binary A must not clear active inFlight for binary B");
+	resolveB({ stdout: "gemini-5-nova-low\ngemini-5-nova-high\n", stderr: "" });
+	await Promise.all([pB1, pB2]);
+
+	// 6) Cold-start PUT /api/settings/models & PUT /api/chats/[id]/settings await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER)
+	settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
+	process.env.LH_AGY_BINARY = process.execPath;
+	const resolvedBin = getAntigravityBinary();
+	assert.ok(resolvedBin, "expected process.execPath to resolve as LH_AGY_BINARY");
+
+	resetAntigravityModelsCache();
+	let resolveModelsPut!: (res: { stdout: string; stderr: string }) => void;
+	const inFlightModels = refreshAntigravityModels({
+		binary: resolvedBin,
+		exec: () => new Promise((r) => { resolveModelsPut = r; }),
+	});
+	const modelsPutPromise = putSettingsSection(
+		new Request("http://127.0.0.1:3000/api/settings/models", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ strong: { model: { provider: "antigravity", id: "gemini-5-nova" }, thinkingLevel: "high" } }),
+		}),
+		{ params: Promise.resolve({ section: "models" }) },
+	);
+	await new Promise((r) => setTimeout(r, 15));
+	resolveModelsPut({ stdout: "gemini-5-nova-low\ngemini-5-nova-high\n", stderr: "" });
+	await inFlightModels;
+	const modelsPutRes = await modelsPutPromise;
+	assert.equal(modelsPutRes.status, 200, "cold-start PUT /api/settings/models must await Antigravity catalog refresh before validation");
+	assert.ok(modelCatalog().models.some((m) => m.provider === "antigravity" && m.id === "gemini-5-nova"));
+
+	// Cold-start PUT /api/chats/[id]/settings
+	const chat = chatStore.createChat("Cold-start agy model chat");
+	resetAntigravityModelsCache();
+	let resolveChatPut!: (res: { stdout: string; stderr: string }) => void;
+	const inFlightChat = refreshAntigravityModels({
+		binary: resolvedBin,
+		exec: () => new Promise((r) => { resolveChatPut = r; }),
+	});
+	const chatPutPromise = putChatSettings(
+		new Request(`http://127.0.0.1:3000/api/chats/${chat.id}/settings`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model: { provider: "antigravity", id: "gemini-5-nova" }, thinkingLevel: "high" }),
+		}),
+		{ params: Promise.resolve({ id: chat.id }) },
+	);
+	await new Promise((r) => setTimeout(r, 15));
+	resolveChatPut({ stdout: "gemini-5-nova-low\ngemini-5-nova-high\n", stderr: "" });
+	await inFlightChat;
+	const chatPutRes = await chatPutPromise;
+	assert.equal(chatPutRes.status, 200, "cold-start PUT /api/chats/[id]/settings must await Antigravity catalog refresh before validation");
+
+	setAntigravityModels(null);
+});
+
+test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/Electron keys, disable auto-update, suppress browser popups, and apply to spawns", async (t) => {
+	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("ELECTRON_RUN_AS_NODE"));
+	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("GOOGLE_CLOUD_PROJECT"));
+
+	// Case-insensitive externalCliEnv test
+	const rec = authEnvRecord();
+	rec.fillGap.add("OPENAI_API_KEY");
+	t.after(() => { rec.fillGap.delete("OPENAI_API_KEY"); });
+	const ext = externalCliEnv({
+		openai_api_key: "leaked-fillgap",
+		lh_desktop_api_secret: "secret",
+		Lh_Desktop_Server: "1",
+		KEEP_ME: "yes",
+	});
+	assert.equal(ext.openai_api_key, undefined);
+	assert.equal(ext.lh_desktop_api_secret, undefined);
+	assert.equal(ext.Lh_Desktop_Server, undefined);
+	assert.equal(ext.KEEP_ME, "yes");
+
+	// Mixed-case buildAgyEnv stripping + AGY_CLI_DISABLE_AUTO_UPDATE + SSH_CONNECTION
+	const built = buildAgyEnv({
+		Gemini_Api_Key: "g1",
+		google_api_key: "g2",
+		Agy_Adc_Auth: "1",
+		Google_Genai_Use_Vertexai: "true",
+		Google_Application_Credentials: "/creds.json",
+		google_cloud_project: "proj",
+		Google_Cloud_Location: "us-central1",
+		Google_Cloud_Quota_Project: "qproj",
+		Gcloud_Project: "gproj",
+		Cloudsdk_Core_Project: "cproj",
+		Electron_Run_As_Node: "1",
+		Chrome_Crashpad_Pipe_Name: "pipe",
+		lh_desktop_api_secret: "sec",
+		lh_desktop_server: "1",
+		agy_cli_disable_auto_update: "0",
+		ssh_connection: "   ",
+		PATH: "/usr/bin",
+	});
+	for (const key of Object.keys(built)) {
+		const upper = key.toUpperCase();
+		assert.ok(!(AGY_STRIPPED_ENV_KEYS as readonly string[]).includes(upper), `stripped key leaked: ${key}`);
+	}
+	assert.equal(built.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+	assert.equal(built.agy_cli_disable_auto_update, undefined);
+	assert.equal(built.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
+	assert.equal(built.ssh_connection, undefined);
+	assert.equal(built.PATH, "/usr/bin");
+
+	// Preserves existing real SSH_CONNECTION
+	const withSsh = buildAgyEnv({ SSH_CONNECTION: "10.0.0.2 54321 10.0.0.1 22" });
+	assert.equal(withSsh.SSH_CONNECTION, "10.0.0.2 54321 10.0.0.1 22");
+
+	// Verified on spawned child env in stream.ts
+	const origEnvVal = process.env.GOOGLE_CLOUD_PROJECT;
+	const origElectron = process.env.ELECTRON_RUN_AS_NODE;
+	process.env.GOOGLE_CLOUD_PROJECT = "should-not-leak";
+	process.env.ELECTRON_RUN_AS_NODE = "1";
+	t.after(() => {
+		if (origEnvVal === undefined) delete process.env.GOOGLE_CLOUD_PROJECT; else process.env.GOOGLE_CLOUD_PROJECT = origEnvVal;
+		if (origElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE; else process.env.ELECTRON_RUN_AS_NODE = origElectron;
+	});
+	let capturedStreamEnv: NodeJS.ProcessEnv | undefined;
+	const { run: innerRun } = fakeStreamRun(success("Env ok", ["Env ok"]));
+	const spyRun: RunAntigravity = (binary, args, options) => {
+		capturedStreamEnv = options.env;
+		return innerRun(binary, args, options);
+	};
+	const streamRes = await createAntigravityStream(spyRun, () => "/fake/agy")(model, context).result();
+	assert.equal(streamRes.stopReason, "stop");
+	assert.ok(capturedStreamEnv);
+	assert.equal(capturedStreamEnv.GOOGLE_CLOUD_PROJECT, undefined);
+	assert.equal(capturedStreamEnv.ELECTRON_RUN_AS_NODE, undefined);
+	assert.equal(capturedStreamEnv.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+	assert.ok(capturedStreamEnv.SSH_CONNECTION && capturedStreamEnv.SSH_CONNECTION.trim().length > 0);
+
+	// Verified on spawned env in antigravityInstallationResponse
+	settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
+	const checkEnvs: NodeJS.ProcessEnv[] = [];
+	const req = new Request("http://127.0.0.1:3000/api/antigravity", {
+		headers: { host: "127.0.0.1:3000", "x-learnharness-antigravity": "1" },
+	});
+	const res = await antigravityInstallationResponse(req, {
+		findBinary: () => "/fake/agy",
+		run: async (_bin, args, opts) => {
+			if (opts.env) checkEnvs.push(opts.env);
+			if (args[0] === "--help") return { stdout: "", stderr: "--input-format --output-format --settings --resume" };
+			return { stdout: "1.5.25\n", stderr: "" };
+		},
+		refreshModels: async () => true,
+	});
+	assert.equal(res.status, 200);
+	assert.equal(checkEnvs.length, 2);
+	for (const env of checkEnvs) {
+		assert.equal(env.GOOGLE_CLOUD_PROJECT, undefined);
+		assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
+		assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+		assert.ok(env.SSH_CONNECTION && env.SSH_CONNECTION.trim().length > 0);
+	}
+});
+
+test("T4: health check verifies required flags (not --json-schema), updates UI status label, and expands Windows binary discovery", async (t) => {
+	assert.deepEqual([...REQUIRED_ANTIGRAVITY_FLAGS], ["--input-format", "--output-format", "--settings", "--resume"]);
+	assert.equal(isAntigravityHelpSupported("--input-format --output-format --settings --resume"), true);
+	assert.equal(isAntigravityHelpSupported("--settings --json-schema"), false);
+
+	settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
+	const makeReq = () => new Request("http://127.0.0.1:3000/api/antigravity", {
+		headers: { host: "127.0.0.1:3000", "x-learnharness-antigravity": "1" },
+	});
+
+	// Ready without --json-schema + triggers forced refresh
+	let refreshedWith: { force?: boolean; binary?: string | null } | undefined;
+	const readyRes = await antigravityInstallationResponse(makeReq(), {
+		findBinary: () => "/fake/agy-ready",
+		run: async (_bin, args) => args[0] === "--help"
+			? { stdout: "", stderr: "Flags:\n  --input-format\n  --output-format\n  --settings\n  --resume\n" }
+			: { stdout: "1.5.25\n", stderr: "" },
+		refreshModels: async (opts) => { refreshedWith = opts; return true; },
+	});
+	assert.deepEqual(await readyRes.json(), { state: "ready", version: "1.5.25" });
+	assert.deepEqual(refreshedWith, { force: true, binary: "/fake/agy-ready" });
+
+	// Unsupported when missing --resume even if --json-schema is present
+	let unsupportedRefreshed = false;
+	const unsupportedRes = await antigravityInstallationResponse(makeReq(), {
+		findBinary: () => "/fake/agy-old",
+		run: async (_bin, args) => args[0] === "--help"
+			? { stdout: "", stderr: "Flags:\n  --settings\n  --json-schema\n" }
+			: { stdout: "1.5.25\n", stderr: "" },
+		refreshModels: async () => { unsupportedRefreshed = true; return true; },
+	});
+	assert.deepEqual(await unsupportedRes.json(), { state: "unsupported", version: "1.5.25" });
+	assert.equal(unsupportedRefreshed, false);
+
+	// UI label mentions required flags, not --json-schema
+	const label = antigravityStatusLabel({ state: "unsupported", version: null });
+	assert.match(label, /--input-format/);
+	assert.match(label, /--output-format/);
+	assert.match(label, /--settings/);
+	assert.match(label, /--resume/);
+	assert.ok(!label.includes("--json-schema"), `UI label must not reference --json-schema: ${label}`);
+
+	// Expanded Windows binary discovery (case-insensitive env vars, ignores agy.cmd)
+	const root = mkdtempSync(path.join(tmpdir(), "lh-agy-win-bin-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const localApp = path.join(root, "LocalApp");
+	const localAgy = path.join(localApp, "agy", "bin", "agy.exe");
+	mkdirSync(path.dirname(localAgy), { recursive: true });
+	writeFileSync(localAgy, "stub", { mode: 0o755 });
+	assert.equal(getAntigravityBinary({ LocalAppData: localApp, UserProfile: path.join(root, "empty") }, "win32"), path.resolve(localAgy));
+
+	const userProf = path.join(root, "UserProf");
+	const geminiAgy = path.join(userProf, ".gemini", "antigravity-cli", "bin", "agy.exe");
+	mkdirSync(path.dirname(geminiAgy), { recursive: true });
+	writeFileSync(geminiAgy, "stub", { mode: 0o755 });
+	assert.equal(getAntigravityBinary({ UserProfile: userProf, LocalAppData: path.join(root, "empty") }, "win32"), path.resolve(geminiAgy));
+
+	const appData = path.join(root, "AppData");
+	const npmAgy = path.join(appData, "npm", "agy.exe");
+	mkdirSync(path.dirname(npmAgy), { recursive: true });
+	writeFileSync(npmAgy, "stub", { mode: 0o755 });
+	assert.equal(getAntigravityBinary({ AppData: appData, LocalAppData: path.join(root, "empty"), UserProfile: path.join(root, "empty") }, "win32"), path.resolve(npmAgy));
+
+	// Ignores agy.cmd (never executes .cmd shims)
+	const cmdOnlyDir = path.join(root, "CmdOnly");
+	mkdirSync(cmdOnlyDir, { recursive: true });
+	writeFileSync(path.join(cmdOnlyDir, "agy.cmd"), "@echo off\r\n", { mode: 0o755 });
+	assert.equal(
+		getAntigravityBinary({ Path: cmdOnlyDir, LocalAppData: path.join(root, "empty"), AppData: path.join(root, "empty"), UserProfile: path.join(root, "empty") }, "win32"),
+		null,
+	);
+
+	// Case-insensitive LH_AGY_BINARY
+	assert.equal(getAntigravityBinary({ lh_agy_binary: npmAgy }, "win32"), path.resolve(npmAgy));
+});
+
+test("T5: thinking_tokens maps to Usage.reasoning and output (one-shot & persistent deltas/resets) and auth errors return friendly sign-in hint", async (t) => {
+	// extractUsageCounts: present vs absent thinking_tokens
+	assert.deepEqual(
+		extractUsageCounts({ input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, thinking_tokens: 45 }),
+		{ input: 100, output: 20, cacheRead: 30, reasoning: 45 },
+	);
+	const withoutThinking = extractUsageCounts({ input_tokens: 100, output_tokens: 20, cache_read_tokens: 30 });
+	assert.deepEqual(withoutThinking, { input: 100, output: 20, cacheRead: 30 });
+	assert.equal("reasoning" in withoutThinking, false);
+
+	// computeUsageDelta: cumulative reasoning, reset on reasoning decrease, and omitted reasoning preserving baseline
+	assert.deepEqual(
+		computeUsageDelta({ input: 200, output: 50, cacheRead: 80, reasoning: 110 }, { input: 100, output: 20, cacheRead: 30, reasoning: 40 }),
+		{ delta: { input: 100, output: 30, cacheRead: 50, reasoning: 70 }, nextBaseline: { input: 200, output: 50, cacheRead: 80, reasoning: 110 } },
+	);
+	assert.deepEqual(
+		computeUsageDelta({ input: 250, output: 60, cacheRead: 90, reasoning: 15 }, { input: 200, output: 50, cacheRead: 80, reasoning: 110 }),
+		{ delta: { input: 250, output: 60, cacheRead: 90, reasoning: 15 }, nextBaseline: { input: 250, output: 60, cacheRead: 90, reasoning: 15 } },
+	);
+	assert.deepEqual(
+		computeUsageDelta({ input: 300, output: 70, cacheRead: 100 }, { input: 250, output: 60, cacheRead: 90, reasoning: 15 }),
+		{ delta: { input: 50, output: 10, cacheRead: 10 }, nextBaseline: { input: 300, output: 70, cacheRead: 100, reasoning: 15 } },
+	);
+
+	// One-shot stream: output = delta.output + delta.reasoning, totalTokens = input + output + cacheRead
+	const { run: oneShotRun } = fakeStreamRun([
+		{ event: { event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: "Thinking..." } } },
+		{ event: { event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Answer" } } },
+		{ event: { event: "result", result: { status: "SUCCESS", response: "Answer", usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, thinking_tokens: 45 } } } },
+	]);
+	const oneShotMsg = await createAntigravityStream(oneShotRun, () => "/fake/agy")(model, context).result();
+	assert.equal(oneShotMsg.stopReason, "stop");
+	assert.equal(oneShotMsg.usage.reasoning, 45);
+	assert.equal(oneShotMsg.usage.output, 65);
+	assert.equal(oneShotMsg.usage.totalTokens, 195);
+
+	// Persistent multi-turn cumulative thinking_tokens
+	const persist = fakePersistentRun([
+		[
+			{
+				conversationId: "conv-think-1",
+				events: [
+					{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Turn 1" } },
+					{ event: "result", result: { status: "SUCCESS", response: "Turn 1", conversation_id: "conv-think-1", usage: { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0, thinking_tokens: 40 } } },
+				],
+			},
+			{
+				events: [
+					{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Turn 2" } },
+					{ event: "result", result: { status: "SUCCESS", response: "Turn 2", conversation_id: "conv-think-1", usage: { input_tokens: 150, output_tokens: 25, cache_read_tokens: 80, thinking_tokens: 100 } } },
+				],
+			},
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of persist.spawns) s.kill(); });
+	const persistStream = createAntigravityStream(persist.run, () => "/fake/agy");
+	const pm1 = await persistStream(model, context, { sessionId: "sess-think-delta" }).result();
+	assert.equal(pm1.usage.reasoning, 40);
+	assert.equal(pm1.usage.output, 50);
+	assert.equal(pm1.usage.totalTokens, 150);
+	const pCtx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, pm1, { role: "user", content: "Next", timestamp: 1 }],
+	});
+	const pm2 = await persistStream(model, pCtx2, { sessionId: "sess-think-delta" }).result();
+	assert.equal(pm2.usage.reasoning, 60);
+	assert.equal(pm2.usage.output, 75);
+	assert.equal(pm2.usage.totalTokens, 205);
+
+	// formatAntigravityCliError unit checks
+	assert.equal(formatAntigravityCliError(undefined, "Error: Please sign in to view available models. SECRET=123", 1), ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
+	assert.equal(formatAntigravityCliError("not authenticated", "", 1), ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
+	assert.equal(formatAntigravityCliError("rate limit exceeded", "", 1), "rate limit exceeded");
+
+	// One-shot nonzero exit with sign-in stderr + secret redaction
+	const { run: oneShotAuthRun } = fakeStreamRun([], 1, "Error: Please sign in. Launch the CLI without arguments to sign in.\nSECRET_TOKEN=xyz");
+	const oneShotAuthRes = await createAntigravityStream(oneShotAuthRun, () => "/fake/agy")(model, context).result();
+	assert.equal(oneShotAuthRes.stopReason, "error");
+	assert.equal(oneShotAuthRes.errorMessage, ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
+	assert.ok(!oneShotAuthRes.errorMessage?.includes("SECRET_TOKEN"));
+
+	// LiveAgyProcess persistent nonzero exit with sign-in stderr + secret redaction
+	const liveAuthRun: RunAntigravity = () => {
+		const script = `
+			process.stdin.on("data", () => {
+				process.stderr.write("Error: Please sign in. Launch the CLI without arguments to sign in.\\nSECRET_LIVE=abc\\n");
+				process.exit(1);
+			});
+		`;
+		return spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
+	};
+	const liveAuthRes = await createAntigravityStream(liveAuthRun, () => "/fake/agy")(model, context, { sessionId: "sess-live-auth-err" }).result();
+	assert.equal(liveAuthRes.stopReason, "error");
+	assert.equal(liveAuthRes.errorMessage, ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
+	assert.ok(!liveAuthRes.errorMessage?.includes("SECRET_LIVE"));
 });

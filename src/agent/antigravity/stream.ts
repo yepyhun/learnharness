@@ -15,12 +15,12 @@ import {
 	type JsonObject,
 } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { externalCliEnv } from "../../core/auth-env.ts";
 import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
 import { toClaudeInput, type ClaudeContentBlock } from "../claude-code/transcript.ts";
 import { reportStreamActivity } from "../stream-watchdog.ts";
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
 import { getAntigravityBinary } from "./binary.ts";
+import { buildAgyEnv } from "./env.ts";
 import {
 	attachSessionWorkerOwner,
 	computeUsageDelta,
@@ -28,6 +28,7 @@ import {
 	disposeSession,
 	extractUsageCounts,
 	findAntigravitySession,
+	formatAntigravityCliError,
 	killProcessTree,
 	LiveAgyProcess,
 	prepareSessionForTurn,
@@ -406,15 +407,6 @@ function buildAgyArgs(
 	];
 }
 
-function buildAgyEnv(): NodeJS.ProcessEnv {
-	const env = externalCliEnv();
-	// Use the CLI's saved account; never select API-key/ADC auth from the app environment.
-	for (const name of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS"]) {
-		delete env[name];
-	}
-	return env;
-}
-
 function waitForChildClose(child: ChildProcessWithoutNullStreams | undefined, timeoutMs = 1000): Promise<void> {
 	if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
 	return new Promise<void>((resolve) => {
@@ -536,9 +528,14 @@ function createAntigravityStreamWithOwner(
 					prevUsage,
 				);
 				message.usage.input = delta.input;
-				message.usage.output = delta.output;
+				if (delta.reasoning !== undefined) {
+					message.usage.reasoning = delta.reasoning;
+					message.usage.output = delta.output + delta.reasoning;
+				} else {
+					message.usage.output = delta.output;
+				}
 				message.usage.cacheRead = delta.cacheRead;
-				message.usage.totalTokens = delta.input + delta.output + delta.cacheRead;
+				message.usage.totalTokens = message.usage.input + message.usage.output + message.usage.cacheRead;
 
 				closeThinking();
 				if (sawTextDelta) {
@@ -687,9 +684,11 @@ function createAntigravityStreamWithOwner(
 								}
 								if (code !== 0 || !resultEvent || resultEvent.status !== "SUCCESS") {
 									if (stderr.trim()) console.error("[antigravity] CLI stderr:", stderr.trim());
-									const detail = typeof resultEvent?.error === "string" && resultEvent.error.trim()
-										? resultEvent.error.trim()
-										: `Antigravity ended without a successful result (exit code ${code ?? "unknown"}).`;
+									const detail = formatAntigravityCliError(
+										typeof resultEvent?.error === "string" ? resultEvent.error : undefined,
+										stderr,
+										code,
+									);
 									return fail(new Error(detail));
 								}
 								settled = true;

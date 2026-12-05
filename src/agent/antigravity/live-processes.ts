@@ -6,6 +6,31 @@ export interface UsageCounts {
 	input: number;
 	output: number;
 	cacheRead: number;
+	reasoning?: number;
+}
+
+export const ANTIGRAVITY_NOT_SIGNED_IN_ERROR =
+	"Antigravity CLI is not signed in. Run 'agy' in a terminal to sign in.";
+
+const NOT_SIGNED_IN_PATTERN =
+	/\b(?:not signed in|please sign in|sign in to|not authenticated|unauthenticated|login required|authentication required|auth(?:entication)? failed|launch the cli without arguments to sign in)\b/i;
+
+export function formatAntigravityCliError(
+	resultError: string | undefined,
+	stderr: string,
+	exitCode?: number | null,
+): string {
+	const trimmedError = typeof resultError === "string" ? resultError.trim() : "";
+	if (
+		(trimmedError && NOT_SIGNED_IN_PATTERN.test(trimmedError))
+		|| (stderr && NOT_SIGNED_IN_PATTERN.test(stderr))
+	) {
+		return ANTIGRAVITY_NOT_SIGNED_IN_ERROR;
+	}
+	if (trimmedError) return trimmedError;
+	return exitCode !== undefined
+		? `Antigravity ended without a successful result (exit code ${exitCode ?? "unknown"}).`
+		: "Antigravity ended without a successful result.";
 }
 
 export function extractUsageCounts(usage: Record<string, unknown> | undefined): UsageCounts {
@@ -13,23 +38,27 @@ export function extractUsageCounts(usage: Record<string, unknown> | undefined): 
 		const value = usage?.[key];
 		return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
 	};
+	const rawThinking = usage?.thinking_tokens;
+	const hasThinking = typeof rawThinking === "number" && Number.isFinite(rawThinking);
 	return {
 		input: count("input_tokens"),
 		output: count("output_tokens"),
 		cacheRead: count("cache_read_tokens"),
+		...(hasThinking ? { reasoning: Math.max(0, rawThinking) } : {}),
 	};
 }
 
 /**
  * Antigravity CLI reports `input_tokens` excluding `cache_read_tokens`, and all
- * three counters accumulate monotonically across turns on both persistent stdin
+ * counters accumulate monotonically across turns on both persistent stdin
  * and `--resume`. Subtract the previous baseline unless counters reset.
  */
 export function computeUsageDelta(
 	raw: UsageCounts,
 	prev: UsageCounts,
 ): { delta: UsageCounts; nextBaseline: UsageCounts } {
-	if (raw.input < prev.input || raw.output < prev.output || raw.cacheRead < prev.cacheRead) {
+	const reasoningReset = raw.reasoning !== undefined && prev.reasoning !== undefined && raw.reasoning < prev.reasoning;
+	if (raw.input < prev.input || raw.output < prev.output || raw.cacheRead < prev.cacheRead || reasoningReset) {
 		return { delta: { ...raw }, nextBaseline: { ...raw } };
 	}
 	return {
@@ -37,8 +66,18 @@ export function computeUsageDelta(
 			input: raw.input - prev.input,
 			output: raw.output - prev.output,
 			cacheRead: raw.cacheRead - prev.cacheRead,
+			...(raw.reasoning !== undefined ? { reasoning: raw.reasoning - (prev.reasoning ?? 0) } : {}),
 		},
-		nextBaseline: { ...raw },
+		nextBaseline: {
+			input: raw.input,
+			output: raw.output,
+			cacheRead: raw.cacheRead,
+			...(raw.reasoning !== undefined
+				? { reasoning: raw.reasoning }
+				: prev.reasoning !== undefined
+					? { reasoning: prev.reasoning }
+					: {}),
+		},
 	};
 }
 
@@ -248,9 +287,10 @@ export class LiveAgyProcess {
 			this.activeTurn = undefined;
 			if (result.status !== "SUCCESS") {
 				if (this.stderr.trim()) console.error("[antigravity] CLI stderr:", this.stderr.trim());
-				const detail = typeof result.error === "string" && result.error.trim()
-					? result.error.trim()
-					: "Antigravity ended without a successful result.";
+				const detail = formatAntigravityCliError(
+					typeof result.error === "string" ? result.error : undefined,
+					this.stderr,
+				);
 				turn.reject(new Error(detail));
 				return;
 			}
@@ -279,7 +319,7 @@ export class LiveAgyProcess {
 			if (this.stderr.trim()) console.error("[antigravity] CLI stderr:", this.stderr.trim());
 			const turn = this.activeTurn;
 			this.activeTurn = undefined;
-			turn.reject(new Error(`Antigravity ended without a successful result (exit code ${code ?? "unknown"}).`));
+			turn.reject(new Error(formatAntigravityCliError(undefined, this.stderr, code)));
 		} else {
 			const cb = this.onIdleExit;
 			this.onIdleExit = undefined;

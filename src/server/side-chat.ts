@@ -23,6 +23,8 @@ import { usageWasAdmitted } from "../agent/subscription-request-cycle.ts";
 import { composeSideChatInstructions, streamSideAnswer, type SideAnswerResult } from "../agent/side-chat.ts";
 import { realHeadless } from "../agent/subagents/headless.ts";
 import { effectiveSettings, stores } from "./stores.ts";
+import { antigravityAvailable } from "./antigravity.ts";
+import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog, withContextWindow } from "./model-catalog.ts";
 import { awaitCompaction } from "./compaction.ts";
@@ -365,12 +367,14 @@ async function productionEngineFor(record: ChatRecord): Promise<SideEngine | Res
 	const spec = resolveSideQuestionSpec(record.settings, stores.settingsStore.readSettings());
 	if (!spec) return Response.json(modelsNotConfigured(["strong"]), { status: 503 });
 	if (isSubscriptionProvider(spec.provider)) await refreshConnectionCatalog(spec.provider);
+	else if (spec.provider === ANTIGRAVITY_PROVIDER && antigravityAvailable()) await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
 	if (!providerKeyPresent(spec.provider)) return Response.json(providerKeyMissingEnvelope(spec.provider, ["strong"]), { status: 503 });
 	try {
+		let admitted = false;
 		let denied = false;
-		const engine = piEngineForSpec(withContextWindow(spec), false, { captured() {}, beforeDispatch() {}, noDispatch() { denied = true; } },
+		const engine = piEngineForSpec(withContextWindow(spec), false, { captured() {}, beforeDispatch() { admitted = true; }, noDispatch() { denied = true; } },
 			() => stores.settingsStore.readSettings()?.models?.strong?.cacheRetention);
-		return { ...engine, sideUsageAdmitted: () => !denied };
+		return { ...engine, sideUsageAdmitted: () => admitted || !denied };
 	} catch { return Response.json({ error: "The selected model is unavailable." }, { status: 503 }); }
 }
 interface SideChatGlobal { __lhSideChatService?: SideChatService }

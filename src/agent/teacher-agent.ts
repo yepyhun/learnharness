@@ -35,6 +35,12 @@ import type { PluginToolContext } from "../core/plugins.ts";
 import { toLlmMessages, nativeInputCause, needsContinuation, deliversLearnerOutput, answeredQuestionType, PRACTICE_PROBLEM_TOOL, type LhMessage } from "../core/native-messages.ts";
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
+import {
+	EMPTY_THINKING_RETRY_NUDGE,
+	EMPTY_THINKING_TWICE_ERROR,
+	guardThinkingOnlyEmptyStream,
+	isThinkingOnlyEmptyStop,
+} from "./empty-response-guard.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { PluginQuestionLedger, type NativePluginQuestionContribution } from "./plugin-question-tools.ts";
 
@@ -349,6 +355,9 @@ function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage
 	let reminder: string | undefined;
 	const terminal = (message: AgentMessage) => message.role === "assistant" && message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
 	return {
+		handlesEmptyStop(): boolean {
+			return !delivered && (used === undefined || used === "empty");
+		},
 		/** message_end: track learner-facing output; classify a second empty reaction
 		 * before the loop and downstream listeners consume it (existing Retry path). */
 		observe(message: AgentMessage): void {
@@ -367,6 +376,58 @@ function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage
 			return { action: "continue" };
 		},
 		/** The hidden reminder rides the continuation request only; settlement filters system messages. */
+		takeReminder(): AgentMessage | undefined {
+			const text = reminder;
+			reminder = undefined;
+			return text ? { role: "system", content: text, timestamp: Date.now() } : undefined;
+		},
+	};
+}
+
+/**
+ * Subscription-safe turn recovery for thinking-only empty `stop` responses:
+ * `SubscriptionRequestCycle` forbids a hidden second dispatch while
+ * `committed === true`, so subscription runs recover across a genuine Agent
+ * `finishTurn` -> `turn_start` boundary instead of retrying inside the stream.
+ */
+function createThinkingOnlyTurnRecovery() {
+	let pendingRetry = false;
+	let usedForTurn = false;
+	let reminder: string | undefined;
+	return {
+		observe(message: AgentMessage): void {
+			if (message.role !== "assistant") return;
+			if (pendingRetry) {
+				pendingRetry = false;
+				if (isThinkingOnlyEmptyStop(message)) {
+					Object.assign(message, { stopReason: "error", errorMessage: EMPTY_THINKING_TWICE_ERROR });
+				} else {
+					usedForTurn = false;
+				}
+			} else if (!isThinkingOnlyEmptyStop(message)) {
+				usedForTurn = false;
+			}
+		},
+		finish(
+			turn: AgentTurnContext,
+			signal: AbortSignal | undefined,
+			requestCycle: AgentBuildOptions["requestCycle"],
+		): AgentTurnDecision | undefined {
+			if (
+				signal?.aborted
+				|| pendingRetry
+				|| usedForTurn
+				|| turn.message.role !== "assistant"
+				|| !isThinkingOnlyEmptyStop(turn.message)
+			) {
+				return undefined;
+			}
+			pendingRetry = true;
+			usedForTurn = true;
+			reminder = EMPTY_THINKING_RETRY_NUDGE;
+			requestCycle?.oweForegroundContinuation();
+			return { action: "continue" };
+		},
 		takeReminder(): AgentMessage | undefined {
 			const text = reminder;
 			reminder = undefined;
@@ -418,6 +479,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 	const providerEvents = opts.chatId ? providerEventObserver(opts.chatId, kind) : undefined;
 	const seenInputs = new Set((opts.messages ?? []).map((m) => (m as { id?: string }).id).filter(Boolean));
 	const recovery = answerReactionRecovery(kind, opts.messages ?? [], engine.model.provider);
+	const thinkingRecovery = opts.requestCycle ? createThinkingOnlyTurnRecovery() : undefined;
 	const agent = new Agent({
 		identity: APP_IDENTITY,
 		sessionId: opts.chatId,
@@ -428,7 +490,11 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			tools: contributions ? [...builtinTools, ...contributions.tools, ...(questionLedger?.tools ?? []), ...problemTools] : builtinTools,
 			messages: opts.messages ?? [],
 		},
-		streamFn: guardEmptyLengthStream(engine.streamFn),
+		streamFn: guardEmptyLengthStream(
+			guardThinkingOnlyEmptyStream(engine.streamFn, {
+				shouldBypass: () => Boolean(opts.requestCycle) || (recovery?.handlesEmptyStop() ?? false),
+			}),
+		),
 		...(providerEvents ? { onProviderStreamEvent: providerEvents } : {}),
 		// Both policies share the SDK hook: preserve delivered-prose tracking
 		// and exact plugin occurrence binding rather than overwriting either.
@@ -451,7 +517,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		// answerReactionRecovery.
 		finishTurn: (turn, signal) => (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn)
 			? { action: "end" }
-			: recovery?.finish(turn, signal, opts.requestCycle)),
+			: recovery?.finish(turn, signal, opts.requestCycle) ?? thinkingRecovery?.finish(turn, signal, opts.requestCycle)),
 		// Wave C (2026-09-26, owner correction same day): markers handed to a
 		// live run drain from pi's STEERING queue — the lesson loop is one
 		// continuous teach→quiz→teach run, so delivery must inject at turn
@@ -467,8 +533,8 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		// an abort's dangling question call gets its INTERRUPTED result. It
 		// must never throw (pi's convertToLlm contract).
 		convertToLlm: toLlmMessages,
-		...(opts.contextUpdates || recovery ? { prepareNextTurnWithContext: ({ context }: { context: { messages: AgentMessage[] } }) => {
-			const reminder = recovery?.takeReminder();
+		...(opts.contextUpdates || recovery || thinkingRecovery ? { prepareNextTurnWithContext: ({ context }: { context: { messages: AgentMessage[] } }) => {
+			const reminder = recovery?.takeReminder() ?? thinkingRecovery?.takeReminder();
 			const messages = [...(opts.contextUpdates?.(context.messages) ?? []), ...(reminder ? [reminder] : [])];
 			return messages.length ? { messages } : undefined;
 		} } : {}),
@@ -497,8 +563,13 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		},
 	});
 	questionLedger?.bind(agent);
-	if (recovery) {
-		agent.subscribe((event) => { if (event.type === "message_end") recovery.observe(event.message); });
+	if (recovery || thinkingRecovery) {
+		agent.subscribe((event) => {
+			if (event.type !== "message_end") return;
+			const ownedByAnswerRecovery = recovery?.handlesEmptyStop() ?? false;
+			recovery?.observe(event.message);
+			if (!ownedByAnswerRecovery) thinkingRecovery?.observe(event.message);
+		});
 	}
 	if (opts.onUsage) {
 		agent.subscribe((event: AgentEvent) => {

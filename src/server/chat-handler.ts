@@ -42,6 +42,8 @@ import { searchAvailable, searchProvider } from "./search.ts";
 import { prepareSubmissionImages, prepareSubmissionImageChannels, prepareProblemSubmissionImageChannels, submissionImagePolicyKey } from "./submission-images.ts";
 import { preparePluginProblemSubmission, requirePluginProblemTarget, type ProblemTypeResolver } from "./plugin-problems.ts";
 import { providerKeyPresent } from "./keys.ts";
+import { antigravityAvailable } from "./antigravity.ts";
+import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
 import { CLAUDE_CODE_PROVIDER } from "../core/contracts/claude-code.ts";
 import {
 	extractionEnabled,
@@ -147,10 +149,15 @@ export const extraction = createExtractionPipeline({
 		if (providers.some((provider) => !provider)) return undefined;
 		const chatGPT = providers.includes("chatgpt");
 		const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
-		if (!chatGPT && !native) return undefined;
+		const agy = providers.includes(ANTIGRAVITY_PROVIDER) && antigravityAvailable();
+		if (!chatGPT && !native && !agy) return undefined;
 		// The native provider IDs share one snapshot transport. Refresh each
 		// needed transport once, through the existing catalog owner.
-		return refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native);
+		if (chatGPT && native) return refreshConnectionCatalog(undefined);
+		const tasks: Promise<void>[] = [];
+		if (chatGPT || native) tasks.push(refreshConnectionCatalog(chatGPT ? "chatgpt" : native));
+		if (agy) tasks.push(refreshConnectionCatalog(ANTIGRAVITY_PROVIDER));
+		return Promise.all(tasks).then(() => undefined);
 	},
 	// BYOK (owner, 2026-09-22): the extraction stages resolve the chain —
 	// role override → slot → NOTHING — read FRESH per stage call; an empty
@@ -335,6 +342,8 @@ export async function handleChatInput(
 		if (input.type === "steers" && !connectionBackgroundAllowed(conversation.provider)) {
 			return Response.json({ error: "Background use is off for this connection. Automatic follow-up remains deferred in its queue." }, { status: 403 });
 		}
+	} else if (conversation.provider === ANTIGRAVITY_PROVIDER && antigravityAvailable()) {
+		await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
 	}
 	if (!providerKeyPresent(conversation.provider)) {
 		const envelope = providerKeyMissingEnvelope(conversation.provider, ["strong"]);

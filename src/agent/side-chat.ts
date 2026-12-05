@@ -24,6 +24,7 @@ import { randomUUID } from "node:crypto";
 import { normalizeContext, type AssistantMessage, type Message, type Usage } from "@earendil-works/pi-ai";
 import { backgroundCaptureStream, createBackgroundCapture } from "./background-capture.ts";
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
+import { guardThinkingOnlyEmptyStream } from "./empty-response-guard.ts";
 import { providerEventObserver } from "./provider-events.ts";
 import { PATHS } from "../../config.ts";
 import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
@@ -128,7 +129,7 @@ export async function streamSideAnswer(opts: {
 		? opts.chatId
 		: undefined;
 	try {
-		const stream = backgroundCaptureStream(opts.engine.streamFn, capture)(opts.engine.model, normalizeContext({ systemPrompt: opts.instructions, messages, tools: [] }), {
+		const stream = backgroundCaptureStream(guardThinkingOnlyEmptyStream(opts.engine.streamFn), capture)(opts.engine.model, normalizeContext({ systemPrompt: opts.instructions, messages, tools: [] }), {
 			signal: opts.signal,
 			reasoning: opts.engine.level === "off" ? undefined : opts.engine.level,
 			...(sessionId ? { sessionId } : {}),

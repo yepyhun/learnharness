@@ -24,6 +24,7 @@ import { customProviderAvailable } from "./custom-provider.ts";
 import { chatGPTCatalogScope, chatGPTConnected, chatGPTModel, chatGPTModels, refreshChatGPTModels } from "../agent/chatgpt-bridge.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionModel, nativeSubscriptionModels, refreshSubscriptionModels } from "../agent/subscription-bridge.ts";
+import { refreshAntigravityModels } from "../agent/antigravity/models-discovery.ts";
 
 /**
  * GPT-6.2 Responses metadata for the ChatGPT subscription lookup (#891).
@@ -57,6 +58,9 @@ export async function refreshConnectionCatalog(provider?: string): Promise<void>
 		// The subscription bridge trusts only known OpenAI Responses metadata.
 		!provider || provider === "chatgpt" ? refreshChatGPTModels(chatGPTSupportedModels()) : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
+		!provider || provider === ANTIGRAVITY_PROVIDER
+			? (antigravityAvailable() ? refreshAntigravityModels() : Promise.resolve())
+			: Promise.resolve(),
 	]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {

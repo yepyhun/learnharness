@@ -25,7 +25,7 @@ If `agy` is missing, install it using Google's
 If sign-in is required, run `agy` interactively once. The app searches PATH,
 `~/.local/bin`, common macOS directories, and the Windows installer directory.
 Set `LH_AGY_BINARY` to an absolute executable path for another installation.
-Use a recent version supporting `--settings`, `--json-schema`, and JSON input/output.
+Use a recent version supporting --input-format, --output-format, --settings, and --resume.
 
 ## Subscription usage
 

@@ -93,6 +93,19 @@ export function forwardWorkerContinuation(outer: AbortSignal | undefined, inner:
 	};
 }
 
+/** Immediately retire any parked provider continuation offered on `signal`
+ * when a stream wrapper converts a terminal `done` into an error/abort. */
+export function retireWorkerContinuation(signal: AbortSignal | undefined): void {
+	const request = signal && continuations.get(signal);
+	if (!request?.offer) return;
+	const offer = request.offer;
+	request.offer = undefined;
+	try {
+		const cleanup = offer.handoff(AbortSignal.abort());
+		cleanup?.();
+	} catch { /* best-effort retirement */ }
+}
+
 /** One pull-through consumer, no copied event queue. Native producers retain
  * their own buffering; result-only callers drain and discard rather than retain.
  * Source result observation is independent of downstream iteration, so a paused
