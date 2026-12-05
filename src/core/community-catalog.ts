@@ -104,7 +104,7 @@ export function communityReadmeAsset(id: string, sha256: string) {
 	return new URL(`community-plugins/${id}/${sha256}.json`, COMMUNITY_FEED_URL).href;
 }
 export function compareCommunityVersions(a: string, b: string): number {
-	const left = a.split(".").map(Number), right = b.split(".").map(Number);
+	const left = a.replace(/\+[0-9A-Za-z.-]+$/, "").split(".").map(Number), right = b.replace(/\+[0-9A-Za-z.-]+$/, "").split(".").map(Number);
 	return (left[0]! - right[0]!) || (left[1]! - right[1]!) || (left[2]! - right[2]!);
 }
 export function compatibleCommunityRelease(listing: CommunityListing, appVersion: string, apiVersion: number): CommunityRelease | null {

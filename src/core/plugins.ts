@@ -419,7 +419,7 @@ export function parsePluginManifest(value: unknown, folder: string, appVersion: 
 		return s.split(".").map(Number);
 	};
 	version(m.version);
-	const required = version(m.minAppVersion), actual = version(appVersion);
+	const required = version(m.minAppVersion), actual = version(typeof appVersion === "string" ? appVersion.replace(/\+[0-9A-Za-z.-]+$/, "") : appVersion);
 	for (let i = 0; i < 3; i++) {
 		if (actual[i]! > required[i]!) break;
 		if (actual[i]! < required[i]!) throw new Error(`Requires LearnHarness ${m.minAppVersion} or newer`);

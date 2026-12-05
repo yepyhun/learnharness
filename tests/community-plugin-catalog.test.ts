@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
-import { COMMUNITY_FEED_URL, COMMUNITY_README_IMAGE_LIMIT, COMMUNITY_README_LIMIT, COMMUNITY_README_MARKDOWN_LIMIT, communityReadmeAsset, communityReadmeImagePath, communityRepositoryFile, communityListingReport, compatibleCommunityRelease, parseCommunityFeed, parseCommunityReadme, type CommunityRelease } from "../src/core/community-catalog.ts";
+import { COMMUNITY_FEED_URL, COMMUNITY_README_IMAGE_LIMIT, COMMUNITY_README_LIMIT, COMMUNITY_README_MARKDOWN_LIMIT, communityReadmeAsset, communityReadmeImagePath, communityRepositoryFile, communityListingReport, compareCommunityVersions, compatibleCommunityRelease, parseCommunityFeed, parseCommunityReadme, type CommunityRelease } from "../src/core/community-catalog.ts";
 import { createCommunityPluginCatalog } from "../src/server/community-plugin-catalog.ts";
 import { communityReadmeReferences } from "../src/server/community-readme-references.ts";
 import { createPluginHost, type PluginHostDependencies } from "../src/server/plugin-host.ts";
@@ -99,6 +99,8 @@ test("compatible release selection and listing reports work without a local cata
 	assert.equal(compatibleCommunityRelease(plugin!, "0.7.0", 2), null);
 	assert.equal(compatibleCommunityRelease(plugin!, "0.7.0", 1)?.version, "2.0.0");
 	assert.equal(compatibleCommunityRelease(plugin!, "0.8.0", 1)?.version, "3.0.0");
+	assert.equal(compareCommunityVersions("0.8.0+tomi.1", "0.8.0"), 0);
+	assert.equal(compatibleCommunityRelease(plugin!, "0.8.0+tomi.1", 1)?.version, "3.0.0");
 	const report = new URL(communityListingReport(plugin!));
 	assert.equal(report.pathname, "/amosblomqvist/learnharness/issues/new");
 	assert.equal(report.searchParams.get("labels"), "community-plugin");

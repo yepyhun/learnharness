@@ -15,9 +15,11 @@ describe("plugin package contract", () => {
 		assert.throws(() => parsePluginManifest({ ...manifest, minAppVersion: "0.4.0" }, "example-plugin", "0.3.99"), /Requires/);
 		assert.doesNotThrow(() => parsePluginManifest(manifest, "example-plugin", "0.4.0"));
 		assert.doesNotThrow(() => parsePluginManifest(manifest, "example-plugin", "1.0.0"));
+		assert.doesNotThrow(() => parsePluginManifest({ ...manifest, minAppVersion: "0.8.0" }, "example-plugin", "0.8.0+tomi.1"));
+		assert.throws(() => parsePluginManifest({ ...manifest, minAppVersion: "0.8.1" }, "example-plugin", "0.8.0+tomi.1"), /Requires/);
 	});
 	it("rejects ambiguous identity, invalid types, and versions", () => {
-		for (const bad of [null, [], {}, { ...manifest, id: "different" }, { ...manifest, version: "01.0.0" }, { ...manifest, name: " " }, { ...manifest, description: 4 }, { ...manifest, main: undefined, backend: undefined, styles: undefined }]) {
+		for (const bad of [null, [], {}, { ...manifest, id: "different" }, { ...manifest, version: "01.0.0" }, { ...manifest, version: "1.0.0+tomi.1" }, { ...manifest, minAppVersion: "0.8.0+tomi.1" }, { ...manifest, name: " " }, { ...manifest, description: 4 }, { ...manifest, main: undefined, backend: undefined, styles: undefined }]) {
 			assert.throws(() => parsePluginManifest(bad, "example-plugin", "0.3.7"));
 		}
 		assert.throws(() => parsePluginManifest(manifest, "../example-plugin", "0.3.7"));
