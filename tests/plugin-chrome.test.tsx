@@ -3,10 +3,10 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { placedPluginActions, pluginActionDisabled, fitPluginTopBarActions, PluginSidebarActions, PluginGraphActions, PluginTopBarActions } from "../components/plugin-chrome.tsx";
+import { placedPluginActions, placedSidebarWidgets, pluginActionDisabled, fitPluginTopBarActions, PluginSidebarActions, PluginSidebarWidgets, PluginGraphActions, PluginTopBarActions } from "../components/plugin-chrome.tsx";
 import { TopBar } from "../components/top-bar.tsx";
 import { SidebarProvider, useSidebar } from "../components/sidebar.tsx";
-import type { FrontendPlugin } from "../components/plugin-manager.ts";
+import type { CustomPluginFrontendContext, FrontendPlugin } from "../components/plugin-manager.ts";
 import type { PluginActionContext, PluginFrontendContext } from "../src/core/plugins.ts";
 import type { PluginSurfaceTarget } from "../src/core/plugin-ui.ts";
 import { createPluginSessionActionContext } from "../src/core/plugin-view-context.ts";
@@ -71,6 +71,7 @@ describe("explicit plugin chrome", () => {
 		const html = renderToStaticMarkup(<PluginSidebarActions><button>Teaching</button><button>Practice</button></PluginSidebarActions>);
 		assert.ok(html.includes("grid-cols-1"));
 		assert.ok(html.indexOf("Teaching") < html.indexOf("Practice"));
+		assert.equal(renderToStaticMarkup(<PluginSidebarWidgets />), "");
 		assert.equal(renderToStaticMarkup(<PluginGraphActions />), "");
 		assert.equal(renderToStaticMarkup(<PluginTopBarActions context={session} />), "");
 	});
@@ -156,6 +157,161 @@ describe("explicit plugin chrome", () => {
 			await act(async () => { release(); });
 			await f.resize(900);
 			assert.equal(f.document.querySelector('[aria-label="More plugin actions"]'), null, "wide header restores inline action");
+		} finally { await f.close(); }
+	});
+
+	it("placedSidebarWidgets filters active enabled plugins and preserves registration order", () => {
+		const first = plugin("alpha"), second = plugin("beta");
+		assert.deepEqual(placedSidebarWidgets([first]), []);
+		first.sidebarWidgets = [
+			{ id: "first", name: "First widget", mount() {} },
+			{ id: "second", name: "Second widget", mount() {} },
+		];
+		second.sidebarWidgets = [{ id: "third", name: "Third widget", mount() {} }];
+		assert.deepEqual(
+			placedSidebarWidgets([first, second]).map(item => ({ key: item.key, pluginId: item.pluginId, revision: item.revision, id: item.widget.id })),
+			[
+				{ key: "alpha/first", pluginId: "alpha", revision: "fixture-1", id: "first" },
+				{ key: "alpha/second", pluginId: "alpha", revision: "fixture-1", id: "second" },
+				{ key: "beta/third", pluginId: "beta", revision: "fixture-1", id: "third" },
+			],
+		);
+		second.info.enabled = false;
+		assert.equal(placedSidebarWidgets([second]).length, 0);
+		first.phase = "loading";
+		assert.equal(placedSidebarWidgets([first]).length, 0);
+		first.phase = "error";
+		assert.equal(placedSidebarWidgets([first]).length, 0);
+	});
+
+	it("sidebar widgets validate registration, mount once in StrictMode, ignore unrelated publishes, and clean up on unregister/revision/disable", async () => {
+		let context!: CustomPluginFrontendContext;
+		let unregister: (() => void) | undefined;
+		let mounts = 0;
+		let cleanups = 0;
+		const signals: AbortSignal[] = [];
+		const mountWidget = (container: HTMLElement, signal: AbortSignal) => {
+			mounts++;
+			signals.push(signal);
+			const node = container.ownerDocument.createElement("div");
+			node.dataset.widgetBody = String(mounts);
+			node.textContent = `Widget #${mounts}`;
+			container.appendChild(node);
+			return () => { cleanups++; };
+		};
+		const f = await mountPluginChrome({
+			activate(rawCtx) {
+				const ctx = rawCtx as CustomPluginFrontendContext;
+				context = ctx;
+				assert.throws(() => ctx.registerSidebarWidget({ id: "", name: "Empty id", mount() {} }));
+				assert.throws(() => ctx.registerSidebarWidget({ id: "../bad", name: "Unsafe id", mount() {} }));
+				assert.throws(() => ctx.registerSidebarWidget({ id: "valid", name: "   ", mount() {} }));
+				assert.throws(() => ctx.registerSidebarWidget({ id: "valid", name: "No mount", mount: null as unknown as () => void }));
+				unregister = ctx.registerSidebarWidget({ id: "momentum", name: "Momentum", mount: mountWidget });
+				assert.throws(() => ctx.registerSidebarWidget({ id: "momentum", name: "Duplicate", mount() {} }), /Duplicate plugin registration/);
+			},
+		}, <PluginSidebarWidgets />, { strictMode: true });
+		try {
+			await act(async () => { await Promise.resolve(); });
+			const wrapper = f.document.querySelector('[data-testid="plugin-sidebar-widgets"]');
+			assert.ok(wrapper, "renders wrapper when active widget exists");
+			assert.ok(wrapper.className.includes("mx-3") && wrapper.className.includes("mb-2") && wrapper.className.includes("shrink-0"));
+			const slot = wrapper.querySelector('[data-plugin-sidebar-widget="fixture/momentum"]');
+			assert.ok(slot && slot.classList.contains("min-w-0"));
+			const bodyNode = slot.querySelector('[data-widget-body="1"]');
+			assert.ok(bodyNode, "mounts widget content once under StrictMode");
+			assert.equal(mounts, 1);
+			assert.equal(cleanups, 0);
+			assert.equal(signals[0]?.aborted, false);
+
+			// Unrelated snapshot publishes must not unmount or remount the widget.
+			await act(async () => {
+				context.refreshActions();
+				context.registerAction({ id: "unrelated", name: "Unrelated", run() {} });
+				await Promise.resolve();
+			});
+			assert.equal(mounts, 1, "unrelated publish does not remount widget");
+			assert.equal(cleanups, 0);
+			assert.equal(signals[0]?.aborted, false);
+			assert.equal(f.document.querySelector('[data-widget-body="1"]'), bodyNode, "preserves mounted DOM node");
+
+			// Idempotent unregister aborts signal, cleans up DOM, and hides empty wrapper.
+			await act(async () => { unregister?.(); unregister?.(); await Promise.resolve(); });
+			assert.equal(signals[0]?.aborted, true);
+			assert.equal(cleanups, 1);
+			assert.equal(f.document.querySelector('[data-testid="plugin-sidebar-widgets"]'), null);
+
+			// Re-registering and changing revision aborts previous mount and mounts cleanly for new revision.
+			await act(async () => {
+				context.registerSidebarWidget({ id: "momentum", name: "Momentum", mount: mountWidget });
+				await Promise.resolve();
+			});
+			assert.equal(mounts, 2);
+			assert.equal(signals[1]?.aborted, false);
+			assert.ok(f.document.querySelector('[data-widget-body="2"]'));
+
+			await act(async () => {
+				f.owner.manager.reconcile([{ ...pluginInfo(), revision: "fixture-2" }]);
+				await new Promise(resolve => setTimeout(resolve, 10));
+			});
+			assert.equal(signals[1]?.aborted, true, "revision change aborts prior mount signal");
+			assert.equal(cleanups, 2, "revision change runs prior mount cleanup");
+			assert.equal(mounts, 3, "new revision mounts fresh widget");
+			assert.equal(signals[2]?.aborted, false);
+			assert.ok(f.document.querySelector('[data-widget-body="3"]'));
+
+			// Disabling the plugin aborts signal, cleans up, and removes wrapper.
+			await act(async () => {
+				f.owner.manager.reconcile([{ ...pluginInfo(), revision: "fixture-2", enabled: false, status: "disabled" }]);
+				await Promise.resolve();
+			});
+			assert.equal(signals[2]?.aborted, true);
+			assert.equal(cleanups, 3);
+			assert.equal(f.document.querySelector('[data-testid="plugin-sidebar-widgets"]'), null);
+		} finally { await f.close(); }
+	});
+
+	it("returns null with zero widgets and isolates a throwing widget mount without breaking siblings", async () => {
+		const emptyFixture = await mountPluginChrome({ activate() {} }, <PluginSidebarWidgets />);
+		try {
+			await act(async () => { await Promise.resolve(); });
+			assert.equal(emptyFixture.document.querySelector('[data-testid="plugin-sidebar-widgets"]'), null);
+		} finally { await emptyFixture.close(); }
+
+		let brokenMounts = 0;
+		const f = await mountPluginChrome({
+			activate(rawCtx) {
+				const ctx = rawCtx as CustomPluginFrontendContext;
+				ctx.registerSidebarWidget({
+					id: "broken",
+					name: "Broken widget",
+					mount() {
+						brokenMounts++;
+						throw new Error("widget boom");
+					},
+				});
+				ctx.registerSidebarWidget({
+					id: "healthy",
+					name: "Healthy widget",
+					mount(container) {
+						const el = container.ownerDocument.createElement("span");
+						el.dataset.healthyWidget = "true";
+						el.textContent = "Still alive";
+						container.appendChild(el);
+					},
+				});
+			},
+		}, <><PluginSidebarWidgets /><div data-testid="sidebar-sentinel">Background agents</div></>);
+		try {
+			await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+			const brokenSlot = f.document.querySelector('[data-plugin-sidebar-widget="fixture/broken"]');
+			const alert = brokenSlot?.querySelector('[role="alert"]');
+			assert.ok(alert, "renders inline role=alert error fallback");
+			assert.ok(alert.textContent?.includes("Broken widget"));
+			assert.ok(alert.textContent?.includes("widget boom"));
+			assert.equal(brokenMounts, 1, "throwing mount does not loop on error report publish");
+			assert.equal(f.document.querySelector('[data-plugin-sidebar-widget="fixture/healthy"] [data-healthy-widget]')?.textContent, "Still alive");
+			assert.equal(f.document.querySelector('[data-testid="sidebar-sentinel"]')?.textContent, "Background agents");
 		} finally { await f.close(); }
 	});
 });
