@@ -287,6 +287,113 @@ export function SideThreadPopover({ state, chatId, composer, ...handlers }: { st
 			onPointerDown={(event) => startResize(event, edge)} />)}
 	</div>;
 }
+/** The docked panel's width, persisted in localStorage like the sidebar's
+ * open state (components/sidebar.tsx): a fixed 22rem column cannot widen for
+ * wide tables or long formulas in the side conversation. */
+const PANEL_WIDTH_KEY = "lh:side-panel-width";
+const PANEL_MIN_WIDTH = 288; // 18rem, the old default's floor
+const PANEL_MAX_WIDTH = 720;
+const PANEL_CONVERSATION_RESERVE = 320;
+
+function computePanelMaxWidth(panel: HTMLElement | null): number {
+	const parentWidth = panel?.parentElement?.getBoundingClientRect?.().width ?? 0;
+	const viewportWidth = typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+		? window.innerWidth
+		: 0;
+	const containerWidth = parentWidth > 0 ? parentWidth : viewportWidth;
+	if (containerWidth <= 0) return PANEL_MAX_WIDTH;
+	return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.round(containerWidth - PANEL_CONVERSATION_RESERVE)));
+}
+
+function clampPanelWidth(width: number, maxWidth = PANEL_MAX_WIDTH): number {
+	const bound = Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.round(maxWidth)));
+	return Math.min(bound, Math.max(PANEL_MIN_WIDTH, Math.round(width)));
+}
+
 export function SideThreadPanel({ children }: { children: ReactNode }) {
-	return <aside aria-label="Side question" data-testid="side-thread-panel" className="flex w-[22rem] shrink-0 flex-col border-l border-border bg-background p-3">{children}</aside>;
+	const [width, setWidth] = useState<number | null>(null);
+	const [maxWidth, setMaxWidth] = useState(PANEL_MAX_WIDTH);
+	const panelRef = useRef<HTMLElement>(null);
+	const dragCleanupRef = useRef<(() => void) | null>(null);
+
+	useEffect(() => {
+		const updateMaxWidth = () => setMaxWidth(computePanelMaxWidth(panelRef.current));
+		updateMaxWidth();
+		window.addEventListener("resize", updateMaxWidth);
+		let raw: string | null = null;
+		try {
+			raw = window.localStorage.getItem(PANEL_WIDTH_KEY);
+		} catch {
+			return () => {
+				window.removeEventListener("resize", updateMaxWidth);
+				dragCleanupRef.current?.();
+			};
+		}
+		const stored = Number.parseFloat(raw ?? "");
+		if (Number.isFinite(stored)) setWidth(clampPanelWidth(stored));
+		return () => {
+			window.removeEventListener("resize", updateMaxWidth);
+			dragCleanupRef.current?.();
+		};
+	}, []);
+
+	const startResize = (event: React.PointerEvent<HTMLElement>) => {
+		if (!event.isPrimary || event.button !== 0) return;
+		event.preventDefault();
+		dragCleanupRef.current?.();
+		const handle = event.currentTarget;
+		const pointerId = event.pointerId;
+		handle.setPointerCapture(pointerId);
+		const startX = event.clientX;
+		const startWidth = panelRef.current?.getBoundingClientRect().width ?? 352;
+		const dragMaxWidth = computePanelMaxWidth(panelRef.current);
+		setMaxWidth(dragMaxWidth);
+		let finalWidth: number | null = null;
+		let finished = false;
+		const cleanup = () => {
+			handle.removeEventListener("pointermove", onMove);
+			handle.removeEventListener("pointerup", onEnd);
+			handle.removeEventListener("pointercancel", onEnd);
+			handle.removeEventListener("lostpointercapture", onEnd);
+			if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+		};
+		const onMove = (move: PointerEvent) => {
+			if (move.pointerId !== pointerId) return;
+			const next = clampPanelWidth(startWidth + (startX - move.clientX), dragMaxWidth);
+			finalWidth = next;
+			setWidth(next);
+		};
+		const onEnd = (endEvent: Event) => {
+			if (finished) return;
+			const endPointerId = (endEvent as Partial<PointerEvent>).pointerId;
+			if (typeof endPointerId === "number" && endPointerId !== pointerId) return;
+			finished = true;
+			cleanup();
+			if (finalWidth !== null) {
+				try {
+					window.localStorage.setItem(PANEL_WIDTH_KEY, String(finalWidth));
+				} catch {
+					/* storage denied */
+				}
+			}
+		};
+		dragCleanupRef.current = cleanup;
+		handle.addEventListener("pointermove", onMove);
+		handle.addEventListener("pointerup", onEnd);
+		handle.addEventListener("pointercancel", onEnd);
+		handle.addEventListener("lostpointercapture", onEnd);
+	};
+
+	const effectiveWidth = width === null ? null : clampPanelWidth(width, maxWidth);
+	return (
+		<aside ref={panelRef} aria-label="Side question" data-testid="side-thread-panel"
+			style={effectiveWidth === null ? undefined : { width: effectiveWidth }}
+			className="relative flex w-[22rem] max-w-[calc(100%-16rem)] shrink-0 flex-col border-l border-border bg-background p-3">
+			{children}
+			<div data-testid="side-panel-resize" role="separator" aria-orientation="vertical" aria-label="Resize side question panel"
+				aria-valuemin={PANEL_MIN_WIDTH} aria-valuemax={maxWidth} aria-valuenow={effectiveWidth ?? undefined}
+				className="lh-no-drag absolute inset-y-0 left-0 z-10 w-1.5 -ml-0.5 cursor-ew-resize touch-none select-none"
+				onPointerDown={startResize} />
+		</aside>
+	);
 }
