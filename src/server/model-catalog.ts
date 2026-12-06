@@ -21,7 +21,7 @@ import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { piModels } from "../agent/models.ts";
 import { customProviderAvailable } from "./custom-provider.ts";
-import { chatGPTCatalogScope, chatGPTConnected, chatGPTModel, chatGPTModels, refreshChatGPTModels } from "../agent/chatgpt-bridge.ts";
+import { chatGPTCatalogScope, chatGPTConnected, chatGPTModel, chatGPTModels, chatGPTStatus, refreshChatGPTModels } from "../agent/chatgpt-bridge.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionModel, nativeSubscriptionModels, refreshSubscriptionModels } from "../agent/subscription-bridge.ts";
 import { refreshAntigravityModels } from "../agent/antigravity/models-discovery.ts";
@@ -53,10 +53,10 @@ export function chatGPTSupportedModels(): Model<"openai-responses">[] {
 	return [...bundled, ...backports];
 }
 
-export async function refreshConnectionCatalog(provider?: string): Promise<void> {
+export async function refreshConnectionCatalog(provider?: string, { notifyCatalogReaders = true } = {}): Promise<void> {
 	await Promise.all([
 		// The subscription bridge trusts only known OpenAI Responses metadata.
-		!provider || provider === "chatgpt" ? refreshChatGPTModels(chatGPTSupportedModels()) : Promise.resolve(),
+		!provider || provider === "chatgpt" ? refreshChatGPTModels(chatGPTSupportedModels(), notifyCatalogReaders) : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
 		!provider || provider === ANTIGRAVITY_PROVIDER
 			? (antigravityAvailable() ? refreshAntigravityModels() : Promise.resolve())
@@ -81,6 +81,7 @@ import type {
 	RolePins,
 	SlotPins,
 } from "../core/contracts/models.ts";
+import type { ModelCatalogHttpResponse } from "../core/contracts/model-catalog-http.ts";
 import type { EffectiveModelSpec, EffectiveSlot } from "../core/settings-resolution.ts";
 import { AUTH_PROVIDER_KEYS, CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { antigravityAvailable } from "./antigravity.ts";
@@ -293,6 +294,18 @@ export function modelCatalog(): ModelCatalogResponse {
 		rolePins: catalogRolePins(),
 		slots: catalogSlots(),
 		providers: catalogProviders(),
+	};
+}
+
+/** App-only projection. Plugin inference keeps the last-known catalog's public shape. */
+export function modelCatalogHttp(): ModelCatalogHttpResponse {
+	const catalog = modelCatalog();
+	const catalogError = chatGPTStatus().catalogError;
+	return {
+		...catalog,
+		providers: catalog.providers.map((provider) => provider.id === "chatgpt" && catalogError
+			? { ...provider, catalogError }
+			: provider),
 	};
 }
 
