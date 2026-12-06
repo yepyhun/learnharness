@@ -2068,7 +2068,7 @@ test("T2: cross-bundle globalThis cache, single-flight race (including force), T
 	setAntigravityModels(null);
 });
 
-test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/Electron keys, disable auto-update, suppress browser popups, and apply to spawns", async (t) => {
+test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/Electron keys, disable auto-update, do not inject SSH_CONNECTION, and apply to spawns", async (t) => {
 	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("ELECTRON_RUN_AS_NODE"));
 	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("GOOGLE_CLOUD_PROJECT"));
 
@@ -2087,7 +2087,7 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 	assert.equal(ext.Lh_Desktop_Server, undefined);
 	assert.equal(ext.KEEP_ME, "yes");
 
-	// Mixed-case buildAgyEnv stripping + AGY_CLI_DISABLE_AUTO_UPDATE + SSH_CONNECTION
+	// Mixed-case buildAgyEnv stripping + AGY_CLI_DISABLE_AUTO_UPDATE without injecting SSH_CONNECTION
 	const built = buildAgyEnv({
 		Gemini_Api_Key: "g1",
 		google_api_key: "g2",
@@ -2104,7 +2104,6 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 		lh_desktop_api_secret: "sec",
 		lh_desktop_server: "1",
 		agy_cli_disable_auto_update: "0",
-		ssh_connection: "   ",
 		PATH: "/usr/bin",
 	});
 	for (const key of Object.keys(built)) {
@@ -2113,22 +2112,27 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 	}
 	assert.equal(built.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
 	assert.equal(built.agy_cli_disable_auto_update, undefined);
-	assert.equal(built.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-	assert.equal(built.ssh_connection, undefined);
+	assert.equal(built.SSH_CONNECTION, undefined);
+	assert.equal(Object.keys(built).some((key) => key.toUpperCase() === "SSH_CONNECTION"), false);
 	assert.equal(built.PATH, "/usr/bin");
 
-	// Preserves existing real SSH_CONNECTION
+	// Preserves existing real SSH_CONNECTION untouched
 	const withSsh = buildAgyEnv({ SSH_CONNECTION: "10.0.0.2 54321 10.0.0.1 22" });
 	assert.equal(withSsh.SSH_CONNECTION, "10.0.0.2 54321 10.0.0.1 22");
 
 	// Verified on spawned child env in stream.ts
 	const origEnvVal = process.env.GOOGLE_CLOUD_PROJECT;
 	const origElectron = process.env.ELECTRON_RUN_AS_NODE;
+	const origSshEntries = Object.entries(process.env).filter(([k]) => k.toUpperCase() === "SSH_CONNECTION");
 	process.env.GOOGLE_CLOUD_PROJECT = "should-not-leak";
 	process.env.ELECTRON_RUN_AS_NODE = "1";
+	for (const [k] of origSshEntries) delete process.env[k];
 	t.after(() => {
 		if (origEnvVal === undefined) delete process.env.GOOGLE_CLOUD_PROJECT; else process.env.GOOGLE_CLOUD_PROJECT = origEnvVal;
 		if (origElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE; else process.env.ELECTRON_RUN_AS_NODE = origElectron;
+		for (const [k, v] of origSshEntries) {
+			if (v !== undefined) process.env[k] = v;
+		}
 	});
 	let capturedStreamEnv: NodeJS.ProcessEnv | undefined;
 	const { run: innerRun } = fakeStreamRun(success("Env ok", ["Env ok"]));
@@ -2142,7 +2146,7 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 	assert.equal(capturedStreamEnv.GOOGLE_CLOUD_PROJECT, undefined);
 	assert.equal(capturedStreamEnv.ELECTRON_RUN_AS_NODE, undefined);
 	assert.equal(capturedStreamEnv.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
-	assert.ok(capturedStreamEnv.SSH_CONNECTION && capturedStreamEnv.SSH_CONNECTION.trim().length > 0);
+	assert.equal(capturedStreamEnv.SSH_CONNECTION, undefined);
 
 	// Verified on spawned env in antigravityInstallationResponse
 	settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
@@ -2165,7 +2169,7 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 		assert.equal(env.GOOGLE_CLOUD_PROJECT, undefined);
 		assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
 		assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
-		assert.ok(env.SSH_CONNECTION && env.SSH_CONNECTION.trim().length > 0);
+		assert.equal(env.SSH_CONNECTION, undefined);
 	}
 });
 

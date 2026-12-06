@@ -21,23 +21,13 @@ const STRIP_UPPER = new Set<string>(AGY_STRIPPED_ENV_KEYS);
 
 export function buildAgyEnv(baseEnv: Record<string, string | undefined> = process.env): NodeJS.ProcessEnv {
 	const env = externalCliEnv(baseEnv);
-	let hasSshConnection = false;
 	for (const key of Object.keys(env)) {
 		const upper = key.toUpperCase();
 		if (STRIP_UPPER.has(upper) || upper === "AGY_CLI_DISABLE_AUTO_UPDATE") {
 			delete env[key];
-			continue;
-		}
-		if (upper === "SSH_CONNECTION" && typeof env[key] === "string" && env[key]!.trim().length > 0) {
-			hasSshConnection = true;
 		}
 	}
 	env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
-	if (!hasSshConnection) {
-		for (const key of Object.keys(env)) {
-			if (key.toUpperCase() === "SSH_CONNECTION") delete env[key];
-		}
-		env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-	}
+	// Do not inject fake SSH_CONNECTION: agy.EXE v1.5.25 on Windows treats it as headless OAuth mode and ignores local desktop credentials.
 	return env;
 }
