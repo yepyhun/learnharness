@@ -11,10 +11,10 @@ import { checkImageDimensions, MAX_LEARNER_IMAGE_BYTES } from "./learner-image-d
 import type { ImageSnapshot } from "../../core/contracts.ts";
 
 const EXAM_PLANNER_ASSET_PREFIX = "plugin-asset://exam-planner/assets/";
-const PLUGIN_ASSET_SCHEME = /^plugin-asset:/i;
+export const PLUGIN_ASSET_SCHEME = /^plugin-asset:/i;
 const PLUGIN_ASSET_REL_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const PLUGIN_ASSET_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-const PLUGIN_ASSET_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export const PLUGIN_ASSET_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 function activeDataDir(): string {
 	return process.env.LH_DATA_DIR
@@ -128,7 +128,7 @@ export async function checkLearnerImage(rawPath: string): Promise<string> {
 	return absolute;
 }
 
-async function readBounded(absolute: string, signal?: AbortSignal): Promise<Uint8Array> {
+export async function readBounded(absolute: string, signal?: AbortSignal): Promise<Buffer> {
 	const handle = await fs.open(absolute, "r");
 	try {
 		if (!(await handle.stat()).isFile()) throw new Error("Image is not a regular file");

@@ -4,7 +4,9 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { serverExecute, type ImageFileResult } from "../tool-execute.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
-import { detectSupportedImageMimeTypeFromFile, processImage } from "../image-processing/index.ts";
+import { detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, processImage } from "../image-processing/index.ts";
+import { checkLearnerImage, PLUGIN_ASSET_MIMES, PLUGIN_ASSET_SCHEME, readBounded } from "./learner-image.ts";
+import { checkImageDimensions } from "./learner-image-dimensions.ts";
 
 /**
  * The read tool — sources v0 (2026-09): a Node port of pi's read semantics
@@ -123,9 +125,36 @@ export function createReadTool(model?: ReadModel): AgentTool<typeof readInput> {
 		description: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50.0KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete. File access settings and protected-location denials apply; use ls without a path to discover allowed folders when restricted.`,
 		parameters: readInput,
 		execute: serverExecute("read", readInput, async ({ path: rawPath, offset, limit }, { signal }): Promise<string | ImageFileResult> => {
-			const absolute = resolveSourcePath(rawPath);
-			const mime = await detectSupportedImageMimeTypeFromFile(absolute);
-			const buffer = await fs.readFile(absolute, { signal });
+			const isPluginAsset = PLUGIN_ASSET_SCHEME.test(rawPath);
+			if (isPluginAsset) signal?.throwIfAborted();
+			const absolute = isPluginAsset ? await checkLearnerImage(rawPath) : resolveSourcePath(rawPath);
+			const detectedMime = isPluginAsset ? null : await detectSupportedImageMimeTypeFromFile(absolute);
+			let buffer: Buffer;
+			if (isPluginAsset) {
+				try {
+					buffer = await readBounded(absolute, signal);
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					const reason = (error as NodeJS.ErrnoException).code === "ENOENT"
+						? "no such file"
+						: error instanceof Error ? error.message : String(error);
+					throw new Error(`Cannot open image ${rawPath}: ${reason}`);
+				}
+			} else {
+				buffer = await fs.readFile(absolute, { signal });
+			}
+			const mime = isPluginAsset ? detectSupportedImageMimeType(buffer) : detectedMime;
+			if (isPluginAsset) {
+				if (!mime || !PLUGIN_ASSET_MIMES.has(mime)) {
+					throw new Error(`Cannot open image ${rawPath}: not a supported image (jpg, png, gif, or webp)`);
+				}
+				try {
+					checkImageDimensions(buffer, mime);
+				} catch (error) {
+					const reason = error instanceof Error ? error.message : String(error);
+					throw new Error(`Cannot open image ${rawPath}: ${reason}`);
+				}
+			}
 			if (mime) {
 				const processed = await processImage(buffer, mime, { resizeOptions: model?.inputLimits?.images?.resize });
 				signal?.throwIfAborted();

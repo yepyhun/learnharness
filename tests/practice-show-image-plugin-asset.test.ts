@@ -7,8 +7,11 @@ import { createCanvas } from "@napi-rs/canvas";
 import type { ImageSnapshot } from "../src/core/contracts.ts";
 import { checkLearnerImage, loadLearnerImage } from "../src/agent/tools/learner-image.ts";
 import { practiceTools } from "../src/agent/tools/practice.ts";
+import { createReadTool, readTool } from "../src/agent/tools/read.ts";
+import { createShowImageTool } from "../src/agent/tools/show-image.ts";
 import { setFileAccessPolicy } from "../src/agent/tools/file-access.ts";
 import { composeInstructions } from "../src/agent/teacher-agent.ts";
+import { detectSupportedImageMimeType } from "../src/agent/image-processing/index.ts";
 
 function makePng(width = 16, height = 12): Buffer {
 	const canvas = createCanvas(width, height);
@@ -51,6 +54,10 @@ fs.mkdirSync(path.join(assetsRoot, "bio"), { recursive: true });
 fs.mkdirSync(outsideDir, { recursive: true });
 fs.writeFileSync(path.join(assetsRoot, "bio", "cell.png"), makePng(20, 14));
 fs.writeFileSync(path.join(assetsRoot, "UPPER.JPG"), makeJpeg(10, 8));
+const bombPng = makePng(16, 12);
+bombPng.writeUInt32BE(10_000, 16);
+bombPng.writeUInt32BE(10_000, 20);
+fs.writeFileSync(path.join(assetsRoot, "bomb.png"), bombPng);
 fs.writeFileSync(path.join(assetsRoot, "fake.png"), "not an image");
 fs.writeFileSync(path.join(assetsRoot, "disguised-bmp.png"), makeBmp());
 fs.writeFileSync(path.join(assetsRoot, "raw.bmp"), makeBmp());
@@ -192,5 +199,99 @@ describe("practice show_image wiring & prompt", () => {
 		const prompt = composeInstructions("practice");
 		assert.match(prompt, /show_image/);
 		assert.match(prompt, /plugin-asset:\/\/exam-planner\/assets\//);
+	});
+
+	it("omits dead visual reference in Practice show_image while keeping it in Teacher show_image", () => {
+		const teacherTool = createShowImageTool({
+			chatId: "c1",
+			chatStore: { saveImageSnapshot: () => {} },
+		});
+		assert.match(teacherTool.description, /To draw marks on the image, call visual with its path instead\./);
+		assert.match(teacherTool.description, /Visual results display automatically/);
+
+		const practiceToolSet = practiceTools({
+			chatId: "c1",
+			chatStore: {
+				getChat: () => ({ messages: [], kind: "practice" }),
+				saveImageSnapshot: () => {},
+			},
+		});
+		const practiceDesc = practiceToolSet.show_image!.description;
+		assert.doesNotMatch(practiceDesc, /\bvisual\b/i);
+		assert.doesNotMatch(practiceDesc, /To draw marks on the image/);
+		assert.match(practiceDesc, /Show one of the learner's image files/);
+		assert.match(practiceDesc, /use read to look at it/);
+		assert.match(practiceDesc, /plugin-asset:\/\/exam-planner\/assets\/<relPath>/);
+	});
+});
+
+describe("read tool plugin-asset:// support & security", () => {
+	it("reads valid exam-planner PNG/JPG assets as resized ImageContent even when local File access is restricted", async () => {
+		setFileAccessPolicy(() => ({ restricted: true, folders: [] }));
+		try {
+			const resPng = await readTool.execute!("r_png", { path: "plugin-asset://exam-planner/assets/bio/cell.png" });
+			assert.equal(resPng.isError, undefined);
+			const pngImg = resPng.content.find((b) => b.type === "image");
+			assert.ok(pngImg && pngImg.type === "image", "expected ImageContent block for PNG");
+			assert.equal(pngImg.mimeType, "image/png");
+			assert.equal(detectSupportedImageMimeType(Buffer.from(pngImg.data, "base64")), "image/png");
+
+			const resJpg = await readTool.execute!("r_jpg", { path: "plugin-asset://exam-planner/assets/UPPER.JPG" });
+			assert.equal(resJpg.isError, undefined);
+			const jpgImg = resJpg.content.find((b) => b.type === "image");
+			assert.ok(jpgImg && jpgImg.type === "image", "expected ImageContent block for JPG");
+			assert.equal(jpgImg.mimeType, "image/jpeg");
+			assert.equal(detectSupportedImageMimeType(Buffer.from(jpgImg.data, "base64")), "image/jpeg");
+
+			// Resize path honors model inputLimits.images.resize just like normal file images
+			const resizedTool = createReadTool({
+				input: ["text", "image"],
+				inputLimits: { images: { resize: { maxWidth: 8, maxHeight: 8, maxBytes: 100_000 } } },
+			});
+			const resResized = await resizedTool.execute!("r_resize", { path: "plugin-asset://exam-planner/assets/bio/cell.png" });
+			const resizedImg = resResized.content.find((b) => b.type === "image");
+			assert.ok(resizedImg && resizedImg.type === "image");
+			const noteText = resResized.content.find((b) => b.type === "text");
+			assert.ok(noteText && noteText.type === "text");
+			assert.match(noteText.text, /original 20x14, displayed at 8x6/);
+		} finally {
+			setFileAccessPolicy(() => ({ restricted: false, folders: [] }));
+		}
+	});
+
+	it("rejects fake text renamed .png and disguised bmp without ever falling through to readTextSlice", async () => {
+		await assert.rejects(
+			readTool.execute!("r_fake", { path: "plugin-asset://exam-planner/assets/fake.png" }),
+			/not a supported image/,
+		);
+		await assert.rejects(
+			readTool.execute!("r_bmp", { path: "plugin-asset://exam-planner/assets/disguised-bmp.png" }),
+			/not a supported image/,
+		);
+	});
+
+	it("rejects crafted plugin-asset:// PNG with oversized dimensions before decoding", async () => {
+		await assert.rejects(
+			readTool.execute!("r_bomb", { path: "plugin-asset://exam-planner/assets/bomb.png" }),
+			/Cannot open image plugin-asset:\/\/exam-planner\/assets\/bomb\.png:.*16 megapixels or 8192 pixels per side/,
+		);
+	});
+
+	it("rejects path traversal, unknown plugins, non-image extensions, and symlinks/junctions", async () => {
+		const denied = [
+			"plugin-asset://other-plugin/assets/leak.png",
+			"plugin-asset://exam-planner/assets/../exam-planner.json",
+			"plugin-asset://exam-planner/assets/../../../../settings.json",
+			"plugin-asset://exam-planner/assets/notes.txt",
+			"plugin-asset://exam-planner/assets/linked-dir/secret.png",
+			"plugin-asset:exam-planner/assets/bio/cell.png",
+		];
+		for (const uri of denied) {
+			await assert.rejects(
+				readTool.execute!("r_deny", { path: uri }),
+				/Access denied/,
+				`Expected readTool to deny ${uri}`,
+			);
+		}
 	});
 });
