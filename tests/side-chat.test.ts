@@ -35,6 +35,8 @@ const {
 	sideSegmentProse,
 	anchorPointsAtProse,
 	newCompactionMarker,
+	newNextMessage,
+	newProblemDismissedMarker,
 	newUserMessage,
 	newThinkingMessage,
 } = core;
@@ -1357,5 +1359,135 @@ describe("side segment image attachment", () => {
 			assert.ok(detected === "image/png" || detected === "image/jpeg" || detected === "image/webp" || detected === "image/gif");
 			assert.equal(block.mimeType, detected);
 		}
+	});
+
+	it("S7: preserves active Practice problem show_image across practice-thinking/conclude turns with cache invariance and zero bleed", async () => {
+		// 1) Problem #1 multi-step pose: show_image(FM03) in step 1 -> problem(p1) in step 2 -> practice-thinking -> hint (m2): side-chat on m2 sees FM03.
+		const start = newUserMessage("Start practice");
+		const m1ImgStep = assistant([
+			call("img_fm03", "show_image", { path: "plugin-asset://exam-planner/assets/FM03.png" }),
+		], "toolUse");
+		const rFm03 = result("img_fm03", "show_image", { path: "plugin-asset://exam-planner/assets/FM03.png", snapshotId: "snap_fm03" });
+		const m1Pose = assistant([
+			call("p1", "problem", { statement: "Identify the structure in FM03.", modelSolution: "SECRET-P1" }),
+		]);
+		const rP1 = result("p1", "problem", null);
+		const think1 = newThinkingMessage("p1", "Looks like a bilayer?");
+		const m2Hint = assistant([text("Look closer at the outer boundary.")]);
+
+		const afterHint1: LhMessage[] = [start, m1ImgStep, rFm03, m1Pose, rP1, think1, m2Hint];
+		assert.deepEqual(sideSegmentImageRefs(afterHint1, m2Hint.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm03" },
+		]);
+
+		// 2) Hint adds a second show_image(FM04) between two practice-thinking turns: side-chat sees both (capped to latest 2).
+		const m2HintImg = assistant([
+			text("Compare with this second view."),
+			call("img_fm04", "show_image", { path: "plugin-asset://exam-planner/assets/FM04.png" }),
+		]);
+		const rFm04 = result("img_fm04", "show_image", { path: "plugin-asset://exam-planner/assets/FM04.png", snapshotId: "snap_fm04" });
+		const think2 = newThinkingMessage("p1", "Got it, comparing both now.");
+		const m2bHint = assistant([text("Now compare the two layers.")]);
+		const twoImageTrace: LhMessage[] = [start, m1ImgStep, rFm03, m1Pose, rP1, think1, m2HintImg, rFm04, think2, m2bHint];
+		assert.deepEqual(sideSegmentImageRefs(twoImageTrace, m2HintImg.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm03" },
+			{ kind: "snapshot", snapshotId: "snap_fm04" },
+		]);
+		assert.deepEqual(sideSegmentImageRefs(twoImageTrace, m2bHint.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm03" },
+			{ kind: "snapshot", snapshotId: "snap_fm04" },
+		]);
+
+		// Adding a 3rd image later caps the later turn at latest 2 without mutating the earlier hint segment's Turn-0 images.
+		const think3 = newThinkingMessage("p1", "Still unsure.");
+		const m2cHint = assistant([
+			text("One more view."),
+			call("img_fm05", "show_image", { path: "plugin-asset://exam-planner/assets/FM05.png" }),
+		]);
+		const rFm05 = result("img_fm05", "show_image", { path: "plugin-asset://exam-planner/assets/FM05.png", snapshotId: "snap_fm05" });
+		const threeImageTrace: LhMessage[] = [...twoImageTrace, think3, m2cHint, rFm05];
+		assert.deepEqual(sideSegmentImageRefs(threeImageTrace, m2cHint.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm04" },
+			{ kind: "snapshot", snapshotId: "snap_fm05" },
+		]);
+		assert.deepEqual(sideSegmentImageRefs(threeImageTrace, m2HintImg.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm03" },
+			{ kind: "snapshot", snapshotId: "snap_fm04" },
+		], "earlier segment must stop at its segmentEnd so later turns never mutate its images");
+
+		// 3) conclude turn (m3): side-chat on m3 STILL sees FM03, and Q1->Q2 follow-up after conclude keeps identical Turn-0 images.
+		const thinkSolve = newThinkingMessage("p1", "It is the plasma membrane.");
+		const m3Conclude = assistant([
+			call("c1", "conclude", { outcome: "solved", verdict: "Correct.", rung: "R0", missClass: null, retest: false }),
+			text("Well done — you spotted the boundary feature."),
+		]);
+		const rC1 = result("c1", "conclude", null);
+		const concludedTrace: LhMessage[] = [start, m1ImgStep, rFm03, m1Pose, rP1, think1, m2Hint, thinkSolve, m3Conclude, rC1];
+		assert.deepEqual(sideSegmentImageRefs(concludedTrace, m3Conclude.id), [
+			{ kind: "snapshot", snapshotId: "snap_fm03" },
+		]);
+
+		// 4a) Problem #1 concluded -> practice-next -> Problem #2 (text-only, m5): side-chat on m5 returns [] (ZERO bleed).
+		const nextMsg = newNextMessage();
+		const m5Problem2 = assistant([
+			text("Next problem, text only."),
+			call("p2", "problem", { statement: "Define osmosis.", modelSolution: "SECRET-P2" }),
+		]);
+		const rP2 = result("p2", "problem", null);
+		const afterProblem2: LhMessage[] = [...concludedTrace, nextMsg, m5Problem2, rP2];
+		assert.deepEqual(sideSegmentImageRefs(afterProblem2, m5Problem2.id), []);
+
+		// 4b) Problem #1 dismissed -> practice-next -> Problem #2 (text-only, m5Dismissed): also returns [] (ZERO bleed).
+		const dismissed = newProblemDismissedMarker("p1");
+		const m5AfterDismiss = assistant([
+			text("Fresh problem after dismiss."),
+			call("p2d", "problem", { statement: "Define diffusion.", modelSolution: "SECRET-P2D" }),
+		]);
+		const rP2d = result("p2d", "problem", null);
+		const dismissedTrace: LhMessage[] = [start, m1ImgStep, rFm03, m1Pose, rP1, dismissed, newNextMessage(), m5AfterDismiss, rP2d];
+		assert.deepEqual(sideSegmentImageRefs(dismissedTrace, m5AfterDismiss.id), []);
+
+		// Compaction cut after pose honors the cut and never recovers pre-cut pose images.
+		const cutAtHint = newCompactionMarker("PRIVATE", { firstKeptMessageId: m2Hint.id, tokensBefore: 1, at: "2026-11-05T00:00:00Z" });
+		assert.deepEqual(sideSegmentImageRefs([...afterHint1, cutAtHint], m2Hint.id), []);
+
+		// E2E Turn-0 cache invariance on conclude turn across Q1 -> Q2.
+		const faux = createFauxCore({});
+		const contexts: TranscriptContext[] = [];
+		const service = createSideChatService({
+			chatStore,
+			engineFor: async () => ({
+				model: { ...faux.getModel(), input: ["text", "image"] },
+				streamFn: faux.streamSimple,
+			}),
+			instructions: () => "SIDE-INSTRUCTIONS",
+		});
+		const chat = chatStore.createChat("practice-conclude-cache");
+		const rFm03Real = result("img_fm03", "show_image", { path: "plugin-asset://exam-planner/assets/FM03.png", snapshotId: VALID_PNG_ID });
+		const baseConcluded: LhMessage[] = [start, m1ImgStep, rFm03Real, m1Pose, rP1, think1, m2Hint, thinkSolve, m3Conclude, rC1];
+		chatStore.saveMessages(chat.id, baseConcluded);
+		chatStore.saveImageSnapshot(chat.id, VALID_PNG_ID, VALID_PNG_SNAPSHOT);
+		const m3Anchor: SideChatAnchor = {
+			messageId: m3Conclude.id,
+			partId: `${m3Conclude.id}-t0`,
+			blockIndex: 0,
+			blockText: "Well done — you spotted the boundary feature.",
+		};
+		const replyWith = (reply: string) =>
+			faux.appendResponses([(ctx) => { contexts.push(ctx); return fauxAssistantMessage(reply); }]);
+
+		replyWith("Clarification 1");
+		const t1 = (await readAll(await service.ask(chat.id, { anchor: m3Anchor, text: "Why that boundary?", quotes: [] }))).at(-1)!.thread!;
+
+		// Q2 follow-up on m3 after conclude: Turn-0 image attachment must stay byte-identical.
+		replyWith("Clarification 2");
+		await readAll(await service.ask(chat.id, { threadId: t1.id, text: "And the inner layer?", quotes: [] }));
+
+		const turn0Of = (ctx: TranscriptContext) => ctx.messages.find((m) => m.role === "user")!;
+		const q1Turn0 = turn0Of(contexts[0]!);
+		const q2Turn0 = turn0Of(contexts[1]!);
+		assert.ok(Array.isArray(q1Turn0.content), "conclude turn side-chat Q1 must carry FM03 image");
+		assert.equal(q1Turn0.content.filter((b) => b.type === "image").length, 1);
+		assert.equal(JSON.stringify(q2Turn0.content), JSON.stringify(q1Turn0.content), "conclude turn side-chat Q2 must keep identical Turn-0 content & image");
 	});
 });

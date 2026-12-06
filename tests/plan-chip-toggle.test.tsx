@@ -116,6 +116,9 @@ test("clicking the Plan chip toggles the plan popup and aria-expanded state", as
 					if (url === "/api/models") return Response.json({ providers: [], models: [], slots: {} });
 					if (url === "/api/settings") return Response.json({});
 					if (url === "/api/chats/one") return Response.json({ id: "one", messages });
+					if (url === "/api/chats/one/settings") return Response.json({ settings: null });
+					if (url === "/api/chats/one?view=coverage") return Response.json({ coverage: null });
+					if (url === "/api/chats/one?view=stats") return Response.json({ turns: [] });
 					if (url === "/api/chats/one/side-chats") return Response.json({ threads: [] });
 					if (url === "/api/jobs?chatId=one") return Response.json({ jobs: [], turnInFlight: false });
 					assert.fail(`Unexpected fixture request: ${url}`);

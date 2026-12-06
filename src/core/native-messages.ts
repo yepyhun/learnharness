@@ -726,9 +726,24 @@ export function toLlmMessages(messages: readonly AgentMessage[]): Message[] {
 	const leading =
 		(messages[0] as { role?: string } | undefined)?.role === "system" ? (messages[0] as Message) : null;
 	const out: Message[] = [];
+	const failedToolCallIds = new Set<string>();
+	const openValidToolCallIds = new Set<string>();
+	// Seed failedToolCallIds from pre-compaction-cut messages so a compaction
+	// cut (e.g. on a custom marker) between an aborted/errored assistant and
+	// its trailing toolResult still omits the orphan toolResult.
+	const loopStart = leading ? Math.max(start, 1) : start;
+	for (const pre of messages.slice(leading ? 1 : 0, loopStart)) {
+		if ((pre as { role?: string }).role !== "assistant") continue;
+		const assistant = pre as AssistantMessage;
+		if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted") continue;
+		if (!Array.isArray(assistant.content)) continue;
+		for (const block of assistant.content) {
+			if (block.type === "toolCall") failedToolCallIds.add(block.id);
+		}
+	}
 	if (leading) out.push(leading);
 	if (head) out.push(head);
-	for (let i = leading ? Math.max(start, 1) : start; i < messages.length; i++) {
+	for (let i = loopStart; i < messages.length; i++) {
 		const m = messages[i]!;
 		const role = (m as { role?: string }).role;
 		if (role === "custom") {
@@ -754,6 +769,18 @@ export function toLlmMessages(messages: readonly AgentMessage[]): Message[] {
 		}
 		// Strip app-only id/CLI context metadata: the wire carries the native shape only.
 		const { id: _id, cliContextWindow: _cliContextWindow, lhQuestions: _lhQuestions, lhQuestionOccurrence: _lhQuestionOccurrence, ...native } = m as LhMessage;
+		// Omit toolResults referencing tool calls from aborted/errored assistant
+		// messages unless an open non-failed assistant toolCall matches that ID,
+		// because Pi's transformMessages drops error/aborted assistants and would
+		// otherwise leave orphan tool results on the wire.
+		if (role === "toolResult") {
+			const toolResult = native as ToolResultMessage;
+			if (openValidToolCallIds.has(toolResult.toolCallId)) {
+				openValidToolCallIds.delete(toolResult.toolCallId);
+			} else if (failedToolCallIds.has(toolResult.toolCallId)) {
+				continue;
+			}
+		}
 		// Learner citations are links in the record; the wire carries them
 		// expanded (core/citations.ts) — the one model-facing rewrite.
 		out.push(role === "user" ? expandUserCitations(native as UserMessage) : (native as Message));
@@ -762,11 +789,15 @@ export function toLlmMessages(messages: readonly AgentMessage[]): Message[] {
 		// adding results for their unexecuted calls would leave orphans.
 		if (role === "assistant") {
 			const assistant = m as AssistantMessage;
-			if (assistant.stopReason === "error" || assistant.stopReason === "aborted") continue;
-			const calls = assistant.content.filter((b) => b.type === "toolCall");
+			const calls = Array.isArray(assistant.content) ? assistant.content.filter((b) => b.type === "toolCall") : [];
+			if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
+				for (const call of calls) failedToolCallIds.add(call.id);
+				continue;
+			}
 			if (calls.length === 0) continue;
 			const answered = resultIdsFrom(messages.slice(i + 1));
 			for (const call of calls) {
+				if (answered.has(call.id)) openValidToolCallIds.add(call.id);
 				const contentIndex = assistant.content.indexOf(call);
 				const annotation = readPluginQuestionMessageAnnotation(m, contentIndex);
 				const occurrence = { messageId: (m as LhMessage).id, contentIndex, toolCallId: call.id, toolName: call.name };

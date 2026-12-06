@@ -28,6 +28,7 @@ import {
 	newThinkingMessage,
 	newUserMessage,
 	projectView,
+	sendToUserText,
 	type ChatInput,
 	type LhMarkerMessage,
 	type LhMessage,
@@ -39,7 +40,7 @@ import {
 	type SessionPricing,
 } from "../src/core";
 
-import { copyImmutableData, pendingPluginQuestionOf, pluginQuestionCallsOf } from "../src/core/index.ts";
+import { copyImmutableData, pendingPluginQuestionOf, pluginQuestionCallsOf, SESSION_VIEW_MEDIA_TYPE, unpackSessionMessages, type SessionViewMessage } from "../src/core/index.ts";
 import { pluginQuestionOccurrenceKey, samePluginQuestionOccurrence, type PluginQuestionAnswerState, type PluginQuestionSnapshot, type PluginQuestionOccurrence } from "../src/core/index.ts";
 
 import type { PluginProblemSnapshot, PluginProblemSubmissionState } from "../src/core/index.ts";
@@ -213,9 +214,35 @@ function sameDetails(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
+// The wire carries full partial messages, not the individual token events.
+// The last native block is the best available indication of which Markdown
+// can still grow. Use its projected step, not the last displayed part:
+// projectView moves reasoning above prose and groups several native messages.
+function activeMarkdownPartId(message: LhMessage | undefined, view: readonly LhViewMessage[]): string | undefined {
+	if (message?.role !== "assistant") return undefined;
+	const block = message.content.at(-1);
+	const kind = !block || block.type === "thinking" ? "reasoning"
+		: block.type === "text" || sendToUserText(block) !== undefined ? "text" : undefined;
+	if (!kind) return undefined;
+	for (let i = view.length - 1; i >= 0; i--) {
+		let candidate: string | undefined;
+		const parts = view[i]!.parts;
+		for (let j = parts.length - 1; j >= 0; j--) {
+			const part = parts[j]!;
+			if (part.type === "step-start") {
+				if (part.sourceMessageId === message.id) return candidate;
+				candidate = undefined;
+			} else if (part.type === kind && candidate === undefined) candidate = part.id;
+		}
+	}
+	return undefined;
+}
+
 export interface SessionState {
 	pluginProblemAvailability?: PluginProblemAvailability;
 	messages: LhViewMessage[];
+	/** Client-only presentation: the active Markdown part, distinct from turn/tool liveness. */
+	activeMarkdownPartId: string | undefined;
 	nativeMessages: LhMessage[];
 	canonicalMessages: LhMessage[];
 	/** Server-read history only; optimistic bubbles are not delivery proof. */
@@ -380,8 +407,12 @@ export class SessionModel {
 			!this.incompleteUsageIds.has(latest.id) && (!live || latest.id === this.liveFailureId)
 				? { message: latest.errorMessage ?? "An error occurred." }
 				: null;
+		const view = projectView(messages, live);
+		const activeMessage = live && this.streamingMessageId !== null
+			? this.tail.findLast(m => m.id === this.streamingMessageId) : undefined;
 		return {
-			messages: projectView(messages, live),
+			messages: view,
+			activeMarkdownPartId: activeMarkdownPartId(activeMessage, view),
 			nativeMessages: messages,
 			canonicalMessages: this.base,
 			hasConfirmedConversation: this.base.some(m => m.role === "user" || m.role === "assistant"),
@@ -453,7 +484,7 @@ export class SessionModel {
 	async readRecord(options: SessionRecordReadOptions = {}): Promise<SessionRecordSnapshot | undefined> {
 		const ticket = ++this.canonicalIssued;
 		const epoch = this.canonicalEpoch;
-		const response = await this.fetchView(`/api/chats/${encodeURIComponent(this.chatId)}`, options.signal, options.recoveringDrop === true);
+		const response = await this.fetchView(`/api/chats/${encodeURIComponent(this.chatId)}`, options.signal, options.recoveringDrop === true, { Accept: SESSION_VIEW_MEDIA_TYPE });
 		if (!response.ok) {
 			const detail = await response.text();
 			if (options.tolerateHttpFailure) return undefined;
@@ -462,9 +493,10 @@ export class SessionModel {
 		let text: string;
 		try { text = await response.text(); }
 		catch (error) { if (options.recoveringDrop && !options.signal?.aborted) throw new StreamReadError(error); throw error; }
-		const record = JSON.parse(text) as SessionRecordSnapshot;
-		if (!Array.isArray(record.messages)) throw new Error("Could not sync the saved session.");
+		const payload: Omit<SessionRecordSnapshot, "messages"> & { messages: SessionViewMessage[] } = JSON.parse(text);
+		if (!Array.isArray(payload.messages)) throw new Error("Could not sync the saved session.");
 		if (epoch !== this.canonicalEpoch || ticket < this.canonicalAcknowledged || options.signal?.aborted || options.isCurrent?.() === false) return undefined;
+		const record = { ...payload, messages: unpackSessionMessages(payload.messages) };
 		const mode = options.adoption ?? "replace";
 		// Returning undefined also prevents callers from certifying a deferred
 		// append/replace as applied canonical authority. No stale snapshot is queued.
@@ -671,6 +703,9 @@ export class SessionModel {
 						this.errorValue = null;
 					}
 				} else this.incompleteUsageIds.add(id);
+				// Set the active slot before notifying the view, including at the
+				// message_end boundary (the application turn may still be running).
+				if (agent.type === "message_end") this.streamingMessageId = null;
 				if (agent.type === "message_start") {
 					this.streamingMessageId = id;
 					this.streamingIds.add(id);
@@ -682,9 +717,6 @@ export class SessionModel {
 						const idx = this.tail.findIndex((m) => m.id === id);
 						this.tail = idx === -1 ? [...this.tail, withId] : this.tail.with(idx, withId);
 					});
-				}
-				if (agent.type === "message_end") {
-					this.streamingMessageId = null; // slot done — next start mints fresh
 				}
 				return true; // a message event is view work, even empty content
 			}
@@ -762,6 +794,7 @@ export class SessionModel {
 			// A cancelled consume may finish after its replacement has entered
 			// Thinking. Only the current owner can settle shared state.
 			if (isOwner()) {
+				this.streamingMessageId = null;
 				this.streamingIds = new Set();
 				this.executions = new Map();
 				if (sawDone) {
@@ -779,9 +812,9 @@ export class SessionModel {
 		await this.resumeStream(true, false);
 	}
 
-	private async fetchView(url: string, signal: AbortSignal | undefined, recoveringDrop: boolean): Promise<Response> {
+	private async fetchView(url: string, signal: AbortSignal | undefined, recoveringDrop: boolean, headers?: HeadersInit): Promise<Response> {
 		try {
-			const res = await this.fetch(url, { signal });
+			const res = await this.fetch(url, { signal, headers });
 			if (recoveringDrop && !res.ok) throw new Error((await res.text()) || STREAM_DROPPED);
 			return res;
 		} catch (err) {
