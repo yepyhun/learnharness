@@ -32,7 +32,7 @@ import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
 import { QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
 import { appendLanguageDirective } from "../core/language.ts";
 import type { PluginToolContext } from "../core/plugins.ts";
-import { toLlmMessages, nativeInputCause, needsContinuation, deliversLearnerOutput, answeredQuestionType, PRACTICE_PROBLEM_TOOL, type LhMessage } from "../core/native-messages.ts";
+import { toLlmMessages, nativeInputCause, needsContinuation, deliversLearnerOutput, answeredQuestionType, tailIgnoringSideQuestions, PRACTICE_PROBLEM_TOOL, type LhMessage } from "../core/native-messages.ts";
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
 import {
@@ -332,11 +332,21 @@ const PREDICTION_CHECK_REMINDER =
 	"The learner answered your prediction and you resolved it, but your turn ended without the step's check. Continue now: finish teaching the step if anything is missing, then pose its check, without waiting for another learner message.";
 const EMPTY_TWICE_ERROR = "The model returned an empty response twice. Retry to continue from your saved answer.";
 
+function isDispatchedJobResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.isError) return false;
+	if ((TOGGLEABLE_TOOLS as readonly string[]).includes(message.toolName)) return true;
+	const details = message.details as { jobId?: unknown; dispatched?: unknown } | null | undefined;
+	return typeof details?.jobId === "string" && details.dispatched === true;
+}
+
 /**
  * One bounded continuation after a learner's question answer (#482, ported
  * from #480). Some models complete the answer reaction with nothing for the
  * learner, or (teacher, after a prediction) resolve it in prose and stop
  * without the step's check; either way the lesson idles until "go on".
+ * When the teacher dispatches an async job that is still in-flight after a
+ * prediction, the prediction check reminder is deferred so the job's delivery
+ * steer can wake the follow-up naturally.
  *
  * Owed only when the run starts from a successful built-in question answer
  * in the prober or teacher. Practice, plugin questions and the Claude Code
@@ -346,11 +356,13 @@ const EMPTY_TWICE_ERROR = "The model returned an empty response twice. Retry to 
  * stands as teaching.
  */
 function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage[], provider: string) {
-	const last = messages.at(-1);
+	const tail = tailIgnoringSideQuestions(messages);
+	const last = tail.at(-1);
 	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER || last?.role !== "toolResult" || last.isError ||
-		!(QUESTION_TOOLS as readonly string[]).includes(last.toolName) || !needsContinuation(messages as LhMessage[])) return undefined;
-	const afterPrediction = kind === "teacher" && answeredQuestionType(messages) === "predict";
+		!(QUESTION_TOOLS as readonly string[]).includes(last.toolName) || !needsContinuation(tail as LhMessage[])) return undefined;
+	const afterPrediction = kind === "teacher" && answeredQuestionType(tail) === "predict";
 	let delivered = false;
+	const inFlightJobs = new Set<string>();
 	let used: "empty" | "prediction" | undefined;
 	let reminder: string | undefined;
 	const terminal = (message: AgentMessage) => message.role === "assistant" && message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
@@ -361,6 +373,15 @@ function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage
 		/** message_end: track learner-facing output; classify a second empty reaction
 		 * before the loop and downstream listeners consume it (existing Retry path). */
 		observe(message: AgentMessage): void {
+			if (message.role === "toolResult") {
+				if (isDispatchedJobResult(message)) inFlightJobs.add(message.toolCallId);
+				return;
+			}
+			if (message.role === "custom" && (message.customType === "subagent-steer" || message.customType === "subagent-abort")) {
+				const toolCallId = (message.details as { toolCallId?: unknown } | null | undefined)?.toolCallId;
+				if (typeof toolCallId === "string") inFlightJobs.delete(toolCallId);
+				return;
+			}
 			if (deliversLearnerOutput(message)) delivered = true;
 			else if (used === "empty" && !delivered && terminal(message)) {
 				Object.assign(message, { stopReason: "error", errorMessage: EMPTY_TWICE_ERROR });
@@ -369,7 +390,7 @@ function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage
 		finish(turn: AgentTurnContext, signal: AbortSignal | undefined, requestCycle: AgentBuildOptions["requestCycle"]): AgentTurnDecision | undefined {
 			if (used || signal?.aborted || !terminal(turn.message)) return undefined;
 			if (!delivered) { used = "empty"; reminder = EMPTY_REACTION_REMINDER; }
-			else if (afterPrediction) { used = "prediction"; reminder = PREDICTION_CHECK_REMINDER; }
+			else if (afterPrediction && inFlightJobs.size === 0) { used = "prediction"; reminder = PREDICTION_CHECK_REMINDER; }
 			else return undefined;
 			// Normal admission, usage and steering still apply; no learner input or tool replay.
 			requestCycle?.oweForegroundContinuation();

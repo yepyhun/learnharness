@@ -15,9 +15,9 @@ import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages"
 import { Type } from "typebox";
 import type { AgentBuildOptions, TeachingAgent } from "../src/agent/teacher-agent.ts";
 import type { PiEngine } from "../src/agent/models.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import type { LhMarkerMessage, LhMessage } from "../src/core/native-messages.ts";
 import type { QuestionData } from "../src/core/question-core.ts";
-import type { SteerMessage } from "../src/core/contracts.ts";
+import type { JobRecord, SteerMessage } from "../src/core/contracts.ts";
 
 // Set the storage/auth seams BEFORE any app/config-loading imports.
 assert.equal(process.env.NODE_ENV, "test", "Run with NODE_ENV=test; these tests must not invoke real providers.");
@@ -37,7 +37,8 @@ const { jobStore } = await import("../src/store/jobs.ts");
 const { subscribe } = await import("../src/core/events.ts");
 const { buildAnswer, normalizeOptions, resolveCorrect } = await import("../src/core/question-core.ts");
 const { ChatInputError, endsInFailedTurn, failedResponseAtEnd, inputAppends, parseChatInput, retryDrops } = await import("../src/core/input-events.ts");
-const { INTERRUPTED_TEXT, asAgentMessages, hasProbeDone, newHandoffMessage, newPlanBlockMessage, newUserMessage, reconstructRequestCause, toLlmMessages } = await import("../src/core/native-messages.ts");
+const { INTERRUPTED_TEXT, answeredQuestionType, asAgentMessages, hasProbeDone, hasUnresolvedQuestion, newAnswerResult, newHandoffMessage, newPlanBlockMessage, newUserMessage, reconstructRequestCause, toLlmMessages } = await import("../src/core/native-messages.ts");
+const { buildAbortSteer, buildSubagentSteer } = await import("../src/core/contracts.ts");
 const { phaseAt3Lh } = await import("../src/core/phases.ts");
 const { newCompactionMarker } = await import("../src/core/compaction.ts");
 
@@ -777,6 +778,228 @@ describe("automatic continuation after an unresponsive answer reaction", () => {
 			await turn(engine, chat.id, { type: "text", text: "teach me planet order" }, prober(engine, chat.id));
 			await turn(engine, chat.id, { type: "answer", toolCallId: "ask-1", answer: askAnswer() }, prober(engine, chat.id));
 			assert.equal(histories.length, 2);
+		});
+	});
+
+	describe("async job deferral and trailing side-question markers", () => {
+		const visualCall = (id = "vis-1", args: Parameters<typeof fauxToolCall>[1] = { brief: "Draw the inner solar system orbits." }) =>
+			fauxToolCall("visual", args, { id });
+		const researchCall = (id = "res-1") =>
+			fauxToolCall("research", { question: "Verify Mercury orbital period." }, { id });
+		const teacherWithJobs = (
+			engine: PiEngine,
+			chatId: string,
+			spawn: (job: JobRecord, agent: TeachingAgent) => void = () => {},
+			extraOpts?: Partial<AgentBuildOptions>,
+		): AgentFactory => (opts) => {
+			let agent!: TeachingAgent;
+			agent = createTeacherAgent(
+				{ chatId, chatStore, jobStore, spawn: (job) => spawn(job, agent) },
+				{ ...opts, ...extraOpts, engine },
+			);
+			return agent;
+		};
+		const sideMarker = (customType: "side-question" | "side-question-told", id: string): LhMarkerMessage => ({
+			id,
+			role: "custom",
+			customType,
+			content: "Recorded learner–helper conversation update",
+			display: false,
+			details: { threadId: "side_1" },
+			timestamp: Date.now(),
+		});
+
+		it("defers the prediction check reminder when an async visual job stays in-flight", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([visualCall("vis-1")], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Right: Mercury is closest. Let's inspect the figure once it arrives."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with in-flight visual");
+			const factory = teacherWithJobs(engine, chat.id);
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 3, "pose, visual dispatch, prose stop; no premature check reminder");
+			assert.ok(histories.every((h) => !/without the step's check/.test(h)));
+			assert.equal(hasUnresolvedQuestion(saved.messages), false);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("re-arms the prediction check reminder when an in-run subagent-steer completes the job", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([visualCall("vis-1")], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Right: Mercury is closest, as shown in the finished figure."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with in-run steer completion");
+			const factory = teacherWithJobs(engine, chat.id, (job, agent) => {
+				agent.steer(buildSubagentSteer(job, { svg: "<svg/>", notes: "Inner orbit diagram" }));
+			});
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 4, "pose, visual dispatch, prose after steer, check recovery");
+			assert.match(histories[2]!, /Inner orbit diagram/);
+			assert.match(histories[3]!, /without the step's check/);
+			assert.match(JSON.stringify(saved.messages.at(-1)), /call-2/);
+			assert.equal(hasUnresolvedQuestion(saved.messages), true);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("re-arms the prediction check reminder when an in-run subagent-abort cancels the job", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([visualCall("vis-1")], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Skipping the figure — Mercury is the innermost planet."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with in-run abort steer");
+			const factory = teacherWithJobs(engine, chat.id, (job, agent) => {
+				agent.steer(buildAbortSteer(job));
+			});
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 4, "pose, visual dispatch, prose after abort, check recovery");
+			assert.match(histories[2]!, /figure job was aborted/);
+			assert.match(histories[3]!, /without the step's check/);
+			assert.match(JSON.stringify(saved.messages.at(-1)), /call-2/);
+			assert.equal(hasUnresolvedQuestion(saved.messages), true);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("keeps the prediction check reminder suppressed when one of two jobs finishes in-run and the other remains in-flight", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([visualCall("vis-1"), researchCall("res-1")], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Here is the figure while we wait on the orbital facts."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with partial in-run completion");
+			const factory = teacherWithJobs(engine, chat.id, (job, agent) => {
+				if (job.toolCallId === "vis-1") {
+					agent.steer(buildSubagentSteer(job, { svg: "<svg/>", notes: "First figure done" }));
+				}
+			});
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 3, "second in-flight job keeps check reminder suppressed");
+			assert.match(histories[2]!, /First figure done/);
+			assert.ok(histories.every((h) => !/without the step's check/.test(h)));
+			assert.equal(hasUnresolvedQuestion(saved.messages), false);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("does not suppress the prediction check reminder when job dispatch fails with an error result", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([
+					visualCall("vis-bad", { brief: "Conflicting inputs", image: "diagram.png", pdf: { path: "slides.pdf", page: 1 } }),
+				], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Right: Mercury is closest to the sun."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with failed job dispatch");
+			const factory = teacherWithJobs(engine, chat.id);
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			const visualResult = saved.messages.find((m) => m.role === "toolResult" && m.toolCallId === "vis-bad");
+			assert.ok(visualResult?.role === "toolResult" && visualResult.isError, "real visual validation rejects image + pdf");
+			assert.equal(histories.length, 4, "failed dispatch still triggers prediction check reminder");
+			assert.match(histories[3]!, /without the step's check/);
+			assert.match(JSON.stringify(saved.messages.at(-1)), /call-2/);
+			assert.equal(hasUnresolvedQuestion(saved.messages), true);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("still triggers the empty-reaction reminder when no prose was delivered with an in-flight job, then stops cleanly after prose", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([visualCall("vis-1")], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(""),
+				() => fauxAssistantMessage("Right: Mercury is closest to the sun."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: empty stop with in-flight visual");
+			const factory = teacherWithJobs(engine, chat.id);
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 4, "pose, visual dispatch, empty stop, one empty-reaction prose recovery");
+			assert.match(histories[3]!, /Your previous response was empty/);
+			assert.doesNotMatch(histories[3]!, /without the step's check/);
+			assert.equal(hasUnresolvedQuestion(saved.messages), false);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("defers the prediction check reminder when a plugin background tool dispatches an in-flight job", async () => {
+			const { engine, histories } = scripted([
+				pose("predict"),
+				() => fauxAssistantMessage([fauxToolCall("plugin_sim", { topic: "orbits" }, { id: "plug-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage("Right: Mercury is closest. The simulation is running now."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: prediction with plugin background tool");
+			const pluginBgTool = {
+				name: "plugin_sim",
+				label: "plugin_sim",
+				description: "Dispatch a background plugin simulation.",
+				parameters: Type.Object({ topic: Type.String() }),
+				execute: async () => ({
+					content: [{ type: "text" as const, text: "Dispatched plugin_sim — continue your turn. The result will arrive separately." }],
+					details: { jobId: "job_plugin_1", dispatched: true },
+				}),
+			};
+			const factory = teacherWithJobs(engine, chat.id, () => {}, {
+				pluginContributions: () => ({ instructions: [], tools: [pluginBgTool] }),
+			});
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" }, factory);
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() }, factory);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 3, "in-flight plugin job suppresses prediction check reminder");
+			assert.ok(histories.every((h) => !/without the step's check/.test(h)));
+			assert.equal(hasUnresolvedQuestion(saved.messages), false);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		});
+
+		it("ignores trailing side-question markers in answeredQuestionType and Retry prediction recovery", async () => {
+			const predictPose: LhMessage = {
+				...fauxAssistantMessage([fauxToolCall("quiz", { ...QUIZ_INPUT, type: "predict" }, { id: "call-1" })], { stopReason: "toolUse" }),
+				id: "pose-1",
+			};
+			const answerResult = newAnswerResult("call-1", "quiz", gradedAnswer());
+			assert.equal(
+				answeredQuestionType(asAgentMessages([newUserMessage("teach me"), predictPose, answerResult, sideMarker("side-question", "side-1")])),
+				"predict",
+			);
+			assert.equal(
+				answeredQuestionType(asAgentMessages([newUserMessage("teach me"), predictPose, answerResult, sideMarker("side-question-told", "side-2")])),
+				"predict",
+			);
+
+			const { engine, histories } = scripted([
+				pose("predict"),
+				networkFailure,
+				() => fauxAssistantMessage("Right: Mercury is closest to the sun."),
+				nextCheck,
+			]);
+			const chat = createConfiguredChat("Test: retry prediction past side-question marker");
+			await turn(engine, chat.id, { type: "text", text: "teach me the planets" });
+			await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() });
+			const withSide = [...chatStore.getChat(chat.id)!.messages, sideMarker("side-question", "side-after-fail")];
+			chatStore.saveMessages(chat.id, withSide);
+			assert.equal((await turn(engine, chat.id, { type: "retry" })).status, 200);
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(histories.length, 4, "pose, failed answer, retry prose, prediction check recovery");
+			assert.match(histories[3]!, /without the step's check/);
+			assert.match(JSON.stringify(saved.messages.at(-1)), /call-2/);
+			assert.equal(hasUnresolvedQuestion(saved.messages), true);
+			assert.equal(endsInFailedTurn(saved.messages), false);
 		});
 	});
 });

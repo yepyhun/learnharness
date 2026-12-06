@@ -144,7 +144,7 @@ export function isSideQuestionMarker(m: LhMessage | AgentMessage | undefined): b
 	return type === "side-question" || type === "side-question-told";
 }
 
-function tailIgnoringSideQuestions<T>(messages: readonly T[]): readonly T[] {
+export function tailIgnoringSideQuestions<T>(messages: readonly T[]): readonly T[] {
 	let end = messages.length;
 	while (end > 0 && isSideQuestionMarker(messages[end - 1] as never)) end--;
 	return end === messages.length ? messages : messages.slice(0, end);
@@ -1129,9 +1129,10 @@ export function deliversLearnerOutput(message: AgentMessage): boolean {
 		(block.type === "text" && !!block.text.trim()) || (block.type === "toolCall" && block.name === SEND_TO_USER_TOOL));
 }
 
-/** The teaching-cycle role of the question whose answer ends `messages`,
+/** The teaching-cycle role of the question whose answer ends `record`,
  * read from that question's own call (`quiz`/`explain` carry `type`). */
-export function answeredQuestionType(messages: readonly AgentMessage[]): QuizQuestionType | undefined {
+export function answeredQuestionType(record: readonly AgentMessage[]): QuizQuestionType | undefined {
+	const messages = tailIgnoringSideQuestions(record);
 	const last = messages[messages.length - 1];
 	if (!last || last.role !== "toolResult" || last.isError) return undefined;
 	for (let i = messages.length - 2; i >= 0; i--) {
