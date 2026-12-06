@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PDFPageProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { standardFontsDir } from "./pdf-ops";
+import { pdfWasmDir, standardFontsDir } from "./pdf-ops";
 import { svgImageSource } from "../../../lib/svg-image-source";
 
 /**
@@ -664,7 +664,7 @@ async function renderPdfPages(
 	// Standard-font data as a directory path (live-smoke finding 2026-09-19:
 	// without it pdfjs renders non-embedded standard fonts via fallback);
 	// verbosity 0 = errors only (JBIG2 noise on scanned PDFs).
-	const loadingTask = pdfjs.getDocument({ data, standardFontDataUrl: standardFontsDir(), verbosity: 0 });
+	const loadingTask = pdfjs.getDocument({ data, standardFontDataUrl: standardFontsDir(), wasmUrl: pdfWasmDir(), verbosity: 0 });
 	const doc = await loadingTask.promise;
 	try {
 		const out: RenderedPdfPage[] = [];
@@ -684,7 +684,7 @@ async function renderPdfPages(
 export async function openPdfRenderSession(pdfPath: string): Promise<PdfRenderSession> {
 	const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
 	const data = new Uint8Array(await fs.promises.readFile(path.resolve(pdfPath)));
-	const loadingTask = pdfjs.getDocument({ data, standardFontDataUrl: standardFontsDir(), verbosity: 0 });
+	const loadingTask = pdfjs.getDocument({ data, standardFontDataUrl: standardFontsDir(), wasmUrl: pdfWasmDir(), verbosity: 0 });
 	const doc = await loadingTask.promise;
 	return {
 		async renderPage(pageNo: number, opts: RenderPdfOptions = {}, signal?: AbortSignal): Promise<RenderedPdfPage | null> {
