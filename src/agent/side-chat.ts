@@ -9,12 +9,11 @@
  * id, so omitting it fails OpenCode Go side questions with 400
  * MissingSessionID before any token is used.
  *
- * Instructions: the side-chat base, then the curated shared voice and
- * accuracy appendix (`10-voice.md`, `15-accuracy.md`). Shared fragments
- * honor the learner's enabled overrides, by the same key the other agents
- * use. Side-only brevity, plain prose, and math formatting live in
- * `side-chat/90-style.md`, appended after the shared appendix; neither
- * side-specific fragment is editable.
+ * Instructions: the side-chat base, then the curated shared voice appendix
+ * (`10-voice.md`). Shared fragments honor the learner's enabled overrides,
+ * by the same key the other agents use. Side-only brevity, plain prose,
+ * and math formatting live in `side-chat/90-style.md`, appended after the
+ * shared appendix; neither side-specific fragment is editable.
  */
 
 import fs from "node:fs";
@@ -36,7 +35,7 @@ const PROMPTS_DIR = path.join(PATHS.root, "src", "agent", "prompts");
 const SIDE_BASE = path.join(PROMPTS_DIR, "side-chat", "00-base.md");
 const SIDE_STYLE = path.join(PROMPTS_DIR, "side-chat", "90-style.md");
 /** The shared appendix, in composition order (keys = override paths). */
-const SIDE_SHARED_FRAGMENTS = ["shared/10-voice.md", "shared/15-accuracy.md"];
+const SIDE_SHARED_FRAGMENTS = ["shared/10-voice.md"];
 
 function readSource(file: string): string {
 	try {
