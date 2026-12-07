@@ -9,13 +9,22 @@ import {
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type Message,
+	type Model,
 	type SimpleStreamOptions,
 	type StreamFunction,
 	type Tool,
+	type TranscriptContext,
 	type JsonObject,
 } from "@earendil-works/pi-ai";
-import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
+import { getSystemMessageText, renderSystemMessageUpdate } from "@earendil-works/pi-ai/utils/text";
+import {
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	getInitialSystemMessage,
+	withoutInitialSystemMessage,
+} from "@earendil-works/pi-ai/utils/transcript";
+import { conversationForReuse } from "../claude-code/reuse-context.ts";
 import { toClaudeInput, type ClaudeContentBlock } from "../claude-code/transcript.ts";
 import { reportStreamActivity } from "../stream-watchdog.ts";
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
@@ -322,6 +331,87 @@ function safeEmitLength(buffer: string): number {
 
 export type RunAntigravity = (binary: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
 
+function hasLaterSectionPatch(laterMessages: Message[]): boolean {
+	return laterMessages.some((m) => m.role === "system" && Boolean(m.sections && Object.keys(m.sections).length > 0));
+}
+
+function antigravityConfigurationForReuse(
+	model: Model<Api>,
+	context: TranscriptContext,
+	binary: string,
+	env: NodeJS.ProcessEnv,
+): unknown {
+	const initialSystem = getInitialSystemMessage(context.messages);
+	const laterMessages = withoutInitialSystemMessage(context.messages);
+	const systemPrompt = hasLaterSectionPatch(laterMessages)
+		? getCurrentSystemPrompt(context.messages)
+		: (initialSystem ? getSystemMessageText(initialSystem) : "");
+	const tools = getCurrentTools(context.messages);
+	return JSON.parse(JSON.stringify({
+		request: { model, effort: "", systemPrompt, tools },
+		binary,
+		env,
+	})) as unknown;
+}
+
+/**
+ * Antigravity never replays `thinking` blocks in its transcript and side-chat
+ * persists trimmed answer text, so normalize assistant turns for prefix checks.
+ */
+function antigravityConversationForReuse(messages: Message[]): unknown[] {
+	const projected = conversationForReuse(messages).map((entry) => {
+		const item = entry as { role?: string; content?: unknown };
+		if (item.role !== "assistant" || !Array.isArray(item.content)) return entry;
+		const content = item.content.flatMap((block: unknown) => {
+			if (!block || typeof block !== "object") return [block];
+			const b = block as { type?: string; text?: unknown };
+			if (b.type === "thinking") return [];
+			if (b.type === "text" && typeof b.text === "string") {
+				return [{ ...b, text: b.text.trim() }];
+			}
+			return [block];
+		});
+		return { ...item, content };
+	});
+	return JSON.parse(JSON.stringify(projected)) as unknown[];
+}
+
+function toAntigravityUserBlocks(messages: Message[]): ClaudeContentBlock[] {
+	const blocks: ClaudeContentBlock[] = [];
+	let run: Message[] = [];
+	const flushRun = () => {
+		if (run.length === 0) return;
+		blocks.push(...toClaudeInput(run).userContent);
+		run = [];
+	};
+	for (const msg of messages) {
+		if (msg.role === "system") {
+			flushRun();
+			const text = renderSystemMessageUpdate(msg).trim();
+			if (text.length > 0) {
+				blocks.push({ type: "text", text: `[system]\n${text}` });
+			}
+		} else {
+			run.push(msg);
+		}
+	}
+	flushRun();
+	return blocks;
+}
+
+function buildAntigravityFullInput(messages: Message[]): { systemPrompt: string; userContent: ClaudeContentBlock[] } {
+	const initialSystem = getInitialSystemMessage(messages);
+	const laterMessages = withoutInitialSystemMessage(messages);
+	if (hasLaterSectionPatch(laterMessages)) {
+		const input = toClaudeInput(messages);
+		return { systemPrompt: input.systemPrompt, userContent: input.userContent };
+	}
+	return {
+		systemPrompt: initialSystem ? getSystemMessageText(initialSystem) : "",
+		userContent: toAntigravityUserBlocks(laterMessages),
+	};
+}
+
 function validateImageBlocks(blocks: ClaudeContentBlock[]): void {
 	for (const block of blocks) {
 		if (block.type === "image" && !IMAGE_MIME_TO_EXT[block.source.media_type]) {
@@ -596,7 +686,7 @@ function createAntigravityStreamWithOwner(
 					if (options.signal?.aborted) throw new Error("Request was aborted");
 					const binary = findBinary();
 					if (!binary) throw new Error("Antigravity CLI not found. Install agy and sign in with your Google account.");
-					const input = toClaudeInput(context.messages);
+					const input = buildAntigravityFullInput(context.messages);
 					validateImageBlocks(input.userContent);
 					cwd = await createSessionWorkspace();
 					const { parts, wroteImages } = await materializeBlocks(input.userContent, cwd, 0);
@@ -760,19 +850,15 @@ function createAntigravityStreamWithOwner(
 					: undefined;
 				const effortKey = effort ?? "";
 				const env = buildAgyEnv();
-				const baseConfiguration = JSON.parse(JSON.stringify({
-					request: configurationForReuse(model, context, ""),
-					binary,
-					env,
-				})) as unknown;
-				const conversation = JSON.parse(JSON.stringify(conversationForReuse(context.messages))) as unknown[];
-				const nonSystemMessages = context.messages.filter((m) => m.role !== "system");
+				const baseConfiguration = antigravityConfigurationForReuse(model, context, binary, env);
+				const conversation = antigravityConversationForReuse(context.messages);
+				const laterMessages = withoutInitialSystemMessage(context.messages);
 
-				const canContinue = Boolean(
+				const prefixMatches = Boolean(
 					existing
 					&& !existing.disposed
 					&& isDeepStrictEqual(existing.baseConfiguration, baseConfiguration)
-					&& conversation.length > existing.conversation.length
+					&& conversation.length >= existing.conversation.length
 					&& isDeepStrictEqual(conversation.slice(0, existing.conversation.length), existing.conversation),
 				);
 
@@ -780,9 +866,25 @@ function createAntigravityStreamWithOwner(
 				let deltaBlocks: ClaudeContentBlock[] | undefined;
 				let deltaHasImages = false;
 
-				if (canContinue && existing) {
-					const deltaMessages = nonSystemMessages.slice(existing.conversation.length);
-					deltaBlocks = toClaudeInput(deltaMessages).userContent;
+				if (prefixMatches && existing) {
+					let deltaStartIndex = laterMessages.length;
+					let seenNonSystem = 0;
+					for (let i = 0; i < laterMessages.length; i++) {
+						if (seenNonSystem === existing.conversation.length) {
+							deltaStartIndex = i;
+							break;
+						}
+						if (laterMessages[i]!.role !== "system") {
+							seenNonSystem++;
+						}
+					}
+					const rawDelta = laterMessages.slice(deltaStartIndex);
+					deltaBlocks = toAntigravityUserBlocks(rawDelta);
+				}
+
+				const canContinue = Boolean(prefixMatches && deltaBlocks && deltaBlocks.length > 0);
+
+				if (canContinue && existing && deltaBlocks) {
 					// Validate MIME types before mutating existing.inFlight or spawning.
 					validateImageBlocks(deltaBlocks);
 					deltaHasImages = deltaBlocks.some((block) => block.type === "image");
@@ -795,7 +897,7 @@ function createAntigravityStreamWithOwner(
 						mode = "cold";
 					}
 				} else {
-					const fullInput = toClaudeInput(context.messages);
+					const fullInput = buildAntigravityFullInput(context.messages);
 					validateImageBlocks(fullInput.userContent);
 					if (existing) await disposeSession(existing);
 					mode = "cold";
@@ -805,7 +907,7 @@ function createAntigravityStreamWithOwner(
 
 				const runColdAttempt = async (): Promise<Record<string, unknown>> => {
 					if (options.signal?.aborted) throw new Error("Request was aborted");
-					const fullInput = toClaudeInput(context.messages);
+					const fullInput = buildAntigravityFullInput(context.messages);
 					validateImageBlocks(fullInput.userContent);
 					const cwd = await createSessionWorkspace();
 					orphanCwd = cwd;
@@ -913,7 +1015,7 @@ function createAntigravityStreamWithOwner(
 				session.effort = effortKey;
 				session.conversation = structuredClone([
 					...conversation,
-					...JSON.parse(JSON.stringify(conversationForReuse([message]))),
+					...antigravityConversationForReuse([message]),
 				]) as unknown[];
 				session.cumulativeUsage = nextBaseline;
 				if (typeof envelope.conversation_id === "string" && envelope.conversation_id) {

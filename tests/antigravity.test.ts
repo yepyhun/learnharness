@@ -23,6 +23,7 @@ const {
 	antigravitySessionConfig,
 	computeUsageDelta,
 	disposeAllAntigravitySessions,
+	disposeAntigravitySessionsByPrefix,
 	extractUsageCounts,
 	formatAntigravityCliError,
 } = await import("../src/agent/antigravity/live-processes.ts");
@@ -2346,4 +2347,419 @@ test("T5: thinking_tokens maps to Usage.reasoning and output (one-shot & persist
 	assert.equal(liveAuthRes.stopReason, "error");
 	assert.equal(liveAuthRes.errorMessage, ANTIGRAVITY_NOT_SIGNED_IN_ERROR);
 	assert.ok(!liveAuthRes.errorMessage?.includes("SECRET_LIVE"));
+});
+
+test("B1: mid-conversation role=system reminders stay Tier-1 Hot across recovery, tool result, and post-settlement turns; empty system message does not falsely reuse", async (t) => {
+	const PREDICTION_REMINDER =
+		"The learner answered your prediction and you resolved it, but your turn ended without the step's check. Continue now.";
+	const THINKING_NUDGE =
+		"Your previous response contained only internal reasoning and no visible reply or tool call. Now write your visible response.";
+	const rawQuizReply = 'Check time\n<lh_tool_calls>\n[{"name":"quiz","arguments":{"question":"What is 2+2?"}}]\n</lh_tool_calls>';
+
+	const { run, spawns } = fakePersistentRun([
+		[
+			{ conversationId: "conv-b1-hot", events: turnEvents("Prediction resolved.", { input_tokens: 100, output_tokens: 15, cache_read_tokens: 0 }, { conversationId: "conv-b1-hot" }) },
+			{ events: turnEvents(rawQuizReply, { input_tokens: 120, output_tokens: 35, cache_read_tokens: 100 }, { conversationId: "conv-b1-hot" }) },
+			{ events: turnEvents("Great answer!", { input_tokens: 140, output_tokens: 50, cache_read_tokens: 120 }, { conversationId: "conv-b1-hot" }) },
+			{ events: turnEvents("Next topic ready.", { input_tokens: 160, output_tokens: 65, cache_read_tokens: 140 }, { conversationId: "conv-b1-hot" }) },
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+
+	// Turn 1 (Cold): normal teaching turn
+	const a1 = await streamFn(model, context, { sessionId: "sess-b1-hot" }).result();
+	assert.equal(a1.stopReason, "stop");
+	assert.equal(spawns.length, 1);
+
+	// Turn 2 (Hot): answerReactionRecovery appends mid-convo role="system" reminder
+	const sysReminder = { role: "system" as const, content: PREDICTION_REMINDER, timestamp: 1 };
+	const ctx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, a1, sysReminder],
+	});
+	const a2 = await streamFn(model, ctx2, { sessionId: "sess-b1-hot" }).result();
+	assert.equal(a2.stopReason, "toolUse");
+	assert.equal(spawns.length, 1, "mid-convo system reminder must stay Tier-1 Hot without respawning");
+	assert.equal(spawns[0]!.prompts.length, 2);
+	assert.equal(spawns[0]!.prompts[1], `[system]\n${PREDICTION_REMINDER}`);
+
+	// Turn 3 (Hot): toolResult follows while transient sysReminder is still in transcript
+	const toolCallBlock = a2.content.find((b) => b.type === "toolCall");
+	assert.ok(toolCallBlock && toolCallBlock.type === "toolCall");
+	const toolResultMsg = {
+		role: "toolResult" as const,
+		toolCallId: toolCallBlock.id,
+		toolName: "quiz",
+		content: [{ type: "text" as const, text: "Learner answered: 4" }],
+		isError: false,
+		timestamp: 2,
+	};
+	const ctx3 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, a1, sysReminder, a2, toolResultMsg],
+	});
+	const a3 = await streamFn(model, ctx3, { sessionId: "sess-b1-hot" }).result();
+	assert.equal(a3.stopReason, "stop");
+	assert.equal(spawns.length, 1, "Turn N+2 toolResult must stay Tier-1 Hot");
+	assert.equal(spawns[0]!.prompts.length, 3);
+	assert.ok(spawns[0]!.prompts[2]!.includes("[tool result quiz]\nLearner answered: 4"));
+	assert.ok(!spawns[0]!.prompts[2]!.includes(PREDICTION_REMINDER), "reminder must not be re-sent on Turn N+2");
+
+	// Turn 4 (Hot): post-settlement turn with transient sysReminder stripped from history
+	const ctx4 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			a1,
+			a2,
+			toolResultMsg,
+			a3,
+			{ role: "user", content: "Continue please", timestamp: 3 },
+		],
+	});
+	const a4 = await streamFn(model, ctx4, { sessionId: "sess-b1-hot" }).result();
+	assert.equal(a4.stopReason, "stop");
+	assert.equal(spawns.length, 1, "post-settlement Turn N+3 must stay Tier-1 Hot");
+	assert.equal(spawns[0]!.prompts.length, 4);
+	assert.equal(spawns[0]!.prompts[3], "Continue please");
+	assert.ok(!spawns[0]!.prompts[3]!.includes(PREDICTION_REMINDER));
+
+	// createThinkingOnlyTurnRecovery: thinking-only empty stop + system nudge stays Tier-1 Hot
+	const thinkCase = fakePersistentRun([
+		[
+			{
+				conversationId: "conv-b1-think",
+				events: [
+					{ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: "Let me plan silently" } },
+					{ event: "result", result: { status: "SUCCESS", response: "", conversation_id: "conv-b1-think", usage: { input_tokens: 90, output_tokens: 5, cache_read_tokens: 0, thinking_tokens: 20 } } },
+				],
+			},
+			{
+				events: turnEvents("Visible reply after nudge.", { input_tokens: 110, output_tokens: 20, cache_read_tokens: 90 }, { conversationId: "conv-b1-think" }),
+			},
+		],
+		[
+			{
+				conversationId: "conv-b1-empty-cold",
+				events: turnEvents("Cold after empty system msg.", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-b1-empty-cold" }),
+			},
+		],
+	]);
+	t.after(async () => { for (const s of thinkCase.spawns) s.kill(); });
+	const thinkStream = createAntigravityStream(thinkCase.run, () => "/fake/agy");
+	const t1 = await thinkStream(model, context, { sessionId: "sess-b1-think" }).result();
+	assert.equal(t1.stopReason, "stop");
+	const thinkCtx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			t1,
+			{ role: "system", content: THINKING_NUDGE, timestamp: 1 },
+		],
+	});
+	const t2 = await thinkStream(model, thinkCtx2, { sessionId: "sess-b1-think" }).result();
+	assert.equal(t2.stopReason, "stop");
+	assert.equal(thinkCase.spawns.length, 1, "thinking-only recovery nudge must stay Tier-1 Hot");
+	assert.equal(thinkCase.spawns[0]!.prompts[1], `[system]\n${THINKING_NUDGE}`);
+
+	// Empty/whitespace mid-convo system message must NOT falsely trigger Hot reuse
+	const emptySysCtx = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			t1,
+			t2,
+			{ role: "system", content: "   \n  ", timestamp: 2 },
+		],
+	});
+	const t3 = await thinkStream(model, emptySysCtx, { sessionId: "sess-b1-think" }).result();
+	assert.equal(t3.stopReason, "stop");
+	assert.equal(thinkCase.spawns.length, 2, "empty system message must not falsely trigger Hot continuation");
+});
+
+test("B1: base-config mutations (initial system, toolsAdded/toolsRemoved, mid-convo sections patch) force Cold rebuild without duplication", async (t) => {
+	const extraTool: Tool = { name: "hint", description: "Give a hint", parameters: { type: "object", properties: { level: { type: "number" } }, required: ["level"] } };
+
+	const { run, spawns } = fakePersistentRun([
+		[{ conversationId: "conv-m-1", events: turnEvents("Turn 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-m-1" }) }],
+		[{ conversationId: "conv-m-2", events: turnEvents("Turn 2 sys change", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-m-2" }) }],
+		[{ conversationId: "conv-m-3", events: turnEvents("Turn 3 toolsAdded", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-m-3" }) }],
+		[{ conversationId: "conv-m-4", events: turnEvents("Turn 4 toolsRemoved", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-m-4" }) }],
+		[{ conversationId: "conv-m-5", events: turnEvents("Turn 5 section patch", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-m-5" }) }],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of spawns) s.kill(); });
+	const streamFn = createAntigravityStream(run, () => "/fake/agy");
+
+	const r1 = await streamFn(model, context, { sessionId: "sess-b1-mut" }).result();
+	assert.equal(spawns.length, 1);
+
+	// 1) Initial system prompt mutation -> Cold
+	const ctxSysChange = normalizeContext({
+		systemPrompt: "Teach with strict proofs",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, r1, { role: "user", content: "More", timestamp: 1 }],
+	});
+	const r2 = await streamFn(model, ctxSysChange, { sessionId: "sess-b1-mut" }).result();
+	assert.equal(spawns.length, 2, "initial system prompt change must force Cold rebuild");
+
+	// 2) Mid-convo toolsAdded -> Cold
+	const ctxToolsAdd = normalizeContext({
+		systemPrompt: "Teach with strict proofs",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			r1,
+			{ role: "user", content: "More", timestamp: 1 },
+			r2,
+			{ role: "system", content: "", toolsAdded: [extraTool], timestamp: 2 },
+			{ role: "user", content: "Give hint", timestamp: 3 },
+		],
+	});
+	const r3 = await streamFn(model, ctxToolsAdd, { sessionId: "sess-b1-mut" }).result();
+	assert.equal(spawns.length, 3, "toolsAdded must force Cold rebuild");
+	assert.ok(spawns[2]!.prompts[0]!.includes('"name":"hint"'), "Cold rebuild must declare newly added tool");
+
+	// 3) Mid-convo toolsRemoved -> Cold
+	const ctxToolsRem = normalizeContext({
+		systemPrompt: "Teach with strict proofs",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			r1,
+			{ role: "user", content: "More", timestamp: 1 },
+			r2,
+			{ role: "system", content: "", toolsAdded: [extraTool], timestamp: 2 },
+			{ role: "user", content: "Give hint", timestamp: 3 },
+			r3,
+			{ role: "system", content: "", toolsRemoved: [{ name: "hint" }], timestamp: 4 },
+			{ role: "user", content: "No hints now", timestamp: 5 },
+		],
+	});
+	const r4 = await streamFn(model, ctxToolsRem, { sessionId: "sess-b1-mut" }).result();
+	assert.equal(spawns.length, 4, "toolsRemoved must force Cold rebuild");
+	assert.ok(!spawns[3]!.prompts[0]!.includes('"name":"hint"'), "Cold rebuild must omit removed tool");
+
+	// 4) Mid-convo sections patch -> Cold AND section text appears once (not duplicated into user blocks)
+	const sectionMarker = "PATCHED-SECTION-RUBRIC-V2";
+	const ctxSectionPatch = normalizeContext({
+		systemPrompt: "Teach with strict proofs",
+		tools: [tool],
+		messages: [
+			{ role: "user", content: "Teach addition", timestamp: 0 },
+			r1,
+			{ role: "user", content: "More", timestamp: 1 },
+			r2,
+			{ role: "user", content: "Give hint", timestamp: 3 },
+			r3,
+			{ role: "user", content: "No hints now", timestamp: 5 },
+			r4,
+			{ role: "system", content: "", sections: { rubric: sectionMarker }, timestamp: 6 },
+			{ role: "user", content: "Apply rubric", timestamp: 7 },
+		],
+	});
+	await streamFn(model, ctxSectionPatch, { sessionId: "sess-b1-mut" }).result();
+	assert.equal(spawns.length, 5, "mid-convo sections patch must force Cold rebuild");
+	const sectionPrompt = spawns[4]!.prompts[0]!;
+	assert.equal(
+		sectionPrompt.split(sectionMarker).length - 1,
+		1,
+		"patched section must appear exactly once in systemPrompt and never duplicated in Conversation",
+	);
+	assert.ok(!sectionPrompt.includes("[system]\nUpdated system prompt section"));
+
+	// 5) One-shot path consistency: mid-convo text system message rendered chronologically
+	const oneShotCase = fakePersistentRun([
+		[{ events: turnEvents("One-shot ok", { input_tokens: 50, output_tokens: 5, cache_read_tokens: 0 }) }],
+	]);
+	t.after(() => { for (const s of oneShotCase.spawns) s.kill(); });
+	const oneShotStream = createAntigravityStream(oneShotCase.run, () => "/fake/agy");
+	const oneShotCtx = normalizeContext({
+		systemPrompt: "Base prompt",
+		tools: [],
+		messages: [
+			{ role: "user", content: "First Q", timestamp: 0 },
+			r1,
+			{ role: "system", content: "Mid-convo nudge", timestamp: 1 },
+		],
+	});
+	const oneShotRes = await oneShotStream(model, oneShotCtx).result();
+	assert.equal(oneShotRes.stopReason, "stop");
+	const oneShotPrompt = oneShotCase.spawns[0]!.prompts[0]!;
+	assert.ok(oneShotPrompt.includes("Base prompt"));
+	assert.ok(oneShotPrompt.includes("[system]\nMid-convo nudge"));
+	assert.ok(oneShotPrompt.indexOf("[assistant]\nTurn 1") < oneShotPrompt.indexOf("[system]\nMid-convo nudge"));
+});
+
+test("B2: Antigravity side-chat Hot reuse strips thinking & trims text (Catch 1), isolates main session, enforces separate maxSideSessions LRU, and disposes by prefix", async (t) => {
+	const origMax = antigravitySessionConfig.maxSessions;
+	const origMaxSide = (antigravitySessionConfig as { maxSideSessions?: number }).maxSideSessions;
+	t.after(async () => {
+		antigravitySessionConfig.maxSessions = origMax;
+		if (origMaxSide !== undefined) {
+			(antigravitySessionConfig as { maxSideSessions?: number }).maxSideSessions = origMaxSide;
+		}
+		await disposeAllAntigravitySessions();
+	});
+
+	assert.equal((antigravitySessionConfig as { maxSideSessions?: number }).maxSideSessions, 2, "maxSideSessions must default to 2");
+	assert.equal(typeof disposeAntigravitySessionsByPrefix, "function", "disposeAntigravitySessionsByPrefix must be exported");
+
+	// Catch 1 BLOCKER: Q1 returns thinking + leading/trailing whitespace text; Q2 sends trimmed text-only assistant turn -> MUST hit Tier-1 Hot
+	const { run, spawns } = fakePersistentRun([
+		// Spawn 0: side:chat-b2:thread-1 (Q1 Cold -> Q2 Hot)
+		[
+			{
+				conversationId: "conv-side-1",
+				events: turnEvents(
+					"\nAnswer with leading newline  ",
+					{ input_tokens: 200, output_tokens: 30, cache_read_tokens: 0 },
+					{ thoughts: ["Internal chain of thought"], deltas: ["\nAnswer with leading newline  "], conversationId: "conv-side-1" },
+				),
+			},
+			{
+				events: turnEvents(
+					"Follow-up answer",
+					{ input_tokens: 240, output_tokens: 50, cache_read_tokens: 190 },
+					{ conversationId: "conv-side-1" },
+				),
+			},
+		],
+		// Spawn 1: side:chat-b2:thread-1 Cold reset when <lesson> changes on Turn 0
+		[
+			{
+				conversationId: "conv-side-1-reset",
+				events: turnEvents("Fresh lesson answer", { input_tokens: 250, output_tokens: 20, cache_read_tokens: 0 }, { conversationId: "conv-side-1-reset" }),
+			},
+		],
+	]);
+	t.after(() => { for (const s of spawns) s.kill(); });
+	const agyStream = createAntigravityStream(run, () => "/fake/agy");
+	const seenSessionIds: (string | undefined)[] = [];
+	const engine = {
+		model,
+		level: "low" as const,
+		streamFn: (m: typeof model, ctx: Parameters<typeof agyStream>[1], opts?: SimpleStreamOptions) => {
+			seenSessionIds.push(opts?.sessionId);
+			return agyStream(m, ctx, opts);
+		},
+	};
+
+	const q1Turn0 = "<lesson>\nLesson v1\n</lesson>\n\nSide question: Why?";
+	const q1 = await streamSideAnswer({
+		engine,
+		instructions: "Side instructions",
+		turns: [{ role: "user", text: q1Turn0 }],
+		chatId: "chat-b2",
+		threadId: "thread-1",
+	});
+	assert.equal(q1.outcome, "done");
+	assert.equal(spawns.length, 1);
+	assert.equal(seenSessionIds[0], "side:chat-b2:thread-1");
+
+	// Q2: mirrors src/core/side-chat.ts:867 (no thinking block, text trimmed!)
+	const q2 = await streamSideAnswer({
+		engine,
+		instructions: "Side instructions",
+		turns: [
+			{ role: "user", text: q1Turn0 },
+			{ role: "assistant", text: q1.text.trim() },
+			{ role: "user", text: "Side question: Can you give an example?" },
+		],
+		chatId: "chat-b2",
+		threadId: "thread-1",
+	});
+	assert.equal(q2.outcome, "done");
+	assert.equal(spawns.length, 1, "Q2 after thinking + leading-newline Q1 must hit Tier-1 Hot cache");
+	assert.equal(spawns[0]!.prompts.length, 2);
+	assert.equal(spawns[0]!.prompts[1], "Side question: Can you give an example?");
+	assert.equal(seenSessionIds[1], "side:chat-b2:thread-1");
+
+	// Q3: stale <lesson> changed on Turn 0 -> forces Cold reset
+	const q3 = await streamSideAnswer({
+		engine,
+		instructions: "Side instructions",
+		turns: [
+			{ role: "user", text: "<lesson>\nLesson v2 (expanded)\n</lesson>\n\nSide question: Why?" },
+			{ role: "assistant", text: q1.text.trim() },
+			{ role: "user", text: "Side question: Can you give an example?" },
+			{ role: "assistant", text: q2.text.trim() },
+			{ role: "user", text: "Side question: What changed?" },
+		],
+		chatId: "chat-b2",
+		threadId: "thread-1",
+	});
+	assert.equal(q3.outcome, "done");
+	assert.equal(spawns.length, 2, "changed <lesson> on Turn 0 must force Cold rebuild");
+	await spawns[0]!.closePromise;
+
+	// Separate-pool LRU (maxSideSessions: 2) must NEVER evict main session, and disposeAntigravitySessionsByPrefix cleans only matching prefix
+	const lruCase = fakePersistentRun([
+		// Spawn 0: main session (2 turns — must survive 3 side sessions!)
+		[
+			{ conversationId: "conv-main", events: turnEvents("Main 1", { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-main" }) },
+			{ events: turnEvents("Main 2", { input_tokens: 120, output_tokens: 20, cache_read_tokens: 100 }, { conversationId: "conv-main" }) },
+		],
+		// Spawn 1: side t1 (will be evicted by t3)
+		[{ conversationId: "conv-s1", events: turnEvents("Side 1", { input_tokens: 80, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-s1" }) }],
+		// Spawn 2: side t2 (stays alive, then disposed by prefix)
+		[{ conversationId: "conv-s2", events: turnEvents("Side 2", { input_tokens: 80, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-s2" }) }],
+		// Spawn 3: side t3 (other chat — stays alive across chat-lru prefix dispose!)
+		[
+			{ conversationId: "conv-s3", events: turnEvents("Side 3", { input_tokens: 80, output_tokens: 10, cache_read_tokens: 0 }, { conversationId: "conv-s3" }) },
+			{ events: turnEvents("Side 3 Q2", { input_tokens: 95, output_tokens: 18, cache_read_tokens: 80 }, { conversationId: "conv-s3" }) },
+		],
+	]);
+	t.after(() => { for (const s of lruCase.spawns) s.kill(); });
+	const lruStream = createAntigravityStream(lruCase.run, () => "/fake/agy");
+	const lruEngine = { model, level: "low" as const, streamFn: lruStream };
+
+	// Main teacher Turn 1 (oldest lastUsedAt)
+	const main1 = await lruStream(model, context, { sessionId: "chat-lru" }).result();
+	assert.equal(main1.stopReason, "stop");
+	await new Promise((r) => setTimeout(r, 15));
+
+	// Open 3 side threads across maxSideSessions=2: t1 must be evicted, NOT main!
+	await streamSideAnswer({ engine: lruEngine, instructions: "Side", turns: [{ role: "user", text: "Q t1" }], chatId: "chat-lru", threadId: "t1" });
+	await new Promise((r) => setTimeout(r, 15));
+	await streamSideAnswer({ engine: lruEngine, instructions: "Side", turns: [{ role: "user", text: "Q t2" }], chatId: "chat-lru", threadId: "t2" });
+	await new Promise((r) => setTimeout(r, 15));
+	const s3q1 = await streamSideAnswer({ engine: lruEngine, instructions: "Side", turns: [{ role: "user", text: "Q t3" }], chatId: "chat-other", threadId: "t3" });
+	assert.equal(s3q1.outcome, "done");
+
+	// t1 (spawn 1) must be evicted & closed; main (spawn 0), t2 (spawn 2), t3 (spawn 3) remain alive
+	await lruCase.spawns[1]!.closePromise;
+	assert.equal(lruCase.spawns[1]!.closed, true, "oldest side session t1 must be evicted when 3rd side session opens");
+	assert.equal(lruCase.spawns[0]!.closed, false, "main session must NEVER be evicted by side sessions");
+	assert.equal(lruCase.spawns[2]!.closed, false);
+	assert.equal(lruCase.spawns[3]!.closed, false);
+
+	// disposeAntigravitySessionsByPrefix("side:chat-lru:") disposes t2 ONLY, keeping main ("chat-lru") and other chat ("side:chat-other:t3") alive!
+	await disposeAntigravitySessionsByPrefix("side:chat-lru:");
+	assert.equal(lruCase.spawns[2]!.closed, true, "prefix dispose must close side:chat-lru:t2");
+	assert.equal(lruCase.spawns[0]!.closed, false, "prefix dispose must NOT close main session chat-lru");
+	assert.equal(lruCase.spawns[3]!.closed, false, "prefix dispose must NOT close other chat side session");
+
+	// Verify both main session and other-chat side session still hit Tier-1 Hot!
+	const mainCtx2 = normalizeContext({
+		systemPrompt: "Teach carefully",
+		tools: [tool],
+		messages: [{ role: "user", content: "Teach addition", timestamp: 0 }, main1, { role: "user", content: "Next main turn", timestamp: 1 }],
+	});
+	const main2 = await lruStream(model, mainCtx2, { sessionId: "chat-lru" }).result();
+	assert.equal(main2.stopReason, "stop");
+	const s3q2 = await streamSideAnswer({
+		engine: lruEngine,
+		instructions: "Side",
+		turns: [{ role: "user", text: "Q t3" }, { role: "assistant", text: s3q1.text.trim() }, { role: "user", text: "Follow-up t3" }],
+		chatId: "chat-other",
+		threadId: "t3",
+	});
+	assert.equal(s3q2.outcome, "done");
+	assert.equal(lruCase.spawns.length, 4, "both main and other-chat side session must reuse Hot processes");
 });

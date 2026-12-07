@@ -21,6 +21,7 @@ import { piEngineForSpec, type PiEngine } from "../agent/models.ts";
 import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
 import { usageWasAdmitted } from "../agent/subscription-request-cycle.ts";
 import { composeSideChatInstructions, streamSideAnswer, type SideAnswerResult } from "../agent/side-chat.ts";
+import { disposeAntigravitySessionsByPrefix } from "../agent/antigravity/live-processes.ts";
 import { realHeadless } from "../agent/subagents/headless.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 import { antigravityAvailable } from "./antigravity.ts";
@@ -295,6 +296,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 							turns: segmentImages.length > 0 ? buildTurns(segmentImages) : turns,
 							signal: run.controller.signal,
 							chatId,
+							threadId: thread.id,
 							runId: run.answerId,
 							onText: (text) => { run.text = text; run.updatedAt = new Date().toISOString(); broadcast({ type: "text", text }); },
 						});
@@ -358,6 +360,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 	function stopAll(chatId: string): void {
 		for (const [key, run] of runs) if (key.startsWith(`${chatId}\u0000`)) run.controller.abort();
+		void disposeAntigravitySessionsByPrefix(`side:${chatId}:`);
 	}
 	return { list, ask, watch, snapshot, setOpen, stop, stopAll,
 		settled: (chatId, threadId) => runs.get(runKey(chatId, threadId))?.settled ?? Promise.resolve() };

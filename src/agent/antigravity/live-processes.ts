@@ -356,7 +356,10 @@ export const antigravitySessionConfig = {
 	liveIdleTimeoutMs: 10 * 60_000,
 	resumeTtlMs: 2 * 60 * 60_000,
 	maxSessions: 8,
+	maxSideSessions: 2,
 };
+
+const isSideSession = (session: AntigravitySession): boolean => session.sessionId.startsWith("side:");
 
 const SESSIONS_KEY = Symbol.for("lh.antigravity.sessions.v1");
 const EXIT_HOOK_KEY = Symbol.for("lh.antigravity.exitHook.v1");
@@ -466,18 +469,34 @@ export function prepareSessionForTurn(session: AntigravitySession): void {
 	session.lastUsedAt = Date.now();
 }
 
-function evictLruIfNeeded(sessions: Set<AntigravitySession>, protect: AntigravitySession): void {
-	while (sessions.size > antigravitySessionConfig.maxSessions) {
+function evictPoolIfNeeded(
+	sessions: Set<AntigravitySession>,
+	protect: AntigravitySession,
+	inPool: (session: AntigravitySession) => boolean,
+	limit: number,
+): void {
+	while (true) {
+		let count = 0;
 		let victim: AntigravitySession | undefined;
 		for (const candidate of sessions) {
-			if (candidate === protect || candidate.inFlight || candidate.disposed) continue;
+			if (!inPool(candidate) || candidate.disposed) continue;
+			count++;
+			if (candidate === protect || candidate.inFlight) continue;
 			if (!victim || candidate.lastUsedAt < victim.lastUsedAt) {
 				victim = candidate;
 			}
 		}
-		if (!victim) break;
+		if (count <= limit || !victim) break;
 		sessions.delete(victim);
 		void disposeSession(victim);
+	}
+}
+
+function evictLruIfNeeded(sessions: Set<AntigravitySession>, protect: AntigravitySession): void {
+	if (isSideSession(protect)) {
+		evictPoolIfNeeded(sessions, protect, isSideSession, antigravitySessionConfig.maxSideSessions);
+	} else {
+		evictPoolIfNeeded(sessions, protect, (session) => !isSideSession(session), antigravitySessionConfig.maxSessions);
 	}
 }
 
@@ -579,6 +598,19 @@ export async function disposeSession(session: AntigravitySession): Promise<void>
 		await live.waitForClose(DISPOSE_CLOSE_WAIT_MS);
 	}
 	await rm(session.cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+}
+
+export async function disposeAntigravitySessionsByPrefix(prefix: string, owner?: symbol): Promise<void> {
+	if (!prefix) return;
+	const sessions = getSessions();
+	const targets = [...sessions].filter(
+		(session) =>
+			!session.disposed
+			&& !session.inFlight
+			&& session.sessionId.startsWith(prefix)
+			&& (owner === undefined || session.owner === owner),
+	);
+	await Promise.all(targets.map((session) => disposeSession(session).catch(() => {})));
 }
 
 export async function disposeAllAntigravitySessions(owner?: symbol): Promise<void> {

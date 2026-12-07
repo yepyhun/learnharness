@@ -95,6 +95,8 @@ export async function streamSideAnswer(opts: {
 	onText?: (text: string) => void;
 	/** Existing opt-in diagnostic identity, NOT a reusable provider session. */
 	chatId?: string;
+	/** Side-chat thread identity for isolated per-thread Antigravity session reuse. */
+	threadId?: string;
 	runId?: string;
 }): Promise<SideAnswerResult> {
 	const now = Date.now();
@@ -121,13 +123,14 @@ export async function streamSideAnswer(opts: {
 	const capture = createBackgroundCapture({ role: "sideQuestion", runId: opts.runId ?? randomUUID(), sourceId: opts.chatId });
 	const providerEvents = opts.chatId ? providerEventObserver(opts.chatId, "sideQuestion") : undefined;
 	// OpenCode Go rejects requests without `x-opencode-session`; pi-ai derives
-	// it from this option. Claude Code and Antigravity treat it as a live
-	// process to resume, which a side question must never do.
-	const sessionId = opts.chatId
-		&& opts.engine.model.provider !== CLAUDE_CODE_PROVIDER
-		&& opts.engine.model.provider !== ANTIGRAVITY_PROVIDER
-		? opts.chatId
-		: undefined;
+	// it from this option. Claude Code must stay undefined (never resume the
+	// main lesson process). Antigravity gets an isolated `side:<chatId>:<threadId>`
+	// session key when both IDs are present, otherwise falls back to one-shot.
+	const sessionId = opts.engine.model.provider === CLAUDE_CODE_PROVIDER
+		? undefined
+		: opts.engine.model.provider === ANTIGRAVITY_PROVIDER
+			? (opts.chatId && opts.threadId ? `side:${opts.chatId}:${opts.threadId}` : undefined)
+			: opts.chatId;
 	try {
 		const stream = backgroundCaptureStream(guardThinkingOnlyEmptyStream(opts.engine.streamFn), capture)(opts.engine.model, normalizeContext({ systemPrompt: opts.instructions, messages, tools: [] }), {
 			signal: opts.signal,
