@@ -39,6 +39,7 @@ import {
 import { mdComponents } from "@/components/md-blocks";
 import { joinSplitMathBlocks, repairMathForDisplay, transformMathDelimiters } from "@/src/core";
 import { rehypeGluePunctuation } from "@/components/md-nobreak";
+import { gapBlanksHandlers } from "@/components/md-gap-blanks";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: LhViewMessage["role"];
@@ -369,7 +370,12 @@ export const streamdownPlugins = {
 // partial tag and deletes the remaining source before math can tokenize.
 // Preserve that text (unfinished prose HTML may show literally); Streamdown's
 // separate sanitization/hardening and all other Markdown repairs stay enabled.
-export const streamdownRemend = { htmlTags: false };
+// Don't append emphasis closers for literal gaps ("茶 ___ 水"). A fresh
+// pair of bracketing handlers per remend invocation keeps their snapshot local.
+export const streamdownRemend = {
+  htmlTags: false,
+  get handlers() { return gapBlanksHandlers(); },
+};
 
 // Streamdown's block split can cut a display formula in two when `$$` also
 // appears in code; static mode parses the whole text and is unaffected.

@@ -132,7 +132,8 @@ export function Home({
 			void begin();
 			return;
 		}
-		void dictation.finish().then(() => begin());
+		// The recorder displays its error; do not start a session with a partial draft.
+		void dictation.finish().then(() => begin(), () => {});
 	};
 	const begin = async () => {
 		const submitted = topicRef.current;
