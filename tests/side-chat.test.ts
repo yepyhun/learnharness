@@ -575,19 +575,20 @@ describe("side lesson document", () => {
 // ── instructions ────────────────────────────────────────────────────────────
 
 describe("side instructions", () => {
-	it("compose the side base with the shared voice/accuracy/formatting appendix", () => {
+	it("compose the side base with the shared voice/accuracy appendix and side-only brevity", () => {
 		const prompt = composeSideChatInstructions();
 		assert.match(prompt, /## Side questions/);
 		assert.match(prompt, /OPEN question/);
 		assert.match(prompt, /## Voice/);
 		assert.match(prompt, /## Accuracy/);
-		assert.match(prompt, /## Formatting/);
-		assert.match(prompt, /1–2 short sentences/);
-		assert.match(prompt, /2–6 clear sentences/);
-		assert.match(prompt, /Inline LaTeX/);
+		assert.doesNotMatch(prompt, /## Formatting|documents, not chat messages/);
+		assert.match(prompt, /## Side-answer brevity/);
+		assert.match(prompt, /plain everyday language whenever a term or concept is unclear/);
+		assert.match(prompt, /unpack confusing terms plainly without piling on jargon or losing accuracy/);
+		assert.match(prompt, /`\$\.\.\.\$` for inline math, `\$\$\.\.\.\$\$` on its own lines for display math/);
 		assert.match(prompt, /Address the learner's actual confusion/);
 		assert.match(prompt, /explain the underlying concept or mechanism clearly without giving away the answer/);
-		assert.ok(prompt.indexOf("## Side-answer brevity") > prompt.indexOf("## Formatting"), "side-specific brevity wins over the shared appendix");
+		assert.ok(prompt.indexOf("## Side-answer brevity") > prompt.indexOf("## Accuracy"), "side-specific brevity follows the shared appendix");
 		assert.match(prompt, /Use the supplied context\. When images from this passage are attached, inspect them directly to answer visual questions\. When no image is attached, never guess visual details—state clearly that you only see the text\/caption and cannot inspect the image pixels\. Don't claim to have inspected files or images that weren't provided\./);
 		assert.doesNotMatch(prompt, /one to three|You have no tools/);
 		assert.doesNotMatch(prompt, /probe_done|plan_init/, "no teaching base or tool doctrine");
