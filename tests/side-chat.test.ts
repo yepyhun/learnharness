@@ -586,9 +586,13 @@ describe("side instructions", () => {
 		assert.match(prompt, /plain everyday language whenever a term or concept is unclear/);
 		assert.match(prompt, /drop the angle that missed/);
 		assert.match(prompt, /narrow side popover/);
-		assert.match(prompt, /without introducing unasked background or jargon/);
-		assert.match(prompt, /`\$\.\.\.\$` for inline math, `\$\$\.\.\.\$\$` on its own lines for display math/);
-		assert.match(prompt, /Address the learner's actual confusion/);
+		assert.match(prompt, /smallest useful answer/);
+		assert.match(prompt, /brief sentence for a quick word meaning, yes\/no, or factual lookup/);
+		assert.match(prompt, /short paragraph when an idea genuinely needs unpacking/);
+		assert.match(prompt, /without unasked background or extra jargon/);
+		assert.match(prompt, /Use `\$\.\.\.\$` for inline math, `\$\$\.\.\.\$\$` on its own lines for display math/);
+		assert.match(prompt, /grounded in the lesson and matching any style the learner asks for/);
+		assert.doesNotMatch(prompt, /never give a bare literal dictionary definition|usually one short paragraph|1–2 short sentences|2–6 clear sentences/);
 		assert.match(prompt, /explain the underlying concept or mechanism clearly without giving away the answer/);
 		assert.ok(prompt.indexOf("## Side-answer brevity") > prompt.indexOf("## Voice"), "side-specific brevity follows the shared appendix");
 		assert.match(prompt, /Use the supplied context\. When images from this passage are attached, inspect them directly to answer visual questions\. When no image is attached, never guess visual details—state clearly that you only see the text\/caption and cannot inspect the image pixels\. Don't claim to have inspected files or images that weren't provided\./);
