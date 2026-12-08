@@ -25,7 +25,7 @@ import {
 import { Streamdown } from "streamdown";
 
 import { transformMathDelimiters } from "@/src/core";
-import { streamdownBlocks, streamdownPlugins, streamdownRehypePlugins, streamdownRemend } from "./message";
+import { messageStreamdownPlugins, streamdownBlocks, streamdownRehypePlugins, streamdownRemend } from "./message";
 import { mdComponents } from "@/components/md-blocks";
 import { Shimmer } from "./shimmer";
 
@@ -210,7 +210,7 @@ export type ReasoningContentProps = ComponentProps<
 function ReasoningMarkdown({ children }: { children: string }) {
   const { isStreaming } = useReasoning();
   return (
-    <Streamdown components={mdComponents} plugins={streamdownPlugins} rehypePlugins={streamdownRehypePlugins} remend={streamdownRemend} parseMarkdownIntoBlocksFn={streamdownBlocks} mode={isStreaming ? "streaming" : "static"} parseIncompleteMarkdown={isStreaming}>
+    <Streamdown components={mdComponents} plugins={messageStreamdownPlugins} rehypePlugins={streamdownRehypePlugins} remend={streamdownRemend} parseMarkdownIntoBlocksFn={streamdownBlocks} mode={isStreaming ? "streaming" : "static"} parseIncompleteMarkdown={isStreaming}>
       {transformMathDelimiters(children)}
     </Streamdown>
   );

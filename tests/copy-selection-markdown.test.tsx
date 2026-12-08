@@ -539,4 +539,110 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 			"**cycle**, constitutive secretion and membrane traffic pass the $G_1/S$ checkpoint via COP",
 		);
 	});
+
+	it("produces byte-identical clean Markdown across H2-decorated hybrid ($H^+$-pump)., mhchem $\\ce{CO2}$, and $G_1/S$ KaTeX formulas", () => {
+		const md = "The ($H^+$-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$ checkpoint.";
+		const terms = [
+			{ text: "H+-pump", key: "h-plus-pump" },
+			{ text: "CO2", key: "co2" },
+			{ text: "G1/S", key: "g1-s" },
+		] as const;
+
+		const entry: InlineDecoratorEntry = {
+			qualifiedId: "glossary/terms",
+			pluginId: "glossary",
+			scopes: DEFAULT_INLINE_DECORATOR_SCOPES,
+			reportError: (error) => {
+				throw error instanceof Error ? error : new Error(String(error));
+			},
+			decorator: {
+				id: "terms",
+				match(text) {
+					const ranges: Array<{ start: number; end: number; key: string }> = [];
+					for (const term of terms) {
+						let from = 0;
+						while (from < text.length) {
+							const idx = text.indexOf(term.text, from);
+							if (idx === -1) break;
+							ranges.push({ start: idx, end: idx + term.text.length, key: term.key });
+							from = idx + term.text.length;
+						}
+					}
+					return ranges;
+				},
+			},
+		};
+
+		const plainDom = renderMessageDom(md);
+		let decoratedHtml = "";
+		const release = setActiveInlineDecoratorSource({
+			getDecorators: (scope) => (scope === "teaching:settled" ? [entry] : []),
+		});
+		try {
+			decoratedHtml = renderToStaticMarkup(
+				<MessageResponse mode="static" decorationScope="teaching:settled">
+					{md}
+				</MessageResponse>,
+			);
+		} finally {
+			release();
+		}
+		const decoratedDom = parseHTML(`<!doctype html><html><body><div id="mount">${decoratedHtml}</div></body></html>`);
+
+		// Verify all 3 KaTeX/hybrid decorator spans actually rendered with intact .katex children and 0 nested decorators
+		const spans = Array.from(decoratedDom.document.querySelectorAll("span.lh-plugin-inline-decorator"));
+		assert.deepEqual(
+			spans.map((span) => span.getAttribute("data-decorator-key")),
+			["h-plus-pump", "co2", "g1-s"],
+		);
+		assert.equal(decoratedDom.document.querySelectorAll(".katex span.lh-plugin-inline-decorator").length, 0);
+		assert.equal(
+			decoratedDom.document.querySelector('.lh-nobreak > .lh-plugin-inline-decorator[data-decorator-key="h-plus-pump"] > .katex[data-tex="H^+"]') !== null,
+			true,
+		);
+		assert.deepEqual(
+			spans.map((span) => span.querySelector(".katex")?.getAttribute("data-tex")),
+			["H^+", "\\ce{CO2}", "G_1/S"],
+		);
+
+		// 1. Full paragraph copy must be byte-identical to undecorated render with zero decorator/nobreak leakage
+		const plainP = plainDom.document.querySelector(".lh-prose p")!;
+		const decoratedP = decoratedDom.document.querySelector(".lh-prose p")!;
+		const plainFull = selectionToMarkdown(
+			createFakeRange(plainP, 0, plainP, plainP.childNodes.length),
+			plainDom.document,
+		);
+		const decoratedFullRange = createFakeRange(decoratedP, 0, decoratedP, decoratedP.childNodes.length);
+		const decoratedFull = selectionToMarkdown(decoratedFullRange, decoratedDom.document);
+		const decoratedCopy = dispatchCopy(decoratedDom.document, decoratedFullRange);
+
+		assert.equal(decoratedFull, plainFull);
+		assert.equal(decoratedCopy.intercepted, true);
+		assert.equal(decoratedCopy.prevented, true);
+		assert.equal(decoratedCopy.plainText, plainFull);
+		assert.equal(
+			decoratedCopy.plainText,
+			"The ($H^+$\\-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$ checkpoint.",
+		);
+		for (const forbidden of ["<span", "lh-plugin-inline-decorator", "data-plugin-decorator", "data-decorator-key", "lh-nobreak"]) {
+			assert.equal(decoratedCopy.plainText?.includes(forbidden), false, `unexpected markup leak: ${forbidden}`);
+		}
+
+		// 2. Partial cross-formula selection starting inside decorated $H^+$-pump and ending inside decorated $G_1/S$
+		const plainHPlus = plainP.querySelector('.katex[data-tex="H^+"]')!;
+		const plainG1S = plainP.querySelector('.katex[data-tex="G_1/S"]')!;
+		const plainPartial = selectionToMarkdown(
+			createFakeRange(plainHPlus, 0, plainG1S, plainG1S.childNodes.length),
+			plainDom.document,
+		);
+		const decHPlus = spans[0]!.querySelector(".katex")!;
+		const decG1S = spans[2]!.querySelector(".katex")!;
+		const decPartial = selectionToMarkdown(
+			createFakeRange(decHPlus, 0, decG1S, decG1S.childNodes.length),
+			decoratedDom.document,
+		);
+
+		assert.equal(decPartial, plainPartial);
+		assert.equal(decPartial, "$H^+$\\-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$");
+	});
 });
