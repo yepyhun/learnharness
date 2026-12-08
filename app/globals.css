@@ -222,6 +222,26 @@ body {
 	max-width: calc(var(--lh-transcript-max) + 1rem);
 }
 
+/* Keep the portaled stats panel centered above its trigger where it fits.
+   A browser without anchor positioning gets a viewport-centered panel
+   above the bottom stats row instead. The top inset and stretch cap let
+   even a tall panel scroll within the available space. */
+.lh-stats-detail {
+	--lh-stats-detail-width: min(18rem, calc(100vw - 1rem));
+	position: fixed;
+	top: 0.5rem;
+	bottom: 3rem;
+	bottom: anchor(top, 3rem);
+	left: calc((100vw - var(--lh-stats-detail-width)) / 2);
+	left: clamp(0.5rem, calc(anchor(center, 50vw) - var(--lh-stats-detail-width) / 2), calc(100vw - var(--lh-stats-detail-width) - 0.5rem));
+	width: var(--lh-stats-detail-width);
+	height: max-content;
+	margin-top: auto;
+	max-height: calc(100vh - 4rem);
+	max-height: stretch;
+	overflow-y: auto;
+}
+
 /* Session-name weight (owner, fix wave round 3): with the serif toggle
    OFF, --font-title resolves to the prose font — Source Sans 3 is loaded
    as a VARIABLE font, and without an explicit weight the titles render at
@@ -875,4 +895,36 @@ body {
 	background-color: var(--accent);
 	outline: 1px solid var(--border);
 	border-radius: 0.25rem;
+}
+
+/* Inline plugin prose decorators (components/md-inline-decorators.ts):
+   plain selectable spans with subtle underline affordance, explicit color/
+   underline transitions (never transition: all), keyboard-only focus ring,
+   and reduced-motion respect. */
+.lh-plugin-inline-decorator {
+	cursor: pointer;
+	text-decoration-line: underline;
+	text-decoration-style: dotted;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.2em;
+	text-decoration-color: color-mix(in oklab, currentColor 42%, transparent);
+	border-radius: 0.1875rem;
+	transition: color 120ms ease, text-decoration-color 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+	.lh-plugin-inline-decorator:hover {
+		text-decoration-color: var(--lh-accent, var(--primary));
+	}
+}
+
+.lh-plugin-inline-decorator:focus-visible {
+	box-shadow: 0 0 0 2px var(--ring);
+	text-decoration-color: var(--lh-accent, var(--primary));
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.lh-plugin-inline-decorator {
+		transition: none;
+	}
 }
