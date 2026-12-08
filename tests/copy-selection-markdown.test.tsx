@@ -9,6 +9,11 @@ import { parseHTML } from "linkedom";
 import { MessageResponse } from "../components/ai-elements/message.tsx";
 import CopySelectionAsMarkdown from "../components/copy-selection-as-markdown.tsx";
 import { handleCopyAsMarkdown, selectionToMarkdown } from "../components/copy-selection-markdown.ts";
+import {
+	DEFAULT_INLINE_DECORATOR_SCOPES,
+	setActiveInlineDecoratorSource,
+	type InlineDecoratorEntry,
+} from "../components/md-inline-decorators.ts";
 
 function renderMessageDom(markdown: string) {
 	const html = renderToStaticMarkup(<MessageResponse mode="static">{markdown}</MessageResponse>);
@@ -421,5 +426,117 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 		const res = dispatchCopy(document, createFakeRange(start, 0, mathHtml, 3));
 		assert.equal(res.intercepted, true);
 		assert.equal(res.plainText, "Energy $E = mc^2$ and\n\n$$\n\\int_0^1 x^2\\,dx\n$$");
+	});
+
+	it("produces byte-identical clean Markdown when selecting across inline plugin decorator spans, bold text, inline $G_1/S$ KaTeX, and multi-word terms", () => {
+		const md = "During the **cell cycle**, constitutive secretion and membrane traffic pass the $G_1/S$ checkpoint via COPII vesicles.";
+		const terms = [
+			{ text: "cell cycle", key: "cell-cycle" },
+			{ text: "constitutive secretion", key: "constitutive-secretion" },
+			{ text: "COPII", key: "copii" },
+		] as const;
+
+		const entry: InlineDecoratorEntry = {
+			qualifiedId: "glossary/terms",
+			pluginId: "glossary",
+			scopes: DEFAULT_INLINE_DECORATOR_SCOPES,
+			reportError: (error) => {
+				throw error instanceof Error ? error : new Error(String(error));
+			},
+			decorator: {
+				id: "terms",
+				match(text) {
+					const ranges: Array<{ start: number; end: number; key: string }> = [];
+					for (const term of terms) {
+						let from = 0;
+						while (from < text.length) {
+							const idx = text.indexOf(term.text, from);
+							if (idx === -1) break;
+							ranges.push({ start: idx, end: idx + term.text.length, key: term.key });
+							from = idx + term.text.length;
+						}
+					}
+					return ranges;
+				},
+			},
+		};
+
+		const plainDom = renderMessageDom(md);
+		let decoratedHtml = "";
+		const release = setActiveInlineDecoratorSource({
+			getDecorators: (scope) => (scope === "teaching:settled" ? [entry] : []),
+		});
+		try {
+			decoratedHtml = renderToStaticMarkup(
+				<MessageResponse mode="static" decorationScope="teaching:settled">
+					{md}
+				</MessageResponse>,
+			);
+		} finally {
+			release();
+		}
+		const decoratedDom = parseHTML(`<!doctype html><html><body><div id="mount">${decoratedHtml}</div></body></html>`);
+
+		// Verify real decorator spans actually rendered (non-vacuous proof) and KaTeX was skipped.
+		const spans = Array.from(decoratedDom.document.querySelectorAll("span.lh-plugin-inline-decorator"));
+		assert.equal(spans.length, 3);
+		assert.deepEqual(
+			spans.map((span) => ({
+				plugin: span.getAttribute("data-plugin-decorator"),
+				key: span.getAttribute("data-decorator-key"),
+				text: span.textContent,
+			})),
+			[
+				{ plugin: "glossary/terms", key: "cell-cycle", text: "cell cycle" },
+				{ plugin: "glossary/terms", key: "constitutive-secretion", text: "constitutive secretion" },
+				{ plugin: "glossary/terms", key: "copii", text: "COPII" },
+			],
+		);
+		assert.equal(decoratedDom.document.querySelectorAll(".katex span.lh-plugin-inline-decorator").length, 0);
+
+		// 1. Full paragraph selection across plain text, bold decorated span, multi-word decorated span, inline $G_1/S$ KaTeX, and acronym span.
+		const plainP = plainDom.document.querySelector(".lh-prose p")!;
+		const decoratedP = decoratedDom.document.querySelector(".lh-prose p")!;
+		const plainFull = selectionToMarkdown(
+			createFakeRange(plainP, 0, plainP, plainP.childNodes.length),
+			plainDom.document,
+		);
+		const decoratedFullRange = createFakeRange(decoratedP, 0, decoratedP, decoratedP.childNodes.length);
+		const decoratedFull = selectionToMarkdown(decoratedFullRange, decoratedDom.document);
+		const decoratedCopy = dispatchCopy(decoratedDom.document, decoratedFullRange);
+
+		assert.equal(decoratedFull, plainFull);
+		assert.equal(decoratedCopy.intercepted, true);
+		assert.equal(decoratedCopy.prevented, true);
+		assert.equal(decoratedCopy.plainText, md);
+		for (const forbidden of ["<span", "lh-plugin-inline-decorator", "data-plugin-decorator", "data-decorator-key"]) {
+			assert.equal(decoratedCopy.plainText?.includes(forbidden), false, `unexpected markup leak: ${forbidden}`);
+		}
+
+		// 2. Partial cross-span selection starting mid-span inside bold decorated term and ending mid-span inside trailing acronym span.
+		const plainBoldText = plainP.querySelector("strong")!.firstChild as Text;
+		const plainTailText = plainP.lastChild as Text;
+		const plainPartial = selectionToMarkdown(
+			createFakeRange(
+				plainBoldText,
+				"cell ".length,
+				plainTailText,
+				plainTailText.data.indexOf("COPII") + 3,
+			),
+			plainDom.document,
+		);
+
+		const decoratedBoldSpanText = spans[0]!.firstChild as Text;
+		const decoratedCopiiSpanText = spans[2]!.firstChild as Text;
+		const decoratedPartial = selectionToMarkdown(
+			createFakeRange(decoratedBoldSpanText, "cell ".length, decoratedCopiiSpanText, 3),
+			decoratedDom.document,
+		);
+
+		assert.equal(decoratedPartial, plainPartial);
+		assert.equal(
+			decoratedPartial,
+			"**cycle**, constitutive secretion and membrane traffic pass the $G_1/S$ checkpoint via COP",
+		);
 	});
 });
