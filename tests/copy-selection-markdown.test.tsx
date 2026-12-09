@@ -622,7 +622,7 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 		assert.equal(decoratedCopy.plainText, plainFull);
 		assert.equal(
 			decoratedCopy.plainText,
-			"The ($H^+$\\-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$ checkpoint.",
+			"The ($H^+$-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$ checkpoint.",
 		);
 		for (const forbidden of ["<span", "lh-plugin-inline-decorator", "data-plugin-decorator", "data-decorator-key", "lh-nobreak"]) {
 			assert.equal(decoratedCopy.plainText?.includes(forbidden), false, `unexpected markup leak: ${forbidden}`);
@@ -643,6 +643,74 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 		);
 
 		assert.equal(decPartial, plainPartial);
-		assert.equal(decPartial, "$H^+$\\-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$");
+		assert.equal(decPartial, "$H^+$-pump). transports ions while $\\ce{CO2}$ crosses the $G_1/S$");
+	});
+
+	it("keeps mid-line tokens unescaped without doubling spaces while preserving line-start markdown escapes", () => {
+		const inlineMath = (tex: string, visible: string) =>
+			`<span class="katex" data-tex="${tex}"><span class="katex-html">${visible}</span></span>`;
+
+		const cases: Array<{ name: string; html: string; expected: string }> = [
+			{
+				name: "mid-line hyphen after inline math with trailing prose",
+				html: `<p>The (${inlineMath("H^+", "H+")}-pump). transports</p>`,
+				expected: "The ($H^+$-pump). transports",
+			},
+			{
+				name: "beta-oxidation hyphen after inline math",
+				html: `<p>${inlineMath("\\beta", "β")}-oxidation</p>`,
+				expected: "$\\beta$-oxidation",
+			},
+			{
+				name: "mid-line hyphen-space between two inline formulas (no doubled space)",
+				html: `<p>${inlineMath("a", "a")}- ${inlineMath("b", "b")}</p>`,
+				expected: "$a$- $b$",
+			},
+			{
+				name: "mid-line equals after inline math",
+				html: `<p>${inlineMath("x", "x")}= 5</p>`,
+				expected: "$x$= 5",
+			},
+			{
+				name: "mid-line greater-than after inline math",
+				html: `<p>${inlineMath("x", "x")}>0</p>`,
+				expected: "$x$>0",
+			},
+			{
+				name: "mid-line hyphen after strong inline element",
+				html: `<p><strong>ATP</strong>-dependent</p>`,
+				expected: "**ATP**-dependent",
+			},
+			{
+				name: "inline code starting with hyphen stays verbatim inside backticks",
+				html: `<p><code>-code</code></p>`,
+				expected: "`-code`",
+			},
+			{
+				name: "true line-start hyphen list item stays escaped",
+				html: `<p>- item</p>`,
+				expected: "\\- item",
+			},
+			{
+				name: "hyphen immediately after br line break stays escaped",
+				html: `<p>foo<br>- bar</p>`,
+				expected: "foo\n\\- bar",
+			},
+			{
+				name: "hyphen preceded only by empty inline span stays escaped",
+				html: `<p><span></span>- item</p>`,
+				expected: "\\- item",
+			},
+		];
+
+		for (const tc of cases) {
+			const dom = parseHTML(`<div class="lh-prose">${tc.html}</div>`);
+			const p = dom.document.querySelector("p")!;
+			const actual = selectionToMarkdown(
+				createFakeRange(p, 0, p, p.childNodes.length),
+				dom.document,
+			);
+			assert.equal(actual, tc.expected, `${tc.name}: unexpected markdown output`);
+		}
 	});
 });

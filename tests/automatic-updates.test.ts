@@ -14,10 +14,11 @@ const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url))
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
 
-function fixture({ packaged = true, updaterMissing = false, platform = "darwin", home = "/fixture/home" } = {}) {
+function fixture({ packaged = true, updaterMissing = false, platform = "darwin", home = "/fixture/home", version }: { packaged?: boolean; updaterMissing?: boolean; platform?: string; home?: string; version?: string } = {}) {
 	let settings: string | Error = JSON.stringify({ version: 1, general: { autoUpdate: true } });
 	const settingsReads: string[] = [];
 	const order: string[] = [];
+	let updaterRequires = 0;
 	const intervals: { callback: () => void; delay: number }[] = [];
 	const handles = new Map<string, (event: unknown) => unknown>();
 	const listeners = new Map<string, (event: unknown) => void>();
@@ -81,6 +82,7 @@ function fixture({ packaged = true, updaterMissing = false, platform = "darwin",
 		requestSingleInstanceLock: () => false,
 		quit() {},
 		whenReady: async () => {},
+		...(version !== undefined ? { getVersion: () => version } : {}),
 	});
 	const electron = {
 		app, BrowserWindow: FakeWindow,
@@ -96,6 +98,7 @@ function fixture({ packaged = true, updaterMissing = false, platform = "darwin",
 			// updater shell fixture entirely offline and already ready.
 			if (id === "./dev-server-readiness.cjs") return { waitForDevServer: async () => {} };
 			if (id === "electron-updater") {
+				updaterRequires++;
 				if (updaterMissing) throw new Error("missing updater");
 				return { autoUpdater: updater };
 			}
@@ -118,6 +121,7 @@ function fixture({ packaged = true, updaterMissing = false, platform = "darwin",
 	const run = (code: string) => runInContext(code, context);
 	return {
 		run, updater, windows, intervals, handles, listeners, settingsReads, order, app,
+		updaterRequires: () => updaterRequires,
 		setSettings: (value: unknown) => { settings = JSON.stringify(value); },
 		setSettingsFailure: (value: string | Error) => { settings = value; },
 		setEnumerationFailure: (value: boolean) => { enumerationFails = value; },
@@ -356,6 +360,50 @@ describe("LH_UPDATE_FEED override gate", () => {
 		const f = fixture();
 		f.run("setupAutoUpdater()");
 		assert.deepEqual(f.updater.feeds, []);
+	});
+});
+
+describe("fork build (+win.N) updater lockout", () => {
+	it("disables packaged +win.N builds before requiring electron-updater when LH_UPDATE_FEED is absent", async () => {
+		const f = fixture({ packaged: true, platform: "win32", version: "0.8.0+win.15" });
+		await f.run("main()");
+		assert.equal(f.updaterRequires(), 0, "electron-updater must not be loaded for fork builds without a valid feed");
+		assert.equal(f.updater.checks, 0, "startup must run zero upstream checks");
+		assert.deepEqual(f.state(), { status: "disabled", version: null, revision: 1 });
+
+		// 24h interval, menu action, and trusted lh:update:check IPC all run zero checks
+		for (const interval of f.intervals) interval.callback();
+		f.menuCheck();
+		const win = f.windows[0] ?? f.window();
+		await f.handles.get("lh:update:check")!({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+		await f.check(false);
+		await f.check(true);
+		assert.equal(f.updater.checks, 0);
+		assert.equal(f.updaterRequires(), 0);
+		assert.deepEqual(f.state(), { status: "disabled", version: null, revision: 1 });
+	});
+
+	it("fails closed to disabled on packaged +win.N builds when LH_UPDATE_FEED is rejected", async () => {
+		for (const badFeed of ["http://evil.example/", "https://user:pass@localhost/", "file:///tmp/feed", "not-a-url"]) {
+			const f = fixture({ packaged: true, platform: "win32", version: "0.8.0+win.15" });
+			f.run(`process.env.LH_UPDATE_FEED = ${JSON.stringify(badFeed)}`);
+			f.run("setupAutoUpdater()");
+			await f.check(false);
+			await f.check(true);
+			assert.equal(f.updaterRequires(), 0, `rejected feed ${badFeed} must not load electron-updater`);
+			assert.equal(f.updater.checks, 0, `rejected feed ${badFeed} must run zero checks`);
+			assert.deepEqual(f.state(), { status: "disabled", version: null, revision: 1 }, badFeed);
+		}
+	});
+
+	it("permits packaged +win.N update drill only with a valid LH_UPDATE_FEED", async () => {
+		const f = fixture({ packaged: true, platform: "win32", version: "0.8.0+win.15" });
+		f.run('process.env.LH_UPDATE_FEED = "http://127.0.0.1:8787/"');
+		f.run("setupAutoUpdater()");
+		assert.equal(f.updaterRequires(), 1);
+		assert.deepEqual(JSON.parse(JSON.stringify(f.updater.feeds)), [{ provider: "generic", url: "http://127.0.0.1:8787/" }]);
+		await f.check(true);
+		assert.equal(f.updater.checks, 1);
 	});
 });
 

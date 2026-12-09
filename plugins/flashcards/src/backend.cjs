@@ -22,7 +22,7 @@ const activeBatch = (s) => s.batches.findLast(b => ['running', 'cancelling'].inc
 const memberships = (s, id) => s.decks.filter(d => d.propositionIds.includes(id)).map(d => d.id);
 const isLocal = p => p.origin === 'file' || p.origin === 'manual';
 const reviewConfiguration = s => fingerprint({ retention: s.retention, learningSteps: s.learningSteps, relearningSteps: s.relearningSteps, dayStart: s.dayStart, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
-const DEFAULT_THINKING_ORDER = ['medium', 'low', 'high', 'minimal', 'xhigh', 'max'];
+const DEFAULT_THINKING_ORDER = ['medium', 'high', 'low', 'minimal', 'xhigh', 'max'];
 const HIGH_THINKING_LEVELS = new Set(['high', 'xhigh', 'max']);
 const effectiveThinkingLevel = (model, entry) => model?.thinkingLevel
   ?? DEFAULT_THINKING_ORDER.find(level => entry?.supportedLevels?.includes(level))

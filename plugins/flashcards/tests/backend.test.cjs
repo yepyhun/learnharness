@@ -1313,6 +1313,13 @@ test('worker options.timeoutMs scales to 240000 for high/xhigh/max thinking leve
     supportedLevels: ['off', 'high', 'max'],
     contextWindow: 100000,
     maxTokens: 8192,
+  }, {
+    provider: 'mock',
+    id: 'low-or-high',
+    name: 'Mock low or high',
+    supportedLevels: ['off', 'low', 'high', 'max'],
+    contextWindow: 100000,
+    maxTokens: 8192,
   });
 
   let fileCounter = 0;
@@ -1355,6 +1362,10 @@ test('worker options.timeoutMs scales to 240000 for high/xhigh/max thinking leve
   // Explicit 'off' override on the same high-default model drops back to 120000
   await h.call('save-settings', { thinkingOverride: 'off' });
   await runGraphAndFile(120000, 'high-default-off');
+
+  // Unset thinkingLevel on a model without medium (supportedLevels: ['off', 'low', 'high', 'max']) prefers high over low -> 240000
+  await h.call('save-settings', { modelOverride: { provider: 'mock', id: 'low-or-high' }, thinkingOverride: null });
+  await runGraphAndFile(240000, 'low-or-high-unset');
 });
 
 test('customInstructions validate, normalize, inject into graph/file/retry prompts, invalidate stale preflights, preserve active reviews, omit from review logs, and keep legacy stores untouched', async t => {

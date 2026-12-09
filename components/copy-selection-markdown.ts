@@ -151,6 +151,99 @@ function preservePreWrapNewlines(root: Element, doc: Document): void {
 	}
 }
 
+const LINE_START_TRIGGER_RE = /^(?:-|\+ |=+|#{1,6} |~~~|>|\d+\. )/;
+const MIDLINE_SKIP_SELECTOR = `pre, code, .katex, .katex-display, [data-testid="md-math"], ${CODE_WRAPPER_SELECTOR}`;
+const BLOCK_TAG_NAMES = new Set([
+	"ADDRESS", "ARTICLE", "ASIDE", "AUDIO", "BLOCKQUOTE", "CANVAS", "DD", "DIV", "DL", "DT",
+	"FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+	"HEADER", "HGROUP", "HR", "LI", "MAIN", "NAV", "NOSCRIPT", "OL", "OUTPUT", "P", "PRE",
+	"SECTION", "TABLE", "TBODY", "TD", "TFOOT", "TH", "THEAD", "TR", "UL", "VIDEO",
+]);
+
+const INLINE_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
+	[/\\/g, "\\\\"],
+	[/\*/g, "\\*"],
+	[/`/g, "\\`"],
+	[/\[/g, "\\["],
+	[/\]/g, "\\]"],
+	[/_/g, "\\_"],
+];
+
+const LINE_START_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
+	[/\\/g, "\\\\"],
+	[/\*/g, "\\*"],
+	[/^-(?=\s|$|-)/g, "\\-"],
+	[/^\+ /g, "\\+ "],
+	[/^(=+)/g, "\\$1"],
+	[/^(#{1,6}) /g, "\\$1 "],
+	[/`/g, "\\`"],
+	[/^~~~/g, "\\~~~"],
+	[/\[/g, "\\["],
+	[/\]/g, "\\]"],
+	[/^>/g, "\\>"],
+	[/_/g, "\\_"],
+	[/^(\d+)\. /g, "$1\\. "],
+];
+
+function escapeInlineMarkdown(text: string): string {
+	return INLINE_MARKDOWN_ESCAPES.reduce((acc, [pattern, replacement]) => acc.replace(pattern, replacement), text);
+}
+
+function escapeLineStartMarkdown(text: string): string {
+	return LINE_START_MARKDOWN_ESCAPES.reduce((acc, [pattern, replacement]) => acc.replace(pattern, replacement), text);
+}
+
+function markMidLineTextNodes(root: Element, doc: Document): void {
+	const walk = (node: Node, state: { hasLineContent: boolean }) => {
+		for (const child of Array.from(node.childNodes)) {
+			if (child.nodeType === 3) {
+				const textNode = child as Text;
+				const text = textNode.data;
+				if (state.hasLineContent && LINE_START_TRIGGER_RE.test(text)) {
+					const marker = doc.createElement("span");
+					marker.setAttribute("data-lh-midline", "1");
+					marker.textContent = text;
+					child.parentNode?.replaceChild(marker, child);
+				}
+				if (text.trim().length > 0) {
+					state.hasLineContent = true;
+				}
+				continue;
+			}
+			if (child.nodeType !== 1) continue;
+			const el = child as Element;
+			const tag = el.nodeName;
+			if (tag === "BR") {
+				state.hasLineContent = false;
+				continue;
+			}
+			if (el.matches?.(MIDLINE_SKIP_SELECTOR)) {
+				if (tag === "CODE" && !el.closest("pre")) {
+					if ((el.textContent ?? "").length > 0) state.hasLineContent = true;
+				} else if (isInlineMathNode(el)) {
+					if (extractTex(el) || (el.textContent ?? "").trim().length > 0) state.hasLineContent = true;
+				} else if (isDisplayMathNode(el) && el.closest("td, th")) {
+					if (extractTex(el)) state.hasLineContent = true;
+				} else {
+					state.hasLineContent = false;
+				}
+				continue;
+			}
+			if (tag === "IMG") {
+				state.hasLineContent = true;
+				continue;
+			}
+			if (BLOCK_TAG_NAMES.has(tag)) {
+				walk(el, { hasLineContent: false });
+				state.hasLineContent = false;
+			} else {
+				walk(el, state);
+			}
+		}
+	};
+	walk(root, { hasLineContent: false });
+}
+
 function isOutermostCodeWrapper(el: Element): boolean {
 	if (el.matches(CODE_WRAPPER_SELECTOR)) {
 		return !el.parentElement?.closest(CODE_WRAPPER_SELECTOR);
@@ -169,6 +262,17 @@ function createMarkdownTurndownService(): TurndownService {
 		emDelimiter: "*",
 		strongDelimiter: "**",
 		linkStyle: "inlined",
+	});
+
+	service.escape = escapeLineStartMarkdown;
+
+	service.addRule("midLineText", {
+		filter: (node) => node.nodeName === "SPAN" && node.getAttribute?.("data-lh-midline") === "1",
+		replacement: (_content, node) => {
+			const raw = node.textContent ?? "";
+			const ws = (node as unknown as { flankingWhitespace?: { leading?: string; trailing?: string } }).flankingWhitespace;
+			return escapeInlineMarkdown(ws?.leading || ws?.trailing ? raw.trim() : raw);
+		},
 	});
 
 	service.addRule("lineBreak", {
@@ -322,6 +426,7 @@ export function selectionToMarkdown(range: Range, doc: Document): string | null 
 
 	stripUiChrome(root);
 	preservePreWrapNewlines(root, doc);
+	markMidLineTextNodes(root, doc);
 
 	const markdown = sharedTurndownService.turndown(root as HTMLElement).trim();
 	return markdown.length > 0 ? markdown : null;

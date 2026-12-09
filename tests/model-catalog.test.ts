@@ -315,11 +315,11 @@ describe("pi thinking truth (pinned against pi-ai upgrades)", () => {
 		assert.throws(() => piEngineForSpec({ provider: "openrouter", id: "nope/nope", thinkingLevel: "low" }), /catalog has no model/);
 	});
 
-	it("UNSET levels resolve from the baked DEFAULT_THINKING_ORDER (owner, 2026-09-22)", () => {
-		assert.deepEqual([...DEFAULT_THINKING_ORDER], ["medium", "low", "high", "minimal", "xhigh", "max"]);
-		// glm supports low|high|max → first supported in the order is "low"
+	it("UNSET levels resolve from the baked DEFAULT_THINKING_ORDER (high before low on win-build)", () => {
+		assert.deepEqual([...DEFAULT_THINKING_ORDER], ["medium", "high", "low", "minimal", "xhigh", "max"]);
+		// glm supports low|high|max → first supported in the order is "high"
 		const glm = piEngineForSpec({ provider: "openrouter", id: "z-ai/glm-5.3-flash" });
-		assert.equal(glm.level, "low");
+		assert.equal(glm.level, "high");
 		// explicit levels never consult the order — pi clamps nearest
 		assert.equal(piEngineForSpec({ provider: "openrouter", id: "z-ai/glm-5.3-flash", thinkingLevel: "max" }).level, "max");
 		// a non-reasoning model reports exactly ["off"] → the order lands there

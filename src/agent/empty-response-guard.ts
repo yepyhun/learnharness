@@ -19,17 +19,26 @@ export const EMPTY_THINKING_RETRY_NUDGE =
 export const EMPTY_THINKING_TWICE_ERROR =
 	"The model produced internal reasoning without a visible reply twice. Retry to try again.";
 
-export function isThinkingOnlyEmptyStop(message: AssistantMessage): boolean {
+export const EMPTY_RESPONSE_RETRY_NUDGE =
+	"Your previous response was empty. Now write your visible response (or call the appropriate tool) directly for the learner.";
+
+export const EMPTY_RESPONSE_TWICE_ERROR =
+	"The model produced an empty response twice. Retry to try again.";
+
+export function isEmptyStop(message: AssistantMessage): boolean {
 	if (message.stopReason !== "stop") return false;
-	const hasThinking = message.content.some(
-		(block) => block.type === "thinking" && block.thinking.trim().length > 0,
-	);
-	if (!hasThinking) return false;
 	const hasVisibleText = message.content.some(
 		(block) => block.type === "text" && block.text.trim().length > 0,
 	);
 	const hasToolCall = message.content.some((block) => block.type === "toolCall");
 	return !hasVisibleText && !hasToolCall;
+}
+
+export function isThinkingOnlyEmptyStop(message: AssistantMessage): boolean {
+	if (!isEmptyStop(message)) return false;
+	return message.content.some(
+		(block) => block.type === "thinking" && block.thinking.trim().length > 0,
+	);
 }
 
 /**
@@ -111,12 +120,15 @@ function makeFallbackErrorMessage(
 }
 
 function buildRetryContext(context: StreamContext, attempt1: AssistantMessage): StreamContext {
+	const nudge = isThinkingOnlyEmptyStop(attempt1)
+		? EMPTY_THINKING_RETRY_NUDGE
+		: EMPTY_RESPONSE_RETRY_NUDGE;
 	return {
 		...context,
 		messages: [
 			...context.messages,
 			attempt1,
-			{ role: "user", content: EMPTY_THINKING_RETRY_NUDGE, timestamp: Date.now() },
+			{ role: "user", content: nudge, timestamp: Date.now() },
 		],
 	};
 }
@@ -209,7 +221,7 @@ export function guardThinkingOnlyEmptyStream(
 				}
 
 				const msg1 = attempt1Done.message;
-				if (!isThinkingOnlyEmptyStop(msg1) || guardOptions?.shouldBypass?.() === true) {
+				if (!isEmptyStop(msg1) || guardOptions?.shouldBypass?.() === true) {
 					if (attempt1Done.resultOnly) {
 						output.end(msg1);
 					} else {
@@ -301,16 +313,19 @@ export function guardThinkingOnlyEmptyStream(
 
 				const msg2 = attempt2Terminal.message;
 
-				// Case C: Attempt 2 ALSO returned thinking-only empty stop
-				if (isThinkingOnlyEmptyStop(msg2)) {
+				// Case C: Attempt 2 ALSO returned an empty stop
+				if (isEmptyStop(msg2)) {
 					retireWorkerContinuation(signal);
 					if (usageWasAdmitted(msg1.usage) && usageWasAdmitted(msg2.usage)) {
 						mergeUsageInPlace(msg2.usage, msg1.usage);
 					}
+					const errorMessage = isThinkingOnlyEmptyStop(msg1) && isThinkingOnlyEmptyStop(msg2)
+						? EMPTY_THINKING_TWICE_ERROR
+						: EMPTY_RESPONSE_TWICE_ERROR;
 					output.push({
 						type: "error",
 						reason: "error",
-						error: { ...msg2, stopReason: "error", errorMessage: EMPTY_THINKING_TWICE_ERROR },
+						error: { ...msg2, stopReason: "error", errorMessage },
 					});
 					return;
 				}

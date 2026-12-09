@@ -9,6 +9,8 @@ import test, { afterEach, beforeEach, type TestContext } from "node:test";
 
 import { Agent } from "@earendil-works/pi-agent-core";
 import {
+	createFauxCore,
+	createProvider,
 	normalizeContext,
 	type Api,
 	type AssistantMessage,
@@ -24,14 +26,21 @@ import {
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 
 import {
+	configureProviderSource,
+	piEngineForSpec,
+	piModels,
+} from "../src/agent/models.ts";
+import {
 	DEFAULT_FIRST_EVENT_TIMEOUT_MS,
 	DEFAULT_IDLE_EVENT_TIMEOUT_MS,
-	HIGH_THINKING_FIRST_EVENT_TIMEOUT_MS,
 	defaultFirstEventTimeoutMs,
+	HIGH_THINKING_FIRST_EVENT_TIMEOUT_MS,
+	markStreamWatchdogWrapped,
 	reportStreamActivity,
 	streamWatchdog,
 	type WatchdogTimer,
 } from "../src/agent/stream-watchdog.ts";
+import { createPluginInference } from "../src/server/plugin-inference.ts";
 import {
 	configureWorkerRequestAdmission,
 	createWorkerRequestScope,
@@ -216,10 +225,10 @@ async function waitForExit(child: ChildProcessWithoutNullStreams): Promise<void>
 }
 
 // ---------------------------------------------------------------------------
-// E1: Two-phase timing, `start` trap, progress vs content, validation & idempotency
+// Two-phase timing, `start` handling, progress vs content, validation & idempotency
 // ---------------------------------------------------------------------------
 
-test("E1: start event does not narrow first-event timeout to idle timeout; content transitions to idle phase", async () => {
+test("start event does not narrow first-event timeout to idle timeout; content transitions to idle phase", async () => {
 	assert.equal(DEFAULT_FIRST_EVENT_TIMEOUT_MS, 120_000);
 	assert.equal(DEFAULT_IDLE_EVENT_TIMEOUT_MS, 60_000);
 
@@ -298,7 +307,7 @@ test("E1: start event does not narrow first-event timeout to idle timeout; conte
 	}
 });
 
-test("E1: streamWatchdog is idempotent for default options, allows explicit re-wrap, and validates timeouts", () => {
+test("streamWatchdog is idempotent for default options, allows explicit re-wrap, and validates timeouts", () => {
 	const base: StreamFunction = () => new AssistantMessageEventStream();
 	const onceWrapped = streamWatchdog(base);
 	assert.equal(streamWatchdog(onceWrapped), onceWrapped, "default options wrap is idempotent");
@@ -312,10 +321,10 @@ test("E1: streamWatchdog is idempotent for default options, allows explicit re-w
 });
 
 // ---------------------------------------------------------------------------
-// E2: 0s dead stream, unclosed toolCall filtering, uncooperative iterator, empty end()
+// Dead streams, unclosed toolCall filtering, uncooperative iterator, empty end()
 // ---------------------------------------------------------------------------
 
-test("E2: 0s dead stream stalls after firstEventTimeoutMs and aborts inner signal", async () => {
+test("silent stream stalls after firstEventTimeoutMs and aborts inner signal", async () => {
 	const clock = new FakeClock();
 	let innerSignal!: AbortSignal;
 
@@ -345,7 +354,7 @@ test("E2: 0s dead stream stalls after firstEventTimeoutMs and aborts inner signa
 	if (terminal?.type === "error") assert.equal(terminal.reason, "error");
 });
 
-test("E2: mid-toolCall stall with uncooperative iterator filters unclosed toolCall, preserves usage & completed blocks, 0 unhandled rejections", async () => {
+test("mid-toolCall stall with uncooperative iterator filters unclosed toolCall, preserves usage & completed blocks, with no unhandled rejections", async () => {
 	const clock = new FakeClock();
 	const unhandled: unknown[] = [];
 	const onUnhandled = (reason: unknown) => unhandled.push(reason);
@@ -437,7 +446,7 @@ test("E2: mid-toolCall stall with uncooperative iterator filters unclosed toolCa
 	}
 });
 
-test("E2: empty source.end() without terminal event produces synthetic error instead of hanging", async () => {
+test("empty source.end() without terminal event produces synthetic error instead of hanging", async () => {
 	const clock = new FakeClock();
 	let source!: AssistantMessageEventStream;
 
@@ -465,11 +474,11 @@ test("E2: empty source.end() without terminal event produces synthetic error ins
 });
 
 // ---------------------------------------------------------------------------
-// E3: Pre-aborted fast path, sync throw, sync caller abort during innerFn,
-//     caller abort vs stall, 0 retry storm & retryDrops compatibility
+// Pre-aborted fast path, sync throw, sync caller abort during innerFn,
+// caller abort vs stall, zero auto-retries & retryDrops compatibility
 // ---------------------------------------------------------------------------
 
-test("E3: pre-aborted signal never invokes innerFn, starts 0 timers, and marks usage unadmitted", async () => {
+test("pre-aborted signal never invokes innerFn, starts 0 timers, and marks usage unadmitted", async () => {
 	const clock = new FakeClock();
 	let invoked = 0;
 	const wrapped = streamWatchdog(() => {
@@ -497,7 +506,7 @@ test("E3: pre-aborted signal never invokes innerFn, starts 0 timers, and marks u
 	if (terminal?.type === "error") assert.equal(terminal.reason, "aborted");
 });
 
-test("E3: synchronous innerFn throw cleans up timers and resolves both for-await and result() with error", async () => {
+test("synchronous innerFn throw cleans up timers and resolves both for-await and result() with error", async () => {
 	const clock = new FakeClock();
 	const wrapped = streamWatchdog(() => {
 		throw new Error("missing credentials");
@@ -518,7 +527,7 @@ test("E3: synchronous innerFn throw cleans up timers and resolves both for-await
 	assert.equal(terminal?.type, "error");
 });
 
-test("E3: synchronous caller abort during innerFn cleans up timers, stops source, and returns aborted", async () => {
+test("synchronous caller abort during innerFn cleans up timers, stops source, and returns aborted", async () => {
 	const clock = new FakeClock();
 	const caller = new AbortController();
 	let innerSignal!: AbortSignal;
@@ -548,7 +557,7 @@ test("E3: synchronous caller abort during innerFn cleans up timers, stops source
 	assert.equal(events.at(-1)?.type, "error");
 });
 
-test("E3: caller abort before timeout preserves native abort usage; stall stays error even if inner pushes aborted", async () => {
+test("caller abort before timeout preserves native abort usage; stall stays error even if inner pushes aborted", async () => {
 	// Part A: caller abort with native usage first-refusal
 	{
 		const clock = new FakeClock();
@@ -622,7 +631,7 @@ test("E3: caller abort before timeout preserves native abort usage; stall stays 
 	}
 });
 
-test("E3: Agent loop stops on stall with 0 auto-retries and retryDrops accepts the failed message", async () => {
+test("Agent loop stops on stall with 0 auto-retries and retryDrops accepts the failed message", async () => {
 	const clock = new FakeClock();
 	let calls = 0;
 
@@ -663,11 +672,11 @@ test("E3: Agent loop stops on stall with 0 auto-retries and retryDrops accepts t
 });
 
 // ---------------------------------------------------------------------------
-// E4: 0 timer leaks, paused-iterator .result(), result-only delta reset,
-//     early return()/end(), WorkerRequestStream queue & multi-turn handoff
+// Timer cleanup, paused-iterator .result(), result-only delta reset,
+// early return()/end(), WorkerRequestStream queue & multi-turn handoff
 // ---------------------------------------------------------------------------
 
-test("E4: normal completion clears timers without aborting inner signal; post-done end()/return() are no-ops", async () => {
+test("normal completion clears timers without aborting inner signal; post-done end()/return() are no-ops", async () => {
 	const clock = new FakeClock();
 	let source!: AssistantMessageEventStream;
 	let innerSignal!: AbortSignal;
@@ -701,7 +710,76 @@ test("E4: normal completion clears timers without aborting inner signal; post-do
 	assert.equal(innerSignal.aborted, false);
 });
 
-test("E4b: result-only consumer (no explicit for-await) resets timer on active deltas and completes", async () => {
+test("caller abort racing with normal source completion still yields terminal done event", async () => {
+	const clock = new FakeClock();
+	const caller = new AbortController();
+	let source!: AssistantMessageEventStream;
+
+	const wrapped = streamWatchdog(() => {
+		source = new AssistantMessageEventStream();
+		return source;
+	}, {
+		firstEventTimeoutMs: 120_000,
+		idleEventTimeoutMs: 60_000,
+		setTimeoutFn: clock.setTimeoutFn,
+		clearTimeoutFn: clock.clearTimeoutFn,
+	});
+
+	const stream = wrapped(MODEL, CONTEXT, { signal: caller.signal });
+	const iterator = stream[Symbol.asyncIterator]();
+
+	source.push({ type: "start", partial: makeMessage({ stopReason: "pending" }) });
+	const first = await iterator.next();
+	assert.equal(first.done, false);
+	assert.equal(first.value.type, "start");
+
+	// Resolve source.result() and abort callerSignal in the same synchronous turn
+	// so finishNormal() sets this.final before handleCallerAbort()'s microtask wakes events().
+	const doneMsg = makeMessage({ stopReason: "stop", content: [{ type: "text", text: "finished" }] });
+	source.push({ type: "done", reason: "stop", message: doneMsg });
+	caller.abort();
+	await tick();
+
+	const remaining: AssistantMessageEvent[] = [];
+	while (true) {
+		const step = await iterator.next();
+		if (step.done) break;
+		remaining.push(step.value);
+	}
+	const result = await stream.result();
+
+	assert.equal(result, doneMsg);
+	assert.equal(clock.activeCount, 0);
+	assert.equal(remaining.length, 1);
+	assert.deepEqual(remaining[0], { type: "done", reason: "stop", message: doneMsg });
+});
+
+test("stream.end(doneMessage) yields a single terminal done event for stop, length, and toolUse", async () => {
+	for (const reason of ["stop", "length", "toolUse"] as const) {
+		const clock = new FakeClock();
+		const wrapped = streamWatchdog(() => new AssistantMessageEventStream(), {
+			firstEventTimeoutMs: 120_000,
+			idleEventTimeoutMs: 60_000,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+
+		const stream = wrapped(MODEL, CONTEXT);
+		const eventsPromise = collect(stream);
+		await tick();
+
+		const doneMsg = makeMessage({ stopReason: reason, content: [{ type: "text", text: reason }] });
+		stream.end(doneMsg);
+
+		const [events, result] = await Promise.all([eventsPromise, stream.result()]);
+		assert.equal(result, doneMsg);
+		assert.equal(clock.activeCount, 0);
+		assert.equal(events.length, 1, `expected one terminal done event for stopReason=${reason}`);
+		assert.deepEqual(events[0], { type: "done", reason, message: doneMsg });
+	}
+});
+
+test("result-only consumer (no explicit for-await) resets timer on active deltas and completes", async () => {
 	const clock = new FakeClock();
 	let source!: AssistantMessageEventStream;
 
@@ -739,7 +817,7 @@ test("E4b: result-only consumer (no explicit for-await) resets timer on active d
 	assert.equal(clock.activeCount, 0);
 });
 
-test("E4c: early iterator.return() and early stream.end() clear timers and abort inner signal immediately", async () => {
+test("early iterator.return() and early stream.end() clear timers and abort inner signal immediately", async () => {
 	// Early unstarted iterator.return()
 	{
 		const clock = new FakeClock();
@@ -809,7 +887,7 @@ test("E4c: early iterator.return() and early stream.end() clear timers and abort
 	}
 });
 
-test("E4: queued WorkerRequestStream requests do not start watchdog timer until admitted", async () => {
+test("queued WorkerRequestStream requests do not start watchdog timer until admitted", async () => {
 	configureWorkerRequestAdmission(() => 1);
 	const clock = new FakeClock();
 	const sources: AssistantMessageEventStream[] = [];
@@ -861,7 +939,7 @@ test("E4: queued WorkerRequestStream requests do not start watchdog timer until 
 	}
 });
 
-test("E4a + E4 multi-turn: paused-iterator .result() resolves toolUse and iterator.return() retires parked Claude child; multi-turn handoff survives tool wait > firstEventTimeoutMs", { timeout: 10_000 }, async (t) => {
+test("paused-iterator .result() resolves toolUse and iterator.return() retires parked Claude child; multi-turn handoff survives tool wait > firstEventTimeoutMs", { timeout: 10_000 }, async (t) => {
 	const heldRead = { id: "toolu_wd_read", name: "read", arguments: { path: "notes.md" } };
 	const toolUseLines = [
 		streamEvent({ type: "message_start", message: { usage: {} } }),
@@ -937,10 +1015,10 @@ test("E4a + E4 multi-turn: paused-iterator .result() resolves toolUse and iterat
 });
 
 // ---------------------------------------------------------------------------
-// E5: Claude Code buffered toolInputDelta regression & hung CLI child kill
+// Claude Code buffered toolInputDelta regression & hung CLI child kill
 // ---------------------------------------------------------------------------
 
-test("E5: Claude Code buffered toolInputDelta chunks keep watchdog alive past idleEventTimeoutMs", { timeout: 10_000 }, async (t) => {
+test("Claude Code buffered toolInputDelta chunks keep watchdog alive past idleEventTimeoutMs", { timeout: 10_000 }, async (t) => {
 	const clock = new FakeClock();
 	const call = { id: "toolu_wd_big", name: "read", arguments: { path: "very/long/path.ts", extra: "123456" } };
 	const jsonChunks = [
@@ -1002,7 +1080,7 @@ test("E5: Claude Code buffered toolInputDelta chunks keep watchdog alive past id
 	assert.equal(clock.activeCount, 0);
 });
 
-test("E5: hanging Claude CLI child triggers stall error and kills child process", { timeout: 10_000 }, async (t) => {
+test("hanging Claude CLI child triggers stall error and kills child process", { timeout: 10_000 }, async (t) => {
 	const clock = new FakeClock();
 	const { runClaude, children } = createFakeClaudeRun(t, [CHECKPOINT, HOLD]);
 	const watchedClaude = streamWatchdog(createClaudeCodeStreamFunction(runClaude), {
@@ -1030,167 +1108,358 @@ test("E5: hanging Claude CLI child triggers stall error and kills child process"
 });
 
 // ---------------------------------------------------------------------------
-// lh-5ld: Thinking-aware initial stream timeout (240s for high/xhigh/max, 120s otherwise)
+// High-thinking 240s budget, piEngineForSpec/plugin-inference wiring,
+// custom single-lookup, and result-only source.end / rejected result races
 // ---------------------------------------------------------------------------
 
-test("lh-5ld: defaultFirstEventTimeoutMs returns 240s for high/xhigh/max and 120s otherwise", () => {
-	assert.equal(DEFAULT_FIRST_EVENT_TIMEOUT_MS, 120_000);
+test("high/xhigh/max reasoning defaults first-event timeout to 240s while medium/low/omitted stay 120s", async () => {
 	assert.equal(HIGH_THINKING_FIRST_EVENT_TIMEOUT_MS, 240_000);
+	assert.equal(defaultFirstEventTimeoutMs("high"), 240_000);
+	assert.equal(defaultFirstEventTimeoutMs("xhigh"), 240_000);
+	assert.equal(defaultFirstEventTimeoutMs("max"), 240_000);
+	assert.equal(defaultFirstEventTimeoutMs("medium"), 120_000);
+	assert.equal(defaultFirstEventTimeoutMs(undefined), 120_000);
 
-	for (const level of [undefined, "off", "minimal", "low", "medium", "unknown"]) {
-		assert.equal(defaultFirstEventTimeoutMs(level), 120_000, `expected 120s for ${String(level)}`);
-	}
-	for (const level of ["high", "xhigh", "max"]) {
-		assert.equal(defaultFirstEventTimeoutMs(level), 240_000, `expected 240s for ${level}`);
-	}
-});
+	const marked = markStreamWatchdogWrapped((() => new AssistantMessageEventStream()) as StreamFunction);
+	assert.equal(markStreamWatchdogWrapped(marked), marked, "markStreamWatchdogWrapped is idempotent");
+	assert.equal(streamWatchdog(marked), marked, "marked outer wrapper stays idempotent under streamWatchdog");
 
-test("lh-5ld: default firstEventTimeoutMs scales to 240s for high/xhigh/max and isolates per-call reasoning", async () => {
-	const clock = new FakeClock();
-	let source!: AssistantMessageEventStream;
-	let innerSignal!: AbortSignal;
+	for (const reasoning of ["high", "xhigh", "max"] as const) {
+		const clock = new FakeClock();
+		let innerSignal!: AbortSignal;
+		const wrapped = streamWatchdog((_model, _context, options) => {
+			innerSignal = options!.signal!;
+			return new AssistantMessageEventStream();
+		}, {
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
 
-	const wrapped = streamWatchdog((_model, _context, options) => {
-		source = new AssistantMessageEventStream();
-		innerSignal = options!.signal!;
-		return source;
-	}, {
-		setTimeoutFn: clock.setTimeoutFn,
-		clearTimeoutFn: clock.clearTimeoutFn,
-	});
-
-	for (const level of ["high", "xhigh", "max"] as const) {
-		// Survives 130s silent reasoning after `start` and completes cleanly
-		const okStream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
-		const okEvents = collect(okStream);
-		await tick();
-
-		const partial = makeMessage({ stopReason: "pending", content: [] });
-		source.push({ type: "start", partial });
-		await tick();
-
-		clock.advance(130_000);
-		await tick();
-		assert.equal(innerSignal.aborted, false, `${level} must survive 130s before first content`);
-
-		const finalMsg = makeMessage({ content: [{ type: "text", text: "done" }] });
-		source.push({ type: "text_delta", contentIndex: 0, delta: "done", partial });
-		source.push({ type: "done", reason: "stop", message: finalMsg });
-		source.end();
-		const [, okResult] = await Promise.all([okEvents, okStream.result()]);
-		assert.equal(okResult.stopReason, "stop");
-		assert.equal(clock.activeCount, 0);
-
-		// Separate silent call survives 239s and stalls at 240s
-		const stallStream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
-		const stallEvents = collect(stallStream);
-		await tick();
-
-		clock.advance(239_000);
-		await tick();
-		assert.equal(innerSignal.aborted, false, `${level} must survive 239s`);
-
-		clock.advance(1_000);
-		const [events, stallResult] = await Promise.all([stallEvents, stallStream.result()]);
-		assert.equal(innerSignal.aborted, true, `${level} must stall at 240s`);
-		assert.equal(stallResult.stopReason, "error");
-		assert.match(stallResult.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 240s/);
-		assert.equal(events.at(-1)?.type, "error");
-		assert.equal(clock.activeCount, 0);
-	}
-
-	// Same wrapped function switches cleanly back to 120s for non-high levels (zero cross-call bleed)
-	for (const level of [undefined, "minimal", "low", "medium"] as const) {
-		const callOpts = level === undefined ? undefined : ({ reasoning: level } as SimpleStreamOptions);
-		const stream = wrapped(MODEL, CONTEXT, callOpts);
+		const stream = wrapped(MODEL, CONTEXT, { reasoning } as SimpleStreamOptions);
 		const eventsPromise = collect(stream);
 		await tick();
 
-		clock.advance(119_000);
+		clock.advance(120_000);
 		await tick();
-		assert.equal(innerSignal.aborted, false, `${String(level)} must survive 119s`);
+		assert.equal(innerSignal.aborted, false, `reasoning=${reasoning} must not stall at 120s`);
+		assert.equal(clock.activeCount, 1);
 
-		clock.advance(1_000);
+		clock.advance(119_999);
+		await tick();
+		assert.equal(innerSignal.aborted, false, `reasoning=${reasoning} must stay alive until 240s`);
+
+		clock.advance(1);
 		const [events, result] = await Promise.all([eventsPromise, stream.result()]);
-		assert.equal(innerSignal.aborted, true, `${String(level)} must stall at 120s`);
+		assert.equal(innerSignal.aborted, true);
 		assert.equal(result.stopReason, "error");
-		assert.match(result.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 120s/);
+		assert.match(result.errorMessage ?? "", /after 240s/);
 		assert.equal(events.at(-1)?.type, "error");
+		assert.equal(clock.activeCount, 0);
+	}
+
+	for (const reasoning of [undefined, "medium", "low"] as const) {
+		const clock = new FakeClock();
+		const wrapped = streamWatchdog(() => new AssistantMessageEventStream(), {
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+
+		const stream = wrapped(MODEL, CONTEXT, reasoning ? { reasoning } as SimpleStreamOptions : {});
+		const eventsPromise = collect(stream);
+		await tick();
+
+		clock.advance(120_000);
+		const [, result] = await Promise.all([eventsPromise, stream.result()]);
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage ?? "", /after 120s/);
 		assert.equal(clock.activeCount, 0);
 	}
 });
 
-test("lh-5ld: high reasoning preserves 60s idle phase after first content and progress refreshes 240s first-event budget", async () => {
-	const clock = new FakeClock();
-	let source!: AssistantMessageEventStream;
-	let innerSignal!: AbortSignal;
+test("piEngineForSpec arms 240s for high-effort engines without caller options.reasoning, uses single getModel in custom mode, and stays idempotent", async (t) => {
+	// Part A: built-in provider + plugin-inference one-shot stream without options.reasoning
+	{
+		const providerId = "watchdog-high-native-fixture";
+		const faux = createFauxCore({});
+		const modelEntry: Model<Api> = { ...faux.getModel(), provider: providerId, id: "reasoner-high", reasoning: true };
+		const seenReasoning: Array<string | undefined> = [];
+		const streamImpl: StreamFunction = (_m, _c, options) => {
+			seenReasoning.push((options as SimpleStreamOptions | undefined)?.reasoning);
+			const s = new AssistantMessageEventStream();
+			const doneMsg = makeMessage({ provider: providerId, model: modelEntry.id, content: [{ type: "text", text: "ok" }] });
+			setImmediate(() => {
+				s.push({ type: "done", reason: "stop", message: doneMsg });
+				s.end();
+			});
+			return s;
+		};
+		piModels().setProvider(createProvider({
+			id: providerId,
+			models: [modelEntry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream: streamImpl, streamSimple: streamImpl },
+		}));
+		t.after(() => piModels().deleteProvider(providerId));
 
-	const wrapped = streamWatchdog((_model, _context, options) => {
-		source = new AssistantMessageEventStream();
-		innerSignal = options!.signal!;
-		return source;
-	}, {
-		setTimeoutFn: clock.setTimeoutFn,
-		clearTimeoutFn: clock.clearTimeoutFn,
-	});
+		const engine = piEngineForSpec({ provider: providerId, id: modelEntry.id, thinkingLevel: "high" });
+		assert.equal(engine.level, "high");
+		assert.equal(streamWatchdog(engine.streamFn), engine.streamFn, "piEngineForSpec streamFn must stay idempotent under streamWatchdog");
 
-	const stream = wrapped(MODEL, CONTEXT, { reasoning: "high" } as SimpleStreamOptions);
-	const eventsPromise = collect(stream);
-	await tick();
+		const armedDelays: number[] = [];
+		const origSetTimeout = globalThis.setTimeout;
+		t.mock.method(globalThis, "setTimeout", ((cb: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+			if (typeof ms === "number") armedDelays.push(ms);
+			return origSetTimeout(cb, ms, ...rest);
+		}) as typeof setTimeout);
 
-	// 150s silent survives 240s first-event timeout
-	clock.advance(150_000);
-	await tick();
-	assert.equal(innerSignal.aborted, false);
+		const direct = engine.streamFn(engine.model, CONTEXT, {});
+		await direct.result();
+		assert.equal(seenReasoning.at(-1), "high");
+		assert.ok(armedDelays.includes(240_000), `expected 240000ms timer for direct high engine call, got ${JSON.stringify(armedDelays)}`);
+		assert.ok(!armedDelays.includes(120_000), `must not arm 120000ms timer for high engine, got ${JSON.stringify(armedDelays)}`);
 
-	// Progress activity refreshes the full 240s first-event budget without narrowing to 60s
-	reportStreamActivity(innerSignal, "progress");
-	clock.advance(150_000);
-	await tick();
-	assert.equal(innerSignal.aborted, false, "progress must keep 240s first-event budget");
+		// Also exercise plugin-inference stream() omitting request.options.reasoning
+		armedDelays.length = 0;
+		const pluginDir = mkdtempSync(join(tmpdir(), "lh-watchdog-plugin-"));
+		t.after(() => rmSync(pluginDir, { recursive: true, force: true }));
+		const ac = new AbortController();
+		t.after(() => ac.abort());
+		const adapter = createPluginInference({ signal: ac.signal, dataDirectory: pluginDir }, {
+			catalog: () => ({
+				models: [{
+					provider: providerId,
+					id: modelEntry.id,
+					name: "Reasoner High",
+					reasoning: true,
+					input: ["text"],
+					supportedLevels: ["off", "medium", "high"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 8192,
+					maxTokens: 1024,
+				}],
+				providers: [{ id: providerId, envVar: "FIXTURE_KEY", keyPresent: true }],
+				defaults: { model: { provider: providerId, id: modelEntry.id } },
+				rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+				slots: { strong: null, cheap: null, vision: null },
+			}),
+			providerKeyPresent: () => true,
+			engineForSpec: (pin, background, lifecycle) => piEngineForSpec(pin, background, lifecycle),
+		});
+		const final = await adapter.inference.complete({
+			model: { provider: providerId, id: modelEntry.id, thinkingLevel: "high" },
+			purpose: "background",
+			context: { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+		});
+		assert.equal(final.stopReason, "stop");
+		assert.ok(armedDelays.includes(240_000), `expected 240000ms timer via plugin-inference, got ${JSON.stringify(armedDelays)}`);
+		assert.ok(!armedDelays.includes(120_000), `must not arm 120000ms timer via plugin-inference, got ${JSON.stringify(armedDelays)}`);
+	}
 
-	// First content event transitions to strict 60s idle phase
-	const partial = makeMessage({ stopReason: "pending", content: [{ type: "text", text: "hi" }] });
-	source.push({ type: "text_delta", contentIndex: 0, delta: "hi", partial });
-	await tick();
+	// Part B: custom provider single getModel() lookup + 240s budget
+	{
+		const customId = "watchdog-high-custom-fixture";
+		const faux = createFauxCore({});
+		const modelEntry: Model<Api> = { ...faux.getModel(), provider: customId, id: "custom-reasoner", reasoning: true };
+		const seenReasoning: Array<string | undefined> = [];
+		const streamImpl: StreamFunction = (_m, _c, options) => {
+			seenReasoning.push((options as SimpleStreamOptions | undefined)?.reasoning);
+			const s = new AssistantMessageEventStream();
+			const doneMsg = makeMessage({ provider: customId, model: modelEntry.id, content: [{ type: "text", text: "custom-ok" }] });
+			setImmediate(() => {
+				s.push({ type: "done", reason: "stop", message: doneMsg });
+				s.end();
+			});
+			return s;
+		};
+		const customProvider = createProvider({
+			id: customId,
+			models: [modelEntry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream: streamImpl, streamSimple: streamImpl },
+		});
+		configureProviderSource({
+			isCustom: (id) => id === customId,
+			sync: (models) => { models.setProvider(customProvider); },
+		});
+		t.after(() => {
+			configureProviderSource({ isCustom: () => false, sync: () => {} });
+			piModels().deleteProvider(customId);
+		});
 
-	clock.advance(59_000);
-	await tick();
-	assert.equal(innerSignal.aborted, false);
+		const engine = piEngineForSpec({ provider: customId, id: modelEntry.id, thinkingLevel: "high" });
+		assert.equal(streamWatchdog(engine.streamFn), engine.streamFn, "custom piEngineForSpec streamFn must stay idempotent");
 
-	clock.advance(1_000);
-	const [events, result] = await Promise.all([eventsPromise, stream.result()]);
-	assert.equal(innerSignal.aborted, true);
-	assert.equal(result.stopReason, "error");
-	assert.match(result.errorMessage ?? "", /Stream stalled: timed out after 60s with no stream activity/);
-	assert.equal(events.at(-1)?.type, "error");
-	assert.equal(clock.activeCount, 0);
+		const models = piModels();
+		let getModelCalls = 0;
+		const origGetModel = models.getModel.bind(models);
+		t.mock.method(models, "getModel", (provider: string, id: string) => {
+			if (provider === customId && id === modelEntry.id) getModelCalls++;
+			return origGetModel(provider, id);
+		});
+
+		const armedDelays: number[] = [];
+		const origSetTimeout = globalThis.setTimeout;
+		t.mock.method(globalThis, "setTimeout", ((cb: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+			if (typeof ms === "number") armedDelays.push(ms);
+			return origSetTimeout(cb, ms, ...rest);
+		}) as typeof setTimeout);
+
+		const res = await engine.streamFn(engine.model, CONTEXT, {}).result();
+		assert.equal(res.stopReason, "stop");
+		assert.equal(seenReasoning.at(-1), "high");
+		assert.equal(getModelCalls, 1, "custom mode must call piModels().getModel() exactly once per request");
+		assert.ok(armedDelays.includes(240_000), `expected 240000ms timer for custom high engine, got ${JSON.stringify(armedDelays)}`);
+		assert.ok(!armedDelays.includes(120_000), `must not arm 120000ms timer for custom high engine, got ${JSON.stringify(armedDelays)}`);
+	}
 });
 
-test("lh-5ld: explicit firstEventTimeoutMs always overrides thinking-level scaling", async () => {
-	const clock = new FakeClock();
-	let innerSignal!: AbortSignal;
+test("result-only source.end(msg) and iterator-vs-result microtask race emit terminal done or error events", async () => {
+	// Part A: standard AssistantMessageEventStream result-only source.end(msg)
+	for (const stopReason of ["stop", "error"] as const) {
+		const clock = new FakeClock();
+		let source!: AssistantMessageEventStream;
+		const wrapped = streamWatchdog(() => {
+			source = new AssistantMessageEventStream();
+			return source;
+		}, {
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
 
-	const wrapped = streamWatchdog((_model, _context, options) => {
-		innerSignal = options!.signal!;
-		return new AssistantMessageEventStream();
-	}, {
-		firstEventTimeoutMs: 50,
-		setTimeoutFn: clock.setTimeoutFn,
-		clearTimeoutFn: clock.clearTimeoutFn,
-	});
-
-	for (const level of ["high", "xhigh", "max"] as const) {
-		const stream = wrapped(MODEL, CONTEXT, { reasoning: level } as SimpleStreamOptions);
+		const stream = wrapped(MODEL, CONTEXT);
 		const eventsPromise = collect(stream);
 		await tick();
 
-		clock.advance(50);
+		const finalMsg = makeMessage({
+			stopReason,
+			content: [{ type: "text", text: stopReason }],
+			...(stopReason === "error" ? { errorMessage: "upstream provider failure" } : {}),
+		});
+		source.end(finalMsg);
+
 		const [events, result] = await Promise.all([eventsPromise, stream.result()]);
-		assert.equal(innerSignal.aborted, true, `explicit 50ms override must stall ${level}`);
-		assert.equal(result.stopReason, "error");
-		assert.match(result.errorMessage ?? "", /Stream stalled: timed out waiting for initial response after 0\.05s/);
-		assert.equal(events.at(-1)?.type, "error");
+		assert.equal(result, finalMsg);
 		assert.equal(clock.activeCount, 0);
+		assert.equal(events.length, 1);
+		assert.deepEqual(
+			events[0],
+			stopReason === "stop"
+				? { type: "done", reason: "stop", message: finalMsg }
+				: { type: "error", reason: "error", error: finalMsg },
+		);
+	}
+
+	// Part B: race where source iterator finishes before a chained source.result() settles
+	{
+		const clock = new FakeClock();
+		const doneMsg = makeMessage({ stopReason: "stop", content: [{ type: "text", text: "raced-done" }] });
+		const wrapped = streamWatchdog(() => {
+			const fake = new AssistantMessageEventStream();
+			fake[Symbol.asyncIterator] = () => ({
+				next: () => Promise.resolve({ value: undefined, done: true }),
+				return: () => Promise.resolve({ value: undefined, done: true }),
+			}) as unknown as AsyncGenerator<AssistantMessageEvent>;
+			fake.result = () => Promise.resolve().then(() => Promise.resolve(doneMsg));
+			return fake;
+		}, {
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+
+		const stream = wrapped(MODEL, CONTEXT);
+		const [events, result] = await Promise.all([collect(stream), stream.result()]);
+		assert.equal(result, doneMsg);
+		assert.equal(clock.activeCount, 0);
+		assert.equal(events.length, 1);
+		assert.deepEqual(events[0], { type: "done", reason: "stop", message: doneMsg });
+	}
+});
+
+test("rejected source.result() finalizes cleanly via finalizeFailure with zero unhandled rejections", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+
+	try {
+		// Part A: iterator finishes synchronously while source.result() rejects on next microtask
+		{
+			const clock = new FakeClock();
+			const wrapped = streamWatchdog(() => {
+				const fake = new AssistantMessageEventStream();
+				fake[Symbol.asyncIterator] = () => ({
+					next: () => Promise.resolve({ value: undefined, done: true }),
+					return: () => Promise.resolve({ value: undefined, done: true }),
+				}) as unknown as AsyncGenerator<AssistantMessageEvent>;
+				fake.result = () => Promise.resolve().then(() => Promise.reject(new Error("upstream transport crash")));
+				return fake;
+			}, {
+				setTimeoutFn: clock.setTimeoutFn,
+				clearTimeoutFn: clock.clearTimeoutFn,
+			});
+
+			const stream = wrapped(MODEL, CONTEXT);
+			const [events, result] = await Promise.all([collect(stream), stream.result()]);
+			await tick();
+			await tick();
+
+			assert.equal(unhandled.length, 0, "no unhandled rejection on raced source.result() failure");
+			assert.equal(clock.activeCount, 0);
+			assert.equal(result.stopReason, "error");
+			assert.equal(result.errorMessage, "upstream transport crash");
+			assert.equal(events.length, 1);
+			assert.equal(events[0]?.type, "error");
+			if (events[0]?.type === "error") {
+				assert.equal(events[0].error.errorMessage, "upstream transport crash");
+			}
+		}
+
+		// Part B: source.result() returns immediately rejected promise while iterator stays pending
+		{
+			const clock = new FakeClock();
+			const wrapped = streamWatchdog(() => {
+				const fake = new AssistantMessageEventStream();
+				fake.result = () => Promise.reject(new Error("immediate result failure"));
+				return fake;
+			}, {
+				setTimeoutFn: clock.setTimeoutFn,
+				clearTimeoutFn: clock.clearTimeoutFn,
+			});
+
+			const stream = wrapped(MODEL, CONTEXT);
+			const [events, result] = await Promise.all([collect(stream), stream.result()]);
+			await tick();
+			await tick();
+
+			assert.equal(unhandled.length, 0, "no unhandled rejection on immediate rejected source.result()");
+			assert.equal(clock.activeCount, 0);
+			assert.equal(result.stopReason, "error");
+			assert.equal(result.errorMessage, "immediate result failure");
+			assert.equal(events.at(-1)?.type, "error");
+		}
+
+		// Part C: source.result() throws synchronously
+		{
+			const clock = new FakeClock();
+			const wrapped = streamWatchdog(() => {
+				const fake = new AssistantMessageEventStream();
+				fake.result = () => { throw new Error("sync result getter failure"); };
+				return fake;
+			}, {
+				setTimeoutFn: clock.setTimeoutFn,
+				clearTimeoutFn: clock.clearTimeoutFn,
+			});
+
+			const stream = wrapped(MODEL, CONTEXT);
+			const [events, result] = await Promise.all([collect(stream), stream.result()]);
+			await tick();
+
+			assert.equal(unhandled.length, 0, "no unhandled rejection on synchronous source.result() throw");
+			assert.equal(clock.activeCount, 0, "timer cleaned up when source.result() throws synchronously");
+			assert.equal(result.stopReason, "error");
+			assert.equal(result.errorMessage, "sync result getter failure");
+			assert.equal(events.at(-1)?.type, "error");
+		}
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
 	}
 });

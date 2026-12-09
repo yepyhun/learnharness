@@ -628,6 +628,12 @@ function createAntigravityStreamWithOwner(
 				message.usage.totalTokens = message.usage.input + message.usage.output + message.usage.cacheRead;
 
 				closeThinking();
+				const hasThinking = message.content.some(
+					(block) => block.type === "thinking" && block.thinking.trim().length > 0,
+				);
+				if (actions.text.trim() === "" && actions.toolCalls.length === 0 && !hasThinking) {
+					throw new Error("Antigravity returned an empty response.");
+				}
 				if (sawTextDelta) {
 					if (!inToolBlock && pendingText.length > 0) {
 						emitTextDelta(pendingText);

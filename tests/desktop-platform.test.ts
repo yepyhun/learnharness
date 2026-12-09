@@ -1,8 +1,9 @@
 /** Platform window chrome + packaging policy, without launching Electron. */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
+import { tmpdir } from "node:os";
+import path, { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { describe, it } from "node:test";
@@ -301,6 +302,44 @@ describe("desktop packaging policy", () => {
 		assert.equal(pkg.author.email, "255718537+amosblomqvist@users.noreply.github.com");
 		assert.equal(pkg.homepage, "https://github.com/amosblomqvist/learnharness");
 		assert.equal(pkg.desktopName, "learnharness.desktop");
+	});
+
+	it("afterPack strips resources/app-update.yml on win32 +win.N builds using raw package.json version while keeping upstream builds intact", async () => {
+		const afterPack = require(fileURLToPath(new URL("../scripts/after-pack.cjs", import.meta.url))) as (context: unknown) => Promise<void>;
+		const scratch = mkdtempSync(path.join(tmpdir(), "lh-after-pack-"));
+		try {
+			const makeFixture = (name: string, rawVersion: string) => {
+				const projectDir = path.join(scratch, `${name}-project`);
+				const appOutDir = path.join(scratch, `${name}-out`);
+				const resourcesDir = path.join(appOutDir, "resources");
+				mkdirSync(projectDir, { recursive: true });
+				mkdirSync(resourcesDir, { recursive: true });
+				writeFileSync(path.join(projectDir, "package.json"), JSON.stringify({ name: "learnharness", version: rawVersion }));
+				const updateYml = path.join(resourcesDir, "app-update.yml");
+				writeFileSync(updateYml, "provider: github\nowner: example\nrepo: learnharness\n");
+				return {
+					updateYml,
+					context: {
+						electronPlatformName: "win32",
+						appOutDir,
+						packager: {
+							appInfo: { version: "0.8.0", productFilename: "LearnHarness" },
+							info: { projectDir },
+						},
+					},
+				};
+			};
+
+			const forkBuild = makeFixture("fork", "0.8.0+win.15");
+			await afterPack(forkBuild.context);
+			assert.equal(existsSync(forkBuild.updateYml), false, "win32 +win.N build must strip packaged app-update.yml");
+
+			const upstreamBuild = makeFixture("upstream", "0.8.0");
+			await afterPack(upstreamBuild.context);
+			assert.equal(existsSync(upstreamBuild.updateYml), true, "upstream win32 build must preserve app-update.yml");
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -2763,3 +2763,54 @@ test("B2: Antigravity side-chat Hot reuse strips thinking & trims text (Catch 1)
 	assert.equal(s3q2.outcome, "done");
 	assert.equal(lruCase.spawns.length, 4, "both main and other-chat side session must reuse Hot processes");
 });
+
+test("Antigravity empty response with zero thinking computes usage delta before throwing", async (t) => {
+	// Persistent session path
+	const persistent = fakePersistentRun([
+		[
+			{
+				conversationId: "conv-empty-usage",
+				events: turnEvents("", { input_tokens: 420, output_tokens: 12, cache_read_tokens: 80 }, { conversationId: "conv-empty-usage", deltas: [] }),
+			},
+		],
+	]);
+	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of persistent.spawns) s.kill(); });
+	const persistentStream = createAntigravityStream(persistent.run, () => "/fake/agy");
+	const resPersistent = await persistentStream(model, context, { sessionId: "sess-empty-usage" }).result();
+	assert.equal(resPersistent.stopReason, "error");
+	assert.equal(resPersistent.errorMessage, "Antigravity returned an empty response.");
+	assert.deepEqual(
+		{
+			input: resPersistent.usage.input,
+			output: resPersistent.usage.output,
+			cacheRead: resPersistent.usage.cacheRead,
+			totalTokens: resPersistent.usage.totalTokens,
+		},
+		{ input: 420, output: 12, cacheRead: 80, totalTokens: 512 },
+		"billed usage delta must survive empty-response error on persistent session",
+	);
+
+	// One-shot path (no sessionId)
+	const oneShot = fakePersistentRun([
+		[
+			{
+				events: turnEvents(" \n\t ", { input_tokens: 210, output_tokens: 5, cache_read_tokens: 40 }, { deltas: [] }),
+			},
+		],
+	]);
+	t.after(() => { for (const s of oneShot.spawns) s.kill(); });
+	const oneShotStream = createAntigravityStream(oneShot.run, () => "/fake/agy");
+	const resOneShot = await oneShotStream(model, context, {}).result();
+	assert.equal(resOneShot.stopReason, "error");
+	assert.equal(resOneShot.errorMessage, "Antigravity returned an empty response.");
+	assert.deepEqual(
+		{
+			input: resOneShot.usage.input,
+			output: resOneShot.usage.output,
+			cacheRead: resOneShot.usage.cacheRead,
+			totalTokens: resOneShot.usage.totalTokens,
+		},
+		{ input: 210, output: 5, cacheRead: 40, totalTokens: 255 },
+		"billed usage delta must survive empty-response error on one-shot turn",
+	);
+});

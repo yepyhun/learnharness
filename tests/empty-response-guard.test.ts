@@ -35,6 +35,8 @@ writeFileSync(process.env.LH_AUTH_FILE, "{}");
 after(() => { rmSync(scratch, { recursive: true, force: true }); });
 
 const {
+	EMPTY_RESPONSE_RETRY_NUDGE,
+	EMPTY_RESPONSE_TWICE_ERROR,
 	EMPTY_THINKING_RETRY_NUDGE,
 	EMPTY_THINKING_TWICE_ERROR,
 	guardThinkingOnlyEmptyStream,
@@ -355,8 +357,10 @@ test("E4: SubscriptionRequestCycle recovers cleanly via real turn_start without 
 			restoreAutomatic: () => {},
 		});
 		const usages: Usage[] = [];
+		const seenContexts: Array<Parameters<StreamFunction>[1]> = [];
 		let idx = 0;
-		const subStream: StreamFunction = (_model, _context, _options) => {
+		const subStream: StreamFunction = (_model, context, _options) => {
+			seenContexts.push(context);
 			cycle.captured(scope);
 			cycle.beforeDispatch(scope); // Throws "Subscription admission cancelled" if committed === true!
 			const stream = createAssistantMessageEventStream();
@@ -377,7 +381,7 @@ test("E4: SubscriptionRequestCycle recovers cleanly via real turn_start without 
 		});
 		agent.subscribe((event) => { cycle.hold(event); });
 		await agent.continue();
-		return { agent, usages, dispatches: idx, cycle };
+		return { agent, usages, dispatches: idx, cycle, seenContexts };
 	};
 
 	const recovered = await runSubScenario([
@@ -401,6 +405,54 @@ test("E4: SubscriptionRequestCycle recovers cleanly via real turn_start without 
 	assert.equal(lastDouble?.role, "assistant");
 	assert.equal(lastDouble.stopReason, "error");
 	assert.equal(lastDouble.errorMessage, EMPTY_THINKING_TWICE_ERROR);
+
+	// 2a) SubscriptionRequestCycle: zero-thinking empty stop recovers with empty-response nudge,
+	// and repeat / mixed (thinking-only -> zero-thinking empty) fail with EMPTY_RESPONSE_TWICE_ERROR
+	const makeZeroThinkingEmptySubMsg = (content: AssistantMessage["content"] = []): AssistantMessage => ({
+		role: "assistant",
+		api: testModel.api,
+		provider: "chatgpt",
+		model: "gpt-6.2-sol",
+		content,
+		usage: makeUsage({ input: 45, output: 0, cacheRead: 0, totalTokens: 45 }),
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+
+	const zeroRecovered = await runSubScenario([
+		() => makeZeroThinkingEmptySubMsg([{ type: "text", text: " \n\t " }]),
+		() => makeTextMsg("Recovered from zero-thinking empty stop."),
+	]);
+	assert.equal(zeroRecovered.dispatches, 2, "0-thinking empty stop must trigger subscription recovery");
+	assert.equal(
+		zeroRecovered.seenContexts[1]?.messages.some((m) => m.role === "user" || m.role === "system" ? String(m.content).includes(EMPTY_RESPONSE_RETRY_NUDGE) : false),
+		true,
+		"0-thinking recovery must inject EMPTY_RESPONSE_RETRY_NUDGE, not internal reasoning copy",
+	);
+	const lastZeroRec = zeroRecovered.agent.state.messages.at(-1);
+	assert.equal(lastZeroRec?.role, "assistant");
+	assert.equal(lastZeroRec.stopReason, "stop");
+	assert.equal(lastZeroRec.content[0]?.type === "text" ? lastZeroRec.content[0].text : "", "Recovered from zero-thinking empty stop.");
+
+	const zeroDoubled = await runSubScenario([
+		() => makeZeroThinkingEmptySubMsg([]),
+		() => makeZeroThinkingEmptySubMsg([{ type: "text", text: "   " }]),
+	]);
+	assert.equal(zeroDoubled.dispatches, 2);
+	const lastZeroDouble = zeroDoubled.agent.state.messages.at(-1);
+	assert.equal(lastZeroDouble?.role, "assistant");
+	assert.equal(lastZeroDouble.stopReason, "error");
+	assert.equal(lastZeroDouble.errorMessage, EMPTY_RESPONSE_TWICE_ERROR);
+
+	const mixedDoubled = await runSubScenario([
+		() => makeThinkingOnlyMsg("Attempt 1 had thinking"),
+		() => makeZeroThinkingEmptySubMsg([]),
+	]);
+	assert.equal(mixedDoubled.dispatches, 2);
+	const lastMixed = mixedDoubled.agent.state.messages.at(-1);
+	assert.equal(lastMixed?.role, "assistant");
+	assert.equal(lastMixed.stopReason, "error");
+	assert.equal(lastMixed.errorMessage, EMPTY_RESPONSE_TWICE_ERROR);
 
 	// 2b) SubscriptionRequestCycle: after recovering with a tool call, a subsequent post-tool step can recover again
 	const postToolInitial = [{ role: "user" as const, id: "u-pt-1", content: "Check and answer", timestamp: 1 }];
@@ -743,4 +795,85 @@ test("E5: abort & !terminal hang guard + LiveAgyProcess Hot reuse + WorkerReques
 	assert.equal(leakCase.spawns[0]!.closed, true, "retireWorkerContinuation must kill parked LiveAgyProcess immediately on double thinking-only");
 	assert.equal(existsSync(leakCase.spawns[0]!.cwd), false, "parked session cwd must be removed immediately");
 	scopeLeak.close();
+});
+
+test("zero-thinking empty stop retries with empty-response nudge and fails with distinct message on repeat", async () => {
+	const makeZeroThinkingEmptyMsg = (content: AssistantMessage["content"], usage?: Usage): AssistantMessage => ({
+		role: "assistant",
+		api: testModel.api,
+		provider: testModel.provider,
+		model: testModel.id,
+		content,
+		usage: usage ?? makeUsage({ input: 50, output: 0, cacheRead: 5, totalTokens: 55 }),
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+
+	// 1) Single 0-thinking whitespace-only stop -> retries with distinct non-reasoning nudge and merges usage
+	{
+		let calls = 0;
+		let retryPrompt = "";
+		const baseStream: StreamFunction = (_model, context) => {
+			calls++;
+			const stream = createAssistantMessageEventStream();
+			if (calls === 1) {
+				const msg1 = makeZeroThinkingEmptyMsg([{ type: "text", text: " \n\t " }], makeUsage({ input: 80, output: 2, cacheRead: 0, totalTokens: 82 }));
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg1 });
+					stream.push({ type: "done", reason: "stop", message: msg1 });
+					stream.end();
+				});
+			} else {
+				retryPrompt = String(context.messages.at(-1)?.content ?? "");
+				const msg2 = makeTextMsg("Recovered without thinking", makeUsage({ input: 90, output: 18, cacheRead: 10, totalTokens: 118 }));
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg2 });
+					stream.push({ type: "done", reason: "stop", message: msg2 });
+					stream.end();
+				});
+			}
+			return stream;
+		};
+
+		const guarded = guardThinkingOnlyEmptyStream(baseStream);
+		const ctx = normalizeContext({ systemPrompt: "Teach", tools: [], messages: [{ role: "user", content: "Hi", timestamp: 1 }] });
+		const final = await guarded(testModel, ctx).result();
+		assert.equal(calls, 2, "0-thinking empty stop must trigger a single retry");
+		assert.equal(
+			retryPrompt,
+			"Your previous response was empty. Now write your visible response (or call the appropriate tool) directly for the learner.",
+		);
+		assert.equal(retryPrompt.includes("internal reasoning"), false);
+		assert.equal(final.stopReason, "stop");
+		assert.equal(final.content[0]?.type === "text" ? final.content[0].text : "", "Recovered without thinking");
+		assert.equal(final.usage.input, 170);
+		assert.equal(final.usage.output, 20);
+		assert.equal(final.usage.totalTokens, 200);
+	}
+
+	// 2) Double 0-thinking empty stop -> fails with distinct non-reasoning error message and preserves merged usage
+	{
+		let calls = 0;
+		const baseStream: StreamFunction = () => {
+			calls++;
+			const stream = createAssistantMessageEventStream();
+			const msg = makeZeroThinkingEmptyMsg([], makeUsage({ input: 60, output: 0, cacheRead: 0, totalTokens: 60 }));
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: "stop", message: msg });
+				stream.end();
+			});
+			return stream;
+		};
+
+		const guarded = guardThinkingOnlyEmptyStream(baseStream);
+		const ctx = normalizeContext({ systemPrompt: "Teach", tools: [], messages: [{ role: "user", content: "Hi", timestamp: 1 }] });
+		const final = await guarded(testModel, ctx).result();
+		assert.equal(calls, 2);
+		assert.equal(final.stopReason, "error");
+		assert.equal(final.errorMessage, "The model produced an empty response twice. Retry to try again.");
+		assert.equal(final.errorMessage?.includes("internal reasoning"), false);
+		assert.equal(final.usage.input, 120);
+		assert.equal(final.usage.totalTokens, 120);
+	}
 });

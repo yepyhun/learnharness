@@ -36,9 +36,12 @@ import { toLlmMessages, nativeInputCause, needsContinuation, deliversLearnerOutp
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
 import {
+	EMPTY_RESPONSE_RETRY_NUDGE,
+	EMPTY_RESPONSE_TWICE_ERROR,
 	EMPTY_THINKING_RETRY_NUDGE,
 	EMPTY_THINKING_TWICE_ERROR,
 	guardThinkingOnlyEmptyStream,
+	isEmptyStop,
 	isThinkingOnlyEmptyStop,
 } from "./empty-response-guard.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
@@ -406,13 +409,14 @@ function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage
 }
 
 /**
- * Subscription-safe turn recovery for thinking-only empty `stop` responses:
- * `SubscriptionRequestCycle` forbids a hidden second dispatch while
- * `committed === true`, so subscription runs recover across a genuine Agent
- * `finishTurn` -> `turn_start` boundary instead of retrying inside the stream.
+ * Subscription-safe turn recovery for empty `stop` responses (thinking-only or
+ * zero-thinking): `SubscriptionRequestCycle` forbids a hidden second dispatch
+ * while `committed === true`, so subscription runs recover across a genuine
+ * Agent `finishTurn` -> `turn_start` boundary instead of retrying inside the stream.
  */
 function createThinkingOnlyTurnRecovery() {
 	let pendingRetry = false;
+	let attempt1HadThinking = false;
 	let usedForTurn = false;
 	let reminder: string | undefined;
 	return {
@@ -420,12 +424,17 @@ function createThinkingOnlyTurnRecovery() {
 			if (message.role !== "assistant") return;
 			if (pendingRetry) {
 				pendingRetry = false;
-				if (isThinkingOnlyEmptyStop(message)) {
-					Object.assign(message, { stopReason: "error", errorMessage: EMPTY_THINKING_TWICE_ERROR });
+				const firstHadThinking = attempt1HadThinking;
+				attempt1HadThinking = false;
+				if (isEmptyStop(message)) {
+					const errorMessage = firstHadThinking && isThinkingOnlyEmptyStop(message)
+						? EMPTY_THINKING_TWICE_ERROR
+						: EMPTY_RESPONSE_TWICE_ERROR;
+					Object.assign(message, { stopReason: "error", errorMessage });
 				} else {
 					usedForTurn = false;
 				}
-			} else if (!isThinkingOnlyEmptyStop(message)) {
+			} else if (!isEmptyStop(message)) {
 				usedForTurn = false;
 			}
 		},
@@ -439,13 +448,14 @@ function createThinkingOnlyTurnRecovery() {
 				|| pendingRetry
 				|| usedForTurn
 				|| turn.message.role !== "assistant"
-				|| !isThinkingOnlyEmptyStop(turn.message)
+				|| !isEmptyStop(turn.message)
 			) {
 				return undefined;
 			}
 			pendingRetry = true;
+			attempt1HadThinking = isThinkingOnlyEmptyStop(turn.message);
 			usedForTurn = true;
-			reminder = EMPTY_THINKING_RETRY_NUDGE;
+			reminder = attempt1HadThinking ? EMPTY_THINKING_RETRY_NUDGE : EMPTY_RESPONSE_RETRY_NUDGE;
 			requestCycle?.oweForegroundContinuation();
 			return { action: "continue" };
 		},

@@ -33,6 +33,7 @@ const { attachSubscriptionChild, subscriptionControl } = require("./subscription
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { pickDesktopPort } = require("./desktop-port.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
+const { shutdownServer, killServerSync } = require("./server-shutdown.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { prepareOutboundProxy, serverProxyEnv } = require("./outbound-proxy.cjs");
 const { randomBytes } = require("node:crypto");
@@ -40,6 +41,7 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
+const os = require("node:os");
 const path = require("node:path");
 
 // Mirrors SIDEBAR_AUTOCLOSE in components/sidebar.tsx — keep in sync (the
@@ -92,6 +94,18 @@ if (process.argv.includes("--browser-service")) {
 	const { waitForBrowserService } = require("./browser-service-readiness.cjs");
 	// Own the helper's entire startup lifetime, including the readiness wait.
 	const lifetime = new AbortController();
+	let fallbackUserDataDir = null;
+	const cleanupFallbackProfile = () => {
+		if (!fallbackUserDataDir) return;
+		const dir = fallbackUserDataDir;
+		try {
+			fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			fallbackUserDataDir = null;
+		} catch {
+			if (!fs.existsSync(dir)) fallbackUserDataDir = null;
+			/* best effort: retry on process exit if will-quit hit a busy handle */
+		}
+	};
 	const parentClosed = () => {
 		lifetime.abort(new Error("browser-service parent IPC disconnected"));
 		app.quit();
@@ -102,6 +116,16 @@ if (process.argv.includes("--browser-service")) {
 			// real Node IPC channel, and refuse to start an unowned helper.
 			if (!process.channel || !process.connected) throw new Error("browser-service requires connected parent IPC");
 			process.once("disconnect", parentClosed);
+			const hasUserDataDir = process.argv.some((arg, index) =>
+				(arg.startsWith("--user-data-dir=") && arg.length > "--user-data-dir=".length) ||
+				(arg === "--user-data-dir" && typeof process.argv[index + 1] === "string" && process.argv[index + 1].length > 0 && !process.argv[index + 1].startsWith("-")));
+			if (!hasUserDataDir) {
+				fallbackUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-bs-"));
+				app.setPath?.("userData", fallbackUserDataDir);
+				app.commandLine.appendSwitch("user-data-dir", fallbackUserDataDir);
+				app.once?.("will-quit", cleanupFallbackProfile);
+				process.once("exit", cleanupFallbackProfile);
+			}
 			app.dock?.hide();
 			const port = await freePort();
 			// Must land before app-ready for Chromium to pick it up.
@@ -117,6 +141,7 @@ if (process.argv.includes("--browser-service")) {
 			if (!lifetime.signal.aborted) console.log(`BROWSER_SERVICE_CDP ${port}`);
 		} catch (err) {
 			if (lifetime.signal.aborted) return; // Parent disconnect is normal.
+			cleanupFallbackProfile();
 			console.error("browser-service failed:", err);
 			app.exit(1);
 		}
@@ -146,7 +171,7 @@ if (process.argv.includes("--browser-service")) {
 		main().catch((error) => {
 			logSync(`startup failed: ${error?.stack ?? error}`);
 			killServer();
-			app.exit(1);
+			app.exit?.(1);
 		});
 	}
 }
@@ -157,6 +182,8 @@ const serverExits = new WeakMap();
 // OS proxy URL for the child when HTTP(S)_PROXY is unset. Env proxies are
 // applied inside startServer via serverProxyEnv.
 let desktopProxyEnv = {};
+let shutdownComplete = false;
+let shutdownPromise = null;
 let chatgpt = null;
 let chatgptChild = null;
 let subscriptions = null;
@@ -307,6 +334,8 @@ function startServer(port) {
 			},
 		);
 		serverProcess = child;
+		shutdownComplete = false;
+		shutdownPromise = null;
 		const ownChatGPTChild = attachChatGPTChild(child, chatgpt);
 		const ownSubscriptionChild = attachSubscriptionChild(child, subscriptions);
 		chatgptChild = ownChatGPTChild;
@@ -456,14 +485,25 @@ function killServer() {
 	if (!serverProcess) return;
 	const child = serverProcess;
 	serverProcess = null;
-	child.kill("SIGTERM");
-	setTimeout(() => {
-		try {
-			child.kill("SIGKILL");
-		} catch {
-			/* already gone */
-		}
-	}, 3000)?.unref?.();
+	killServerSync(child, { platform: process.platform });
+}
+
+function handleBeforeQuit(event) {
+	chatgpt?.close();
+	subscriptions?.close();
+	if (shutdownComplete || (!serverProcess && !shutdownPromise)) return;
+	event?.preventDefault?.();
+	if (!shutdownPromise) {
+		const child = serverProcess;
+		shutdownPromise = shutdownServer(child, { platform: process.platform })
+			.catch(() => {})
+			.finally(() => {
+				if (serverProcess === child) serverProcess = null;
+				shutdownComplete = true;
+				closeLogStream();
+				app.quit();
+			});
+	}
 }
 
 /** Links leaving the app window may open only in a browser or mail client:
@@ -727,9 +767,25 @@ function updateFeedAllowed(feed) {
 	}
 }
 
+/** Local Windows fork builds use SemVer build metadata (`+win.N`). */
+function isForkBuildVersion(version) {
+	return typeof version === "string" && /\+win\.\d+$/i.test(version.trim());
+}
+
 function setupAutoUpdater() {
 	if (!app.isPackaged) {
 		log("auto-update: dev build — updater disabled");
+		reportUpdateStatus("disabled");
+		return;
+	}
+	const feed = process.env.LH_UPDATE_FEED;
+	const hasAllowedFeed = Boolean(feed && updateFeedAllowed(feed));
+	const appVersion = typeof app.getVersion === "function" ? app.getVersion() : "";
+	if (isForkBuildVersion(appVersion) && !hasAllowedFeed) {
+		if (feed) {
+			log("auto-update: LH_UPDATE_FEED ignored — only https:// or loopback http:// feeds without credentials are accepted");
+		}
+		log(`auto-update: fork build (${appVersion}) without valid LH_UPDATE_FEED — updater disabled`);
 		reportUpdateStatus("disabled");
 		return;
 	}
@@ -740,8 +796,7 @@ function setupAutoUpdater() {
 		reportUpdateStatus("disabled");
 		return;
 	}
-	const feed = process.env.LH_UPDATE_FEED;
-	if (feed && updateFeedAllowed(feed)) {
+	if (hasAllowedFeed) {
 		autoUpdater.setFeedURL({ provider: "generic", url: feed });
 		log(`auto-update: LH_UPDATE_FEED override → ${feed}`);
 	} else if (feed) {
@@ -887,7 +942,7 @@ async function main() {
 	});
 
 	// The child must not outlive us — cover every quit path.
-	app.on("before-quit", killServer);
+	app.on("before-quit", handleBeforeQuit);
 	process.on("exit", killServer);
 	process.on("SIGHUP", killServer);
 

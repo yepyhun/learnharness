@@ -145,21 +145,38 @@ export async function streamSideAnswer(opts: {
 				}
 			} else if (event.type === "done") {
 				capture?.reply(event.message);
-				return { text: textOf(event.message) || text, usage: event.message.usage, outcome: "done" };
+				const finalText = textOf(event.message) || text;
+				if (event.reason === "length" || event.message.stopReason === "length") {
+					const hasText = finalText.trim().length > 0;
+					const errorMessage = hasText
+						? "The model reached its output limit before finishing the response."
+						: "The model reached its output limit before producing a response.";
+					failure = new Error(errorMessage);
+					return { text: hasText ? finalText : "", usage: event.message.usage, outcome: "error", errorMessage };
+				}
+				if (!finalText.trim()) {
+					const errorMessage = "The model returned an empty response.";
+					failure = new Error(errorMessage);
+					return { text: "", usage: event.message.usage, outcome: "error", errorMessage };
+				}
+				return { text: finalText, usage: event.message.usage, outcome: "done" };
 			} else if (event.type === "error") {
 				capture?.reply(event.error);
 				failure = new Error(event.error.errorMessage ?? event.reason);
-				const partial = textOf(event.error) || text;
+				const rawPartial = textOf(event.error) || text;
+				const partial = rawPartial.trim().length > 0 ? rawPartial : "";
 				if (event.reason === "aborted") return { text: partial, usage: event.error.usage, outcome: "aborted" };
 				return { text: partial, usage: event.error.usage, outcome: "error", errorMessage: event.error.errorMessage ?? "The model call failed." };
 			}
 		}
+		const fallbackText = text.trim().length > 0 ? text : "";
 		failure = new Error("The model stream ended without a result.");
-		return { text, outcome: "error", errorMessage: (failure as Error).message };
+		return { text: fallbackText, outcome: "error", errorMessage: (failure as Error).message };
 	} catch (err) {
+		const fallbackText = text.trim().length > 0 ? text : "";
 		failure = err;
-		if (opts.signal?.aborted) return { text, outcome: "aborted" };
-		return { text, outcome: "error", errorMessage: err instanceof Error ? err.message : String(err) };
+		if (opts.signal?.aborted) return { text: fallbackText, outcome: "aborted" };
+		return { text: fallbackText, outcome: "error", errorMessage: err instanceof Error ? err.message : String(err) };
 	} finally {
 		capture?.finish(failure);
 	}

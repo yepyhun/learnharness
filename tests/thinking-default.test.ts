@@ -20,8 +20,9 @@ describe("defaultOrderLevel — the ordering's first supported", () => {
 	});
 
 	it("a model without medium falls to the NEXT order entry it supports", () => {
-		// order: medium, low, high, minimal, xhigh, max — low wins here
-		assert.equal(defaultOrderLevel(tl(["minimal", "low", "high"])), "low");
+		// order: medium, high, low, minimal, xhigh, max — high wins before low
+		assert.equal(defaultOrderLevel(tl(["minimal", "low", "high"])), "high");
+		assert.equal(defaultOrderLevel(tl(["minimal", "low"])), "low");
 		assert.equal(defaultOrderLevel(tl(["high", "xhigh", "max"])), "high");
 	});
 
@@ -50,7 +51,7 @@ describe("populateLevel — an explicit pick always rides; absence populates", (
 	});
 
 	it("no explicit level populates the ordering's level (the fresh-pick case)", () => {
-		assert.equal(populateLevel(undefined, tl(["low", "high"])), "low");
+		assert.equal(populateLevel(undefined, tl(["low", "high"])), "high");
 	});
 
 	it("off as an explicit level rides when supported", () => {

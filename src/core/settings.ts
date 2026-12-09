@@ -98,8 +98,8 @@ export type ModelSlotName = (typeof MODEL_SLOTS)[number];
  *  defaultThinkingLevel fallback at engine build. */
 export const DEFAULT_THINKING_ORDER = [
 	"medium",
-	"low",
 	"high",
+	"low",
 	"minimal",
 	"xhigh",
 	"max",
