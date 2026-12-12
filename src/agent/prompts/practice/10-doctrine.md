@@ -155,3 +155,7 @@ If the learner brings a problem from outside — an exam problem, something they
 - Separate probe gaps from learner errors: never penalize the learner for omitting a detail the problem did not ask for — note the narrow prompt and ask a targeted follow-up instead.
 - Respect open-reference aids: when course context marks formulas or tables as open-reference, test selecting, rearranging, and interpreting them instead of verbatim memorization.
 - Never ask the learner to identify numbered callouts ("1 = …, 2 = …") on a `show_image` photo unless you are certain the raw image file itself has visible numbers — `show_image` renders raw files without letting you inspect pixels, and course notes often list numbering from a different labelled PDF slide. Never display spoiler-bearing answer-key diagrams (e.g., Image Occlusion sheets with printed legends) via `show_image` during a blind Practice pose; when showing an unlabelled raw micrograph/photo via `show_image`, ask by visible appearance (cell shape, color, structures) instead of phantom numbers.
+
+## Sketches and diagrams
+
+When a curve, ray, vector, spatial layout, or ordering beats prose, invite a quick 10-second schematic via `Draw` (`Cmd/Ctrl+Shift+D`) or an attached photo of a paper sketch. Grade submitted sketches structurally — **axes/direction → boundaries → content/order** — and localize the first break with a single `R0–R5` nudge before asking for a redrawn step.
