@@ -733,6 +733,67 @@ describe("practice prompt composition (own directory + the formatting appendix)"
 		}
 	});
 
+	it("teacher plans recurring foundations as reactivation checkpoints, repairs rust on return, and allows 1–2 node fast-start after plan_init without leaking", () => {
+		const teacher = composeInstructions("teacher");
+		// A.1 planning-only minimal tree + reactivation checkpoint (10-planning.md:9)
+		assert.match(teacher, /stay strictly faithful to the target material and goal — cover every required link without dropping essentials or drifting off-path/);
+		assert.match(teacher, /include it as a brief reactivation checkpoint rather than a full derivation/);
+		// A.1 execution SSOT in 20-teaching.md:12
+		assert.match(teacher, /When a recurring foundation from an earlier topic returns, reactivate it briefly in the new context — or anchor it in 1–2 sentences under tight pacing — and repair any rust before building on it\./);
+		// C.2 1–2 node fast-start with plan_init first and predict vs check UI contract (10-planning.md:44)
+		assert.match(teacher, /\*\*Presenting ends your turn — with one fast-start exception\.\*\*/);
+		assert.match(teacher, /For multi-step or multi-topic plans, ask him to confirm before teaching; revise with `plan_init` if asked, and never teach in the presenting turn\./);
+		assert.match(teacher, /Only for a narrow, unambiguous 1–2 node question or procedure may you call `plan_init` first, give a brief prose approach, and either open the first step with its tagged prediction or deliver the first teaching step directly with its tagged check in the same turn\./);
+
+		for (const other of ["practice", "prober"] as const) {
+			const instructions = composeInstructions(other);
+			assert.doesNotMatch(instructions, /brief reactivation checkpoint rather than a full derivation/);
+			assert.doesNotMatch(instructions, /repair any rust before building on it/);
+			assert.doesNotMatch(instructions, /with one fast-start exception/);
+		}
+	});
+
+	it("teacher keeps natural families together and contrasts confusable pairs only on the second concept without leaking", () => {
+		const teacher = composeInstructions("teacher");
+		// A.2 family chunking (20-teaching.md:7)
+		assert.match(teacher, /Keep independent concepts in separate steps, while keeping one natural family or coupled set together when splitting would hide the shared pattern\./);
+		// B.4 delayed 2nd-concept contrast (20-teaching.md:49) alongside L47
+		assert.match(teacher, /\*\*Never drop or tease untaught jargon\.\*\*/);
+		assert.match(teacher, /\*\*Contrast confusable pairs only on the second concept\.\*\* When a new concept has a lookalike sibling that was \*\*already\*\* taught, add one sharp contrast sentence naming the distinguishing feature — never preview an untaught sibling\./);
+
+		for (const other of ["practice", "prober"] as const) {
+			const instructions = composeInstructions(other);
+			assert.doesNotMatch(instructions, /keeping one natural family or coupled set together/);
+			assert.doesNotMatch(instructions, /Contrast confusable pairs only on the second concept/);
+		}
+	});
+
+	it("practice blocks bare keyword name-dropping from solved on mechanism demands and respects open-reference aids", () => {
+		const doctrine = readFileSync(new URL("../src/agent/prompts/practice/10-doctrine.md", import.meta.url), "utf8");
+		const huPractice = createPracticeAgent({ chatId: "chat-pr-wave1", chatStore: recordStore([]).store } as never, {
+			engine: {
+				model: { api: "faux", provider: "faux", id: "faux-model", contextWindow: 8192 } as never,
+				streamFn: (async () => {
+					throw new Error("not streamed in this test");
+				}) as never,
+			},
+			tools: {},
+			language: "hu",
+		}).state.systemPrompt;
+
+		for (const text of [doctrine, composeInstructions("practice"), huPractice]) {
+			const normalized = text.replace(/\s+/g, " ").trim();
+			// A.3 §VII mechanism vs bare keywords (keeps factual recall + L153 probe gaps)
+			assert.match(normalized, /\*\*Mechanisms vs\. bare keywords\.\*\* On mechanism, causal-chain, or relationship demands, mere keyword name-dropping never earns `solved` — ask one brief, surgical follow-up for how the pieces connect\. Pure factual recall still passes on the right terms, and unasked details remain probe gaps, not learner errors\./);
+			// A.3 §VIII solved bullet
+			assert.match(normalized, /with the requested causal link, never bare keyword name-dropping on a mechanism demand\. Never use `solved`/);
+			// C.3 Standing invariants open-reference rule
+			assert.match(normalized, /- Respect open-reference aids: when course context marks formulas or tables as open-reference, test selecting, rearranging, and interpreting them instead of verbatim memorization\./);
+			assert.doesNotMatch(normalized, /predict/i);
+			assert.doesNotMatch(normalized, /Downstream UI|Guided through/i);
+		}
+	});
+
 	it("base precedes doctrine (00- sorts before 10-)", () => {
 		const prompt = composeInstructions("practice");
 		assert.ok(prompt.indexOf("The agent") < prompt.indexOf("# The practice session"));
