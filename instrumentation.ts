@@ -2,12 +2,21 @@
  * must not prevent access to existing learning data or teaching/practice. */
 export async function register() {
 	if (process.env.NEXT_RUNTIME === "nodejs") {
+		const logTiming = process.env.NODE_ENV !== "test";
+		const origin = performance.now();
+		const mark = (label: string) => {
+			if (logTiming) console.log(`[startup] ${label} (+${Math.round(performance.now() - origin)}ms)`);
+		};
+		mark("instrumentation start");
 		const { initializeDesktopLifecycle } = await import("./src/server/desktop-lifecycle.ts");
 		initializeDesktopLifecycle();
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
 		initializeModelCatalog();
+		mark("model-catalog ready");
 		const { initializePlugins } = await import("./src/server/plugins.ts");
 		try { await initializePlugins(); }
 		catch (error) { console.error("[plugins] Initialization failed; plugin management will report the error:", error); }
+		mark("plugins ready");
+		mark("instrumentation done");
 	}
 }

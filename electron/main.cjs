@@ -963,6 +963,7 @@ async function main() {
 	const devUrl = process.env.LH_DEV_URL;
 	const serverPort = devUrl ? null : await pickDesktopPort({ env: process.env });
 	const url = devUrl ?? `http://127.0.0.1:${serverPort}`;
+	let startupOrigin = null;
 	if (!devUrl) {
 		desktopAPISecret = randomBytes(32).toString("hex");
 		// Before provider login. Main-process fetch cannot see NODE_USE_ENV_PROXY
@@ -992,16 +993,25 @@ async function main() {
 		});
 		log(`starting server: ${serverEntry()}`);
 		log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
+		startupOrigin = Date.now();
 		const startup = new AbortController();
 		const cancelStartup = () => startup.abort(new Error("Packaged startup cancelled by application quit"));
 		app.once("before-quit", cancelStartup);
 		try {
 			const child = await startServer(serverPort);
+			if (!startup.signal.aborted) log(`startup: server spawned (+${Date.now() - startupOrigin}ms)`);
 			await Promise.all([
-				waitUntilUp(url, 150, { signal: startup.signal, child }),
-				subscriptions.ready,
+				waitUntilUp(url, 150, { signal: startup.signal, child }).then((v) => {
+					if (!startup.signal.aborted) log(`startup: first HTTP ready (+${Date.now() - startupOrigin}ms)`);
+					return v;
+				}),
+				subscriptions.ready.then((v) => {
+					if (!startup.signal.aborted) log(`startup: subscriptions ready (+${Date.now() - startupOrigin}ms)`);
+					return v;
+				}),
 			]);
 			if (startup.signal.aborted) return;
+			log(`startup: server ready (+${Date.now() - startupOrigin}ms)`);
 			log(`server up: ${url}`);
 		} catch (error) {
 			if (!startup.signal.aborted) {
@@ -1132,6 +1142,10 @@ async function main() {
 		if (BrowserWindow.getAllWindows().length === 0) reopenWindow();
 	});
 	createWindow(url, firstWindow => {
+		if (startupOrigin !== null) {
+			const origin = startupOrigin;
+			firstWindow.webContents.once("did-finish-load", () => log(`startup: renderer loaded (+${Date.now() - origin}ms)`));
+		}
 		const fromFirstWindow = event => !firstWindow.isDestroyed() && event.sender === firstWindow.webContents &&
 			trustedSender(event, new URL(url).origin, BrowserWindow);
 		let messages;
