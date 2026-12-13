@@ -861,4 +861,17 @@ describe("practice prompt composition (own directory + the formatting appendix)"
 		assert.match(practice, /R0[–-]R5/, "practice sketch guidance must tie into R0–R5 nudges");
 		assert.doesNotMatch(practice, /predict/i, "practice prompt must remain free of /predict/i");
 	});
+
+	it("shared question craft enforces concise stems, 2x2 matrices, and selective Why?, while practice adds recall brevity and closing synthesis", () => {
+		for (const phase of ["prober", "teacher"] as const) {
+			const prompt = composeInstructions(phase);
+			assert.match(prompt, /Keep stems concise without narrative fluff or complex combinatorial \("I and II only"\) option encoding/);
+			assert.match(prompt, /clean 2×2 symmetric option matrix diagnoses both axes cleanly/);
+			assert.match(prompt, /request written reasoning \(`Why\?`\) selectively on confusable distinctions/);
+		}
+		const practice = composeInstructions("practice");
+		assert.match(practice, /On factual-recall or discrimination demands, keep both the stem and expected answer brief so parsing friction stays minimal/);
+		assert.match(practice, /Near the close of a single-topic arc for oral or narrative-explanation material, include one brief connected-structure recall so the learner rehearses fluent synthesis, not only isolated fragments\./);
+		assert.doesNotMatch(practice, /clean 2×2 symmetric option matrix/, "shared question-tools bullet must not leak into practice");
+	});
 });
