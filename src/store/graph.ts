@@ -47,7 +47,7 @@ import type {
 	CoverageEntry,
 	SessionCheckpoint,
 } from "../core/contracts.ts";
-import type { GraphStore } from "../core/ports.ts";
+import type { GraphStore, LedgerReadOptions } from "../core/ports.ts";
 
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
@@ -57,6 +57,10 @@ interface CachedFile<T> {
 	ino: bigint;
 	size: bigint;
 	value: T;
+}
+
+interface CachedLedger<T> extends CachedFile<T> {
+	hadSkippedLines: boolean;
 }
 
 function statMatches<T>(cached: CachedFile<T> | null | undefined, stat: fs.BigIntStats): cached is CachedFile<T> {
@@ -69,7 +73,7 @@ function statMatches<T>(cached: CachedFile<T> | null | undefined, stat: fs.BigIn
 	);
 }
 
-const ledgerCache = new Map<string, CachedFile<unknown[]>>();
+const ledgerCache = new Map<string, CachedLedger<unknown[]>>();
 let positionsCache: CachedFile<Record<string, Position>> | null = null;
 let sourcesCache: CachedFile<Record<string, NotesSource>> | null = null;
 
@@ -80,25 +84,41 @@ function appendLine<T>(file: string, record: T): void {
 	ledgerCache.delete(file);
 }
 
-function readRawLines(file: string): unknown[] {
+type RawLinesRead =
+	| { kind: "enoent" }
+	| { kind: "io_error" }
+	| { kind: "ok"; rows: unknown[]; hadSkippedLines: boolean };
+
+function readRawLines(file: string, strict: boolean): RawLinesRead {
 	let raw: string;
 	try {
 		raw = fs.readFileSync(file, "utf-8");
-	} catch {
-		return []; // no ledger yet — nothing has ever been emitted
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "enoent" };
+		if (strict) {
+			ledgerCache.delete(file);
+			throw error;
+		}
+		return { kind: "io_error" };
 	}
 	const out: unknown[] = [];
+	let hadSkippedLines = false;
 	for (const line of raw.split("\n")) {
 		const trimmed = line.trim();
 		if (trimmed.length === 0) continue;
 		try {
 			out.push(JSON.parse(trimmed));
-		} catch {
-			// Corrupt line: skip rather than fail the whole read — a torn
-			// append must never take the home graph down with it.
+		} catch (error) {
+			if (strict) {
+				ledgerCache.delete(file);
+				throw new Error(`Corrupt JSONL line in ${path.basename(file)}`, { cause: error });
+			}
+			// Corrupt line: skip in tolerant mode so a torn append never takes
+			// the home graph read down with it.
+			hadSkippedLines = true;
 		}
 	}
-	return out;
+	return { kind: "ok", rows: out, hadSkippedLines };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -107,27 +127,47 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 const isString = (v: unknown): v is string => typeof v === "string";
 
-/** Strict shape guards — anything not matching a W4 ledger shape is skipped. */
-function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
+/** Strict shape guards — tolerant reads skip corrupt/invalid rows without
+ *  caching I/O failures; strict reads throw before any destructive rewrite. */
+function readValid<T>(file: string, isValid: (v: unknown) => v is T, strict = false): T[] {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
 	let stat: fs.BigIntStats;
 	try {
 		stat = fs.statSync(file, { bigint: true });
-	} catch {
+	} catch (error) {
 		ledgerCache.delete(file);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		if (strict) throw error;
 		return [];
 	}
 	const cached = ledgerCache.get(file);
-	if (statMatches(cached, stat)) {
+	if (statMatches(cached, stat) && !(strict && cached.hadSkippedLines)) {
 		return structuredClone(cached.value as T[]);
 	}
-	const rows = readRawLines(file).filter(isValid);
+	const raw = readRawLines(file, strict);
+	if (raw.kind !== "ok") {
+		ledgerCache.delete(file);
+		return [];
+	}
+	let hadSkippedLines = raw.hadSkippedLines;
+	const rows: T[] = [];
+	for (const row of raw.rows) {
+		if (isValid(row)) {
+			rows.push(row);
+		} else if (strict) {
+			ledgerCache.delete(file);
+			throw new Error(`Invalid record in ${path.basename(file)}`);
+		} else {
+			hadSkippedLines = true;
+		}
+	}
 	ledgerCache.set(file, {
 		mtimeNs: stat.mtimeNs,
 		ctimeNs: stat.ctimeNs,
 		ino: stat.ino,
 		size: stat.size,
 		value: rows,
+		hadSkippedLines,
 	});
 	return structuredClone(rows);
 }
@@ -178,8 +218,8 @@ export const graphStore: GraphStore = {
 	/** Raw node lines in append order. A node id may appear on more than
 	 *  one line (a later session's LINK-append: phrasings + provenance); the
 	 *  derivation (core/graph.ts getGraph) merges lines by id. */
-	readNodes(): GraphNode[] {
-		return readValid(LEDGER_FILES.nodes, isGraphNode);
+	readNodes(options?: LedgerReadOptions): GraphNode[] {
+		return readValid(LEDGER_FILES.nodes, isGraphNode, options?.strict === true);
 	},
 
 	/** Append one chain ASSERTION; readers merge lines by (premises,
@@ -187,22 +227,22 @@ export const graphStore: GraphStore = {
 	appendChain(assertion: GraphChain): void {
 		appendLine(LEDGER_FILES.chains, assertion);
 	},
-	readChains(): GraphChain[] {
-		return readValid(LEDGER_FILES.chains, isGraphChain);
+	readChains(options?: LedgerReadOptions): GraphChain[] {
+		return readValid(LEDGER_FILES.chains, isGraphChain, options?.strict === true);
 	},
 
 	appendCheckpoint(checkpoint: SessionCheckpoint): void {
 		appendLine(LEDGER_FILES.sessions, checkpoint);
 	},
-	readCheckpoints(): SessionCheckpoint[] {
-		return readValid(LEDGER_FILES.sessions, isCheckpoint);
+	readCheckpoints(options?: LedgerReadOptions): SessionCheckpoint[] {
+		return readValid(LEDGER_FILES.sessions, isCheckpoint, options?.strict === true);
 	},
 
 	appendCoverage(entry: CoverageEntry): void {
 		appendLine(LEDGER_FILES.coverage, entry);
 	},
-	readCoverage(): CoverageEntry[] {
-		return readValid(LEDGER_FILES.coverage, isCoverageEntry);
+	readCoverage(options?: LedgerReadOptions): CoverageEntry[] {
+		return readValid(LEDGER_FILES.coverage, isCoverageEntry, options?.strict === true);
 	},
 
 	// ── imported-notes bookkeeping (config.SOURCES_FILE — a JSON map) ──
