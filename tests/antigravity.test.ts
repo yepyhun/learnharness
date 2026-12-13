@@ -64,6 +64,7 @@ const { settingsStore } = await import("../src/store/settings.ts");
 const { chatStore } = await import("../src/store/chats.ts");
 const { PUT: putSettingsSection } = await import("../app/api/settings/[section]/route.ts");
 const { PUT: putChatSettings } = await import("../app/api/chats/[id]/settings/route.ts");
+const { GET: getModelsRoute } = await import("../app/api/models/route.ts");
 const { antigravityStatusLabel } = await import("../components/settings/antigravity-status.tsx");
 
 const model = ANTIGRAVITY_MODELS[0]!;
@@ -2065,6 +2066,34 @@ test("T2: cross-bundle globalThis cache, single-flight race (including force), T
 	await inFlightChat;
 	const chatPutRes = await chatPutPromise;
 	assert.equal(chatPutRes.status, 200, "cold-start PUT /api/chats/[id]/settings must await Antigravity catalog refresh before validation");
+
+	// 7) S4: GET /api/models returns immediately without awaiting a slow Antigravity CLI refresh
+	resetAntigravityModelsCache();
+	let resolveSlowGet!: (res: { stdout: string; stderr: string }) => void;
+	const inFlightSlowGet = refreshAntigravityModels({
+		binary: resolvedBin,
+		exec: () => new Promise((r) => { resolveSlowGet = r; }),
+	});
+	const fastResult = await Promise.race([
+		getModelsRoute(),
+		new Promise<"timed_out">((r) => setTimeout(() => r("timed_out"), 250)),
+	]);
+	assert.notEqual(fastResult, "timed_out", "GET /api/models must return immediately without awaiting slow agy models CLI");
+	const fastRes = fastResult as Response;
+	assert.equal(fastRes.status, 200);
+	const fastBody = (await fastRes.json()) as { models: Array<{ provider: string; id: string }> };
+	assert.ok(
+		fastBody.models.some((m) => m.provider === "antigravity" && m.id === ANTIGRAVITY_MODELS[0]!.id),
+		"cold-start GET /api/models immediately serves static/cached Antigravity models",
+	);
+	resolveSlowGet({ stdout: "gemini-5-nova-low\ngemini-5-nova-high\n", stderr: "" });
+	await inFlightSlowGet;
+	const refreshedRes = await getModelsRoute();
+	const refreshedBody = (await refreshedRes.json()) as { models: Array<{ provider: string; id: string }> };
+	assert.ok(
+		refreshedBody.models.some((m) => m.provider === "antigravity" && m.id === "gemini-5-nova"),
+		"subsequent GET /api/models serves dynamically discovered models after background refresh completes",
+	);
 
 	setAntigravityModels(null);
 });

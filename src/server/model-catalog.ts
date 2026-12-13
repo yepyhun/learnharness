@@ -53,14 +53,19 @@ export function chatGPTSupportedModels(): Model<"openai-responses">[] {
 	return [...bundled, ...backports];
 }
 
-export async function refreshConnectionCatalog(provider?: string, { notifyCatalogReaders = true } = {}): Promise<void> {
+export async function refreshConnectionCatalog(
+	provider?: string,
+	{ notifyCatalogReaders = true, backgroundAntigravity = false } = {},
+): Promise<void> {
+	const shouldRefreshAntigravity = (!provider || provider === ANTIGRAVITY_PROVIDER) && antigravityAvailable();
+	if (shouldRefreshAntigravity && backgroundAntigravity) {
+		void refreshAntigravityModels().catch(() => {});
+	}
 	await Promise.all([
 		// The subscription bridge trusts only known OpenAI Responses metadata.
 		!provider || provider === "chatgpt" ? refreshChatGPTModels(chatGPTSupportedModels(), notifyCatalogReaders) : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
-		!provider || provider === ANTIGRAVITY_PROVIDER
-			? (antigravityAvailable() ? refreshAntigravityModels() : Promise.resolve())
-			: Promise.resolve(),
+		shouldRefreshAntigravity && !backgroundAntigravity ? refreshAntigravityModels() : Promise.resolve(),
 	]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
