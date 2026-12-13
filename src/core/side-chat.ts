@@ -29,6 +29,7 @@ import type { LhViewMessage, LhViewPart } from "./view.ts";
 import {
 	activeProblemOccurrenceOf,
 	activeProblemOf,
+	concludeAmendmentsOf,
 	failedOutputCallIds,
 	newMessageId,
 	PRACTICE_CONCLUDE_TOOL,
@@ -683,6 +684,7 @@ export function sideChatLessonDocument(messages: readonly LhMessage[]): string {
 	const openQuestions = new Set(questionCallsOf(messages).filter((c) => c.status === "answerable").map((c) => c.toolCallId));
 	const activeProblem = activeProblemOf(messages)?.toolCallId ?? null;
 	const failedOutputs = failedOutputCallIds(messages);
+	const concludeAmendments = concludeAmendmentsOf(messages);
 	// An assessment can outlive the retained tail: keep its visible question
 	// or statement without recovering the private summary or answer key.
 	for (const question of pluginQuestions) {
@@ -739,7 +741,7 @@ export function sideChatLessonDocument(messages: readonly LhMessage[]): string {
 				if (md) blocks.push(md);
 			} else if (result.toolName === PRACTICE_CONCLUDE_TOOL) {
 				// Concluded: the shared engine reveals the committed solution.
-				const md = messageMarkdown(m, m.id, false, { messages, calls, failedOutputCalls: failedOutputs });
+				const md = messageMarkdown(m, m.id, false, { messages, calls, failedOutputCalls: failedOutputs, concludeAmendments });
 				if (md) blocks.push(md);
 			} else if (result.toolName === SHOW_IMAGE_TOOL) {
 				const md = showImageMarkdown(result.details);

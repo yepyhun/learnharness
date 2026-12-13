@@ -275,6 +275,7 @@ async function connectBrowserService(): Promise<ConnectedBrowserService | null> 
 				// always present in a real process.env.
 				env: browserServiceSpawnEnv(process.env) as NodeJS.ProcessEnv,
 				stdio: ["ignore", "pipe", "pipe", "ipc"] as const,
+				windowsHide: true,
 			});
 		} catch (error) {
 			removeBrowserServiceProfile(profileDir);
