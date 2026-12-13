@@ -10,7 +10,7 @@ import { SubmittedImages } from "./submitted-images";
 import { usePageSurfaceBoundary, SurfaceRegion } from "./plugin-surfaces";
 import { findSurfaceBoundary } from "./plugin-surface-targets";
 import { scheduleOpeningSubmission } from "./plugin-submission-opening";
-import { activeProblemOccurrenceOf, buildAnswer, toClientQuestion, type PluginSubmission, type PluginSubmissionTarget, type QuestionData } from "@/src/core";
+import { activeProblemOccurrenceOf, buildAnswer, settledPracticeMessageIds, toClientQuestion, type PluginSubmission, type PluginSubmissionTarget, type QuestionData } from "@/src/core";
 import { validatePluginBuiltinSubmissionAnswer } from "@/src/core";
 import { visibleQueuedSteers } from "@/components/session-core";
 const SetupDialog = lazy(() =>
@@ -1716,9 +1716,11 @@ export function Chat({
 	};
 
 	usePluginShortcutPage(`/chat/${encodeURIComponent(chatId)}`, captureActionContext);
-	const transcriptDecorationScope: PluginInlineDecoratorScope = kind === "practice"
-		? (activeProblem ? "practice:prompt" : "practice:settled")
-		: "teaching:settled";
+	const settledPracticeIds = useMemo<ReadonlySet<string> | null>(() => {
+		if (kind !== "practice" || !activeProblem) return null;
+		if (!activeProblemOccurrence) return new Set<string>();
+		return settledPracticeMessageIds(nativeMessages, activeProblemOccurrence);
+	}, [kind, activeProblem, activeProblemOccurrence, nativeMessages]);
 	const sideThreadDecorationScope: PluginInlineDecoratorScope = kind === "practice"
 		? (activeProblem ? "practice:prompt" : "practice:settled")
 		: (pending || pluginOwnsDock ? "teaching:prompt" : "teaching:settled");
@@ -2080,9 +2082,12 @@ export function Chat({
 													case "text": {
 														const sourceId = textPartMessageId(part.id);
 														const anchor = sourceId && sourceTextParts.get(sourceId) === part.id ? messageAnchorId(sourceId) : undefined;
+														const textDecorationScope: PluginInlineDecoratorScope = kind === "practice"
+															? (settledPracticeIds ? (sourceId && settledPracticeIds.has(sourceId) ? "practice:settled" : "practice:prompt") : "practice:settled")
+															: "teaching:settled";
 														return (
 															<div key={part.id || pi} id={anchor} data-source-message-id={sourceId ?? undefined} className="lh-source-passage">
-																<MessageResponse streaming={streamingMarkdown} decorationScope={transcriptDecorationScope}>{part.text}</MessageResponse>
+																<MessageResponse streaming={streamingMarkdown} decorationScope={textDecorationScope}>{part.text}</MessageResponse>
 															</div>
 														);
 													}
