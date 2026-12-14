@@ -618,6 +618,27 @@ describe("adaptive teach prompt overrides (8-row composition matrix + token-delt
 		assert.ok(toolOverheadChars > 0, "adaptive tool-schema overhead is honestly nonzero (adds explain tool schema)");
 		assert.ok(toolOverheadChars < 4000, `adaptive tool-schema overhead (${toolOverheadChars} chars) remains compact`);
 	});
+
+	it("requires the first teaching turn after plan approval to end with a tagged check (no prose-only stop)", () => {
+		const teachingPath = path.resolve(import.meta.dirname, "../src/agent/prompts/teacher/20-teaching.md");
+		const teachingSource = fs.readFileSync(teachingPath, "utf8");
+		const teacherComposed = teacherAgent.composeInstructions("teacher");
+		const firstTurnRule = /first turn after plan approval[^\n]*opening step[^\n]*tagged check[^\n]*never prose alone[^\n]*predict/i;
+
+		for (const [label, text] of [
+			["teacher/20-teaching.md", teachingSource],
+			["composeInstructions(teacher)", teacherComposed],
+		] as const) {
+			assert.match(text, firstTurnRule, `${label} must require the first turn after plan approval to end with a tagged check (never prose alone unless predicting)`);
+		}
+		for (const kind of ["prober", "practice"] as const) {
+			assert.doesNotMatch(
+				teacherAgent.composeInstructions(kind),
+				firstTurnRule,
+				`${kind} must not inherit the Teacher post-plan-approval pacing rule`,
+			);
+		}
+	});
 });
 
 describe("test isolation (the suite must never touch real user data)", () => {
