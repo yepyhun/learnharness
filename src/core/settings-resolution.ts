@@ -46,6 +46,7 @@ import {
 	type ModelSlot,
 	type ModelSlotName,
 	type RoleModelOverride,
+	type TeacherQuestionMode,
 	type UserSettings,
 } from "./settings.ts";
 
@@ -98,6 +99,8 @@ export interface EffectiveSettings {
 		graphTools: { enabled?: boolean };
 		/** Optional explicit response language (absent/undefined = Auto). */
 		language?: string;
+		/** Optional Teacher quizzing mode (absent/undefined falls back to tools.explain). */
+		teachQuestionMode?: TeacherQuestionMode;
 	};
 	/** The resolved strong/cheap/vision slots: each tier's concrete model or
 	 *  NULL when the tier holds no model (no factory floor — BYOK all the
@@ -217,6 +220,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 			search: agent.search ?? {},
 			graphTools: agent.graphTools ?? {},
 			...(agent.language !== undefined ? { language: agent.language } : {}),
+			...(agent.teachQuestionMode !== undefined ? { teachQuestionMode: agent.teachQuestionMode } : {}),
 		},
 		models: {
 			strong: resolveSlot(modelsSection.strong),
@@ -300,6 +304,13 @@ export function graphToolsEnabled(effective: {
 	agent: { graphTools: { enabled?: boolean } };
 }): boolean {
 	return effective.graph.enabled && (effective.agent.graphTools.enabled ?? true);
+}
+
+/** Resolve the effective Teacher quizzing mode from persisted/effective agent settings. */
+export function resolveTeacherQuestionMode(
+	agent?: Pick<AgentSettings, "teachQuestionMode" | "tools">,
+): TeacherQuestionMode {
+	return agent?.teachQuestionMode ?? (agent?.tools?.explain === true ? "free" : "choice");
 }
 
 
