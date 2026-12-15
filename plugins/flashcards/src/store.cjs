@@ -46,9 +46,15 @@ function migrate(state) {
   }
   // Ratings/timing/schedule snapshots suffice for statistics and retry receipts.
   for (const r of state.reviews) for (const key of ['question', 'answer']) if (Object.hasOwn(r, key)) { delete r[key]; changed = true; }
+  // Backfill default retention only when absent; preserve explicit persisted values without bumping revision.
+  if (state.settings && state.settings.retention === undefined) {
+    state.settings.retention = DEFAULT_RETENTION;
+    changed = true;
+  }
   return changed;
 }
-const defaults = () => ({ retention: 0.9, learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, fuzz: false, chunkBudget: 4000, modelOverride: null });
+const DEFAULT_RETENTION = 0.87;
+const defaults = () => ({ retention: DEFAULT_RETENTION, learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, fuzz: false, chunkBudget: 4000, modelOverride: null });
 function openStore(directory) {
   fs.mkdirSync(directory, { recursive: true });
   const file = path.join(directory, 'flashcards.json');
@@ -84,4 +90,4 @@ function openStore(directory) {
     },
   };
 }
-module.exports = { openStore, defaults };
+module.exports = { openStore, defaults, DEFAULT_RETENTION };

@@ -75,7 +75,7 @@ function validateFileInput(input) {
 const estimate = prompt => Math.ceil(Buffer.byteLength(instructions + JSON.stringify(resultSchema) + prompt, 'utf8') / 3) + 256;
 function prepareFileChunks(options) {
   const { name, markdown } = validateFileInput(options);
-  const { chunkBudget, ranges, customInstructions } = options;
+  const { chunkBudget, ranges, customInstructions, focusProfile } = options;
   if (!Number.isSafeInteger(chunkBudget) || chunkBudget < 1) fail('Input budget must be a positive safe whole number.');
   const boundary = offset => !(offset > 0 && offset < markdown.length && high(markdown.charCodeAt(offset - 1)) && low(markdown.charCodeAt(offset)));
   if (ranges !== undefined && !Array.isArray(ranges)) fail('Source ranges must be an array.');
@@ -86,7 +86,7 @@ function prepareFileChunks(options) {
   const ordered = [...spans].sort((a, b) => a.start - b.start);
   if (ordered.some((span, index) => index && span.start < ordered[index - 1].end)) fail('Source ranges must not overlap.');
   const plan = (start, end) => {
-    const input = { name, markdown: markdown.slice(start, end) }, prompt = promptFor(input, customInstructions);
+    const input = { name, markdown: markdown.slice(start, end) }, prompt = promptFor(input, customInstructions, focusProfile);
     return { start, end, input, prompt, tokens: estimate(prompt) };
   };
   // Match core extraction's source-only chars/4 budget. Filename, JSON

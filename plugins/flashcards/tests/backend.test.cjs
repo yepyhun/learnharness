@@ -700,7 +700,7 @@ test('graph preflight retains full-request estimates but leaves context fit to n
   const h = harness(t);
   await h.call('save-settings', { chunkBudget: 1 });
   const [input] = pack(h.graph, ['p1'], { settings: { ...defaults(), chunkBudget: 1 }, propositions: {} });
-  const tokens = estimate(input);
+  const tokens = estimate(input, undefined, 'outline_traps');
   h.catalog.models[0].contextWindow = tokens - 1;
   const plan = await h.call('preflight', { propositionIds: ['p1'] });
   assert.equal(plan.chunkCount, 1); assert.equal(plan.estimatedTokens, tokens); assert.ok(tokens > 1);
@@ -1388,7 +1388,8 @@ test('customInstructions validate, normalize, inject into graph/file/retry promp
   await flush();
   const baseTask = h.workers.service.list().at(-1);
   assert.equal(baseTask.prompt.includes('## Learner card preferences'), false);
-  assert.equal(baseTask.prompt.split('\n').length, 2);
+  assert.ok(baseTask.prompt.includes('## Focus profile (outline_traps)'));
+  assert.ok(baseTask.prompt.includes('## Task and source data\n'));
   await h.complete(baseTask, result(cards('p1', 'Q1')));
 
   // Normalize CRLF + trim on save; blank / whitespace / null deletes the key.

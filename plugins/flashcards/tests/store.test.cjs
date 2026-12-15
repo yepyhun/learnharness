@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { openStore } = require('../src/store.cjs');
+const { openStore, defaults, DEFAULT_RETENTION } = require('../src/store.cjs');
 
 function directory(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flashcards-store-test-'));
@@ -116,4 +116,66 @@ test('stores without customInstructions open without revision bump and customIns
   const cleared = openStore(dir);
   assert.equal(Object.hasOwn(cleared.get().settings, 'customInstructions'), false);
   assert.equal(cleared.get().revision, baselineRevision + 2);
+});
+
+test('P2.2 default retention is 0.87 for new or missing-retention stores, while persisted explicit values stay untouched with zero revision bump', t => {
+  assert.equal(DEFAULT_RETENTION, 0.87);
+  assert.equal(defaults().retention, 0.87);
+
+  // New store starts at 0.87
+  const freshDir = directory(t);
+  const fresh = openStore(freshDir);
+  assert.equal(fresh.get().settings.retention, 0.87);
+
+  // Persisted stores with explicit 0.9 or 0.93 preserve exact values with zero revision bump
+  for (const explicit of [0.9, 0.93]) {
+    const dir = directory(t), file = path.join(dir, 'flashcards.json');
+    const persisted = {
+      version: 1,
+      revision: 7,
+      settings: { retention: explicit, learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, fuzz: false, chunkBudget: 4000, modelOverride: null },
+      decks: [],
+      propositions: {},
+      reviews: [],
+      batches: [],
+    };
+    const bytes = JSON.stringify(persisted);
+    fs.writeFileSync(file, bytes);
+    const opened = openStore(dir);
+    assert.equal(opened.get().settings.retention, explicit);
+    assert.equal(opened.get().revision, 7);
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+  }
+
+  // Persisted store missing retention gets 0.87 backfilled cleanly
+  const missingDir = directory(t), missingFile = path.join(missingDir, 'flashcards.json');
+  const withoutRetention = {
+    version: 1,
+    revision: 3,
+    settings: { learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, fuzz: false, chunkBudget: 4000, modelOverride: null },
+    decks: [{ id: 'd1', name: 'Topic deck', meta: { courseId: 'c1', topicId: 't1' }, newLimit: 20, propositionIds: ['freeze:1'] }],
+    propositions: {
+      'freeze:1': {
+        id: 'freeze:1',
+        origin: 'freeze',
+        name: 'Threshold',
+        statement: 'Critical value is 42.',
+        freezeMeta: { sourceKind: 'session', courseId: 'c1', topicId: 't1', chatId: 'chat1', proposalId: 'prop1', mistakeId: 'm1' },
+        cues: [{ id: 'cue1', question: 'What threshold triggers X?', answer: '42', latestRating: null }],
+        schedule: { due: 0, stability: 0, difficulty: 0, elapsed_days: 0, scheduled_days: 0, reps: 0, lapses: 0, learning_steps: 0, state: 0, last_review: null },
+        firstReviewedAt: null,
+        learningCueId: null,
+        version: 1,
+      },
+    },
+    reviews: [],
+    batches: [],
+  };
+  fs.writeFileSync(missingFile, JSON.stringify(withoutRetention));
+  const reopened = openStore(missingDir);
+  assert.equal(reopened.get().settings.retention, 0.87);
+  assert.deepEqual(reopened.get().decks[0].meta, { courseId: 'c1', topicId: 't1' });
+  assert.deepEqual(reopened.get().propositions['freeze:1'].freezeMeta, {
+    sourceKind: 'session', courseId: 'c1', topicId: 't1', chatId: 'chat1', proposalId: 'prop1', mistakeId: 'm1',
+  });
 });

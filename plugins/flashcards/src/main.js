@@ -3,6 +3,7 @@ import { createReviewController } from './review.js';
 import { mountDashboard } from './dashboard.js';
 import { buildPracticeCards } from './practice-queue.js';
 import { uuid } from './uuid.js';
+import { draftMistrackerCards } from './mistracker-draft.cjs';
 
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -10,10 +11,36 @@ const el = (tag, className, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
+function setSelectValue(select, value) {
+  for (const opt of select.querySelectorAll('option')) {
+    if (opt.value === value) {
+      opt.setAttribute('selected', '');
+      opt.selected = true;
+    } else {
+      opt.removeAttribute('selected');
+      opt.selected = false;
+    }
+  }
+  const matched = [...select.querySelectorAll('option')].find(opt => opt.value === value);
+  if (matched) { matched.setAttribute('selected', ''); matched.selected = true; }
+  try { select.value = value; } catch { /* linkedom exposes readonly HTMLSelectElement.value */ }
+}
+function getSelectValue(select) {
+  const selected = [...select.querySelectorAll('option')].find(opt => opt.selected);
+  if (selected) return selected.value;
+  return typeof select.value === 'string' ? select.value : '';
+}
 const message = error => error instanceof Error ? error.message : String(error);
 const generationSummary = (source, tokens) => `${source} (approximately ${tokens.toLocaleString()} input tokens)`;
 const flashcardsIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M7 4h12a1 1 0 0 1 1 1v12"/><rect x="3" y="8" width="14" height="13" rx="2"/><path d="M6 12h8M6 16h5"/></svg>';
+const freezeIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07M2 12h20"/></svg>';
 const trashIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
+const FOCUS_PROFILES = [
+  { value: 'outline_traps', label: 'Topic outline + arbitrary names & traps' },
+  { value: 'concise', label: 'Fragile names & facts only' },
+  { value: 'full', label: 'Full coverage' },
+];
+const MISTRACKER_PROBE_TIMEOUT_MS = 2500;
 const deletionBlocked = 'Wait for generation to finish or cancel it before deleting content.';
 const activeBatch = batch => batch && ['running', 'pending', 'queued', 'cancelling'].includes(batch.status);
 function lifetime(...parents) {
@@ -124,27 +151,380 @@ export function activate(ctx) {
     } }, { signal: parentSignal });
     return widget(handle, parentSignal);
   }
+  function renderBulkConfirmation({ root, actions, signal: ds, run, close, initialPreflight, summaryClass, summaryFor, notices = [], rePreflight, onStarted }) {
+    let current = initialPreflight;
+    let requestId = uuid();
+    let focusProfile = current.focusProfile || 'outline_traps';
+    let thinkingCap = null;
+    let reloading = false;
+    let seq = 0;
+
+    const summary = el('p', summaryClass ? `fc-muted ${summaryClass}` : 'fc-muted', summaryFor(current));
+    root.append(summary);
+    for (const notice of notices) root.append(el('p', 'fc-muted', notice));
+
+    const profileField = el('label', 'fc-field fc-focus-profile-field');
+    profileField.append(el('span', 'fc-label', 'Focus profile'));
+    const profileSelect = el('select', 'fc-input fc-focus-profile-select');
+    for (const option of FOCUS_PROFILES) {
+      const opt = el('option', '', option.label);
+      opt.value = option.value;
+      profileSelect.append(opt);
+    }
+    setSelectValue(profileSelect, focusProfile);
+    profileField.append(profileSelect);
+    root.append(profileField);
+
+    const estimateBox = el('dl', 'fc-estimate-box');
+    root.append(estimateBox);
+
+    const warningBox = el('div', 'fc-warning-box');
+    const warningText = el('p', 'fc-warning-banner');
+    const capLabel = el('label', 'fc-check fc-thinking-cap-check');
+    const capCheckbox = el('input'); capCheckbox.type = 'checkbox';
+    capLabel.append(capCheckbox, document.createTextNode('Cap thinking to medium for this batch'));
+    const confirmLabel = el('label', 'fc-check fc-high-cost-confirm');
+    const confirmCheckbox = el('input'); confirmCheckbox.type = 'checkbox';
+    const confirmText = el('span');
+    confirmLabel.append(confirmCheckbox, confirmText);
+    warningBox.append(warningText, capLabel, confirmLabel);
+    root.append(warningBox);
+
+    const rePreflightError = el('p', 'fc-error');
+    root.append(rePreflightError);
+
+    const startButton = button(actions, 'Start', run(async () => {
+      if (reloading || (current.highCostWarning && !confirmCheckbox.checked)) return;
+      const state = await ctx.call('start-generation', { preflightId: current.id, requestId });
+      if (ds.aborted) return;
+      publish(state); close(); onStarted?.(state);
+    }), ds, { variant: 'default' });
+
+    function updateEstimateUI() {
+      summary.textContent = summaryFor(current);
+      estimateBox.replaceChildren();
+      const rows = [
+        ['Chunks / background workers', String(current.chunkCount ?? 1)],
+        ['Model & thinking', `${current.modelLabel || 'Configured model'}${current.thinkingLevel ? ` (${current.thinkingLevel})` : ''}`],
+        ['Estimated input tokens', `~${Number(current.estimatedTokens || 0).toLocaleString()}`],
+      ];
+      if (current.estimatedCards && Number.isFinite(current.estimatedCards.min) && Number.isFinite(current.estimatedCards.max)) {
+        rows.push(['Estimated cards', `${current.estimatedCards.min}–${current.estimatedCards.max}`]);
+      }
+      for (const [term, value] of rows) {
+        const row = el('div', 'fc-estimate-row');
+        row.append(el('dt', '', term), el('dd', '', value));
+        estimateBox.append(row);
+      }
+
+      const showWarning = !!current.highCostWarning;
+      const showBox = showWarning || thinkingCap === 'medium';
+      warningBox.hidden = !showBox;
+      warningText.hidden = !showWarning;
+      confirmLabel.hidden = !showWarning;
+      if (showWarning) {
+        const workers = current.chunkCount ?? 1;
+        warningText.textContent = `High-cost batch: ${workers} background ${workers === 1 ? 'worker' : 'workers'}${current.thinkingLevel ? ` at ${current.thinkingLevel} thinking` : ''}.`;
+        confirmText.textContent = `I understand this will launch ${workers} background ${workers === 1 ? 'worker' : 'workers'}`;
+      }
+      startButton.update({ disabled: reloading || (showWarning && !confirmCheckbox.checked) });
+    }
+
+    async function refreshPreflight() {
+      if (typeof rePreflight !== 'function') return;
+      const ticket = ++seq;
+      reloading = true;
+      rePreflightError.textContent = '';
+      profileSelect.disabled = true;
+      capCheckbox.disabled = true;
+      updateEstimateUI();
+      try {
+        const next = await rePreflight({ focusProfile, thinkingCap });
+        if (ds.aborted || ticket !== seq) return;
+        current = next;
+        requestId = uuid();
+        confirmCheckbox.checked = false;
+      } catch (cause) {
+        if (!ds.aborted && ticket === seq) rePreflightError.textContent = message(cause);
+      } finally {
+        if (!ds.aborted && ticket === seq) {
+          reloading = false;
+          profileSelect.disabled = false;
+          capCheckbox.disabled = false;
+          updateEstimateUI();
+        }
+      }
+    }
+
+    profileSelect.addEventListener('change', () => {
+      focusProfile = getSelectValue(profileSelect) || 'outline_traps';
+      void refreshPreflight();
+    }, { signal: ds });
+    capCheckbox.addEventListener('change', () => {
+      thinkingCap = capCheckbox.checked ? 'medium' : null;
+      void refreshPreflight();
+    }, { signal: ds });
+    confirmCheckbox.addEventListener('change', () => { updateEstimateUI(); }, { signal: ds });
+
+    updateEstimateUI();
+  }
+
   async function confirmGeneration(propositionIds, signal, showError) {
+    const ids = [...propositionIds];
     try {
-      const preflight = await ctx.call('preflight', { propositionIds: [...propositionIds] });
+      const preflight = await ctx.call('preflight', { propositionIds: ids });
       if (signal.aborted) return;
-      const requestId = uuid();
       dialog('Generate flashcards', signal, ({ root, actions, signal: ds, run, close }) => {
-        root.append(el('p', 'fc-muted', generationSummary(`${preflight.propositionCount} propositions`, preflight.estimatedTokens)));
-        button(actions, 'Start', run(async () => { if (await mutate('start-generation', { preflightId: preflight.id, requestId }, ds)) close(); }), ds, { variant: 'default' });
+        renderBulkConfirmation({
+          root, actions, signal: ds, run, close,
+          initialPreflight: preflight,
+          summaryFor: pf => generationSummary(`${pf.propositionCount} propositions`, pf.estimatedTokens),
+          rePreflight: opts => ctx.call('preflight', { propositionIds: ids, ...opts }),
+        });
       });
     } catch (error) { if (!signal.aborted) showError(message(error)); }
   }
-  function confirmFileGeneration(preflight, notices, signal, onStarted) {
-    const requestId = uuid();
+  function confirmFileGeneration(preflight, notices, signal, onStarted, rePreflight) {
     dialog('Generate flashcards', signal, ({ root, actions, signal: ds, run, close }) => {
-      root.append(el('p', 'fc-muted fc-file-name', generationSummary(preflight.name, preflight.estimatedTokens)));
-      for (const notice of notices) root.append(el('p', 'fc-muted', notice));
-      button(actions, 'Start', run(async () => {
-        const state = await ctx.call('start-generation', { preflightId: preflight.id, requestId });
+      renderBulkConfirmation({
+        root, actions, signal: ds, run, close,
+        initialPreflight: preflight,
+        summaryClass: 'fc-file-name',
+        summaryFor: pf => generationSummary(pf.name, pf.estimatedTokens),
+        notices,
+        rePreflight,
+        onStarted,
+      });
+    });
+  }
+
+  function renderProposalCommitDialog({ title, parentSignal, loadProposals, sourceKind, meta, emptyMessage, commitVerb = 'Freeze', onManualFallback }) {
+    dialog(title, parentSignal, ({ root, actions, signal: ds, run, close }) => {
+      root.classList.add('fc-freeze-dialog');
+      const status = el('p', 'fc-muted', 'Extracting fragile facts…');
+      const body = el('div', 'fc-freeze-body');
+      root.append(status, body);
+
+      let entries = [];
+      let decks = [];
+      let suggestedDeck = { name: 'Frozen cards' };
+      let deckSelect = null;
+      let loaded = false;
+      const requestId = uuid();
+
+      const commitButton = button(actions, `${commitVerb} 0 cards`, run(async () => {
+        if (!loaded) return;
+        const selected = entries
+          .filter(item => item.checkbox.checked)
+          .map(item => ({
+            question: item.question.value.trim(),
+            answer: item.answer.value.trim(),
+            name: item.proposal.name,
+            statement: item.proposal.statement,
+            ...(item.proposal.mistakeId ? { mistakeId: item.proposal.mistakeId } : {}),
+          }));
+        if (!selected.length) throw new Error('Select at least one card.');
+        const selectedDeckValue = deckSelect ? (getSelectValue(deckSelect) || '__new__') : '__new__';
+        const deckPayload = selectedDeckValue === '__new__'
+          ? { deckSpec: { name: suggestedDeck.name || 'Frozen cards', ...(suggestedDeck.sourceId ? { sourceId: suggestedDeck.sourceId } : {}) } }
+          : { deckId: selectedDeckValue };
+        const committed = await ctx.call('commit-freeze', {
+          requestId,
+          ...deckPayload,
+          sourceKind,
+          ...(meta ? { meta } : {}),
+          cards: selected,
+        });
         if (ds.aborted) return;
-        publish(state); close(); onStarted(state);
-      }), ds, { variant: 'default' });
+        publish(committed.state);
+        close();
+      }), ds, { variant: 'default', disabled: true });
+
+      const updateCommitLabel = () => {
+        const count = entries.filter(item => item.checkbox.checked).length;
+        commitButton.update({
+          label: `${commitVerb} ${count} ${count === 1 ? 'card' : 'cards'}`,
+          disabled: !loaded || count === 0,
+        });
+      };
+
+      const renderLoaded = result => {
+        if (ds.aborted) return;
+        loaded = true;
+        body.replaceChildren();
+        entries = [];
+        suggestedDeck = result.suggestedDeck || suggestedDeck;
+
+        const infoParts = [];
+        if (result.modelLabel) infoParts.push(`${result.modelLabel}${result.thinkingLevel ? ` (${result.thinkingLevel})` : ''}`);
+        if (result.skippedDuplicateCount > 0) infoParts.push(`${result.skippedDuplicateCount} duplicate ${result.skippedDuplicateCount === 1 ? 'card' : 'cards'} skipped`);
+        status.textContent = infoParts.join(' · ');
+
+        const proposals = Array.isArray(result.proposals) ? result.proposals : [];
+        if (!proposals.length) {
+          body.append(el('p', 'fc-muted', emptyMessage || 'No fragile facts or unresolved confusions found. Nothing needs to be memorized.'));
+          if (typeof onManualFallback === 'function') {
+            const fallbackRow = el('div', 'fc-actions');
+            button(fallbackRow, 'Create manual card…', () => { close(); onManualFallback(decks); }, ds);
+            body.append(fallbackRow);
+          }
+          updateCommitLabel();
+          return;
+        }
+
+        const deckField = el('label', 'fc-field');
+        deckField.append(el('span', 'fc-label', 'Target deck'));
+        deckSelect = el('select', 'fc-input fc-freeze-deck-select');
+        const hasSuggestedExisting = suggestedDeck.deckId && decks.some(d => d.id === suggestedDeck.deckId);
+        if (!hasSuggestedExisting) {
+          const createOpt = el('option', '', `New deck: ${suggestedDeck.name || 'Frozen cards'}`);
+          createOpt.value = '__new__';
+          deckSelect.append(createOpt);
+        }
+        for (const d of decks) {
+          const opt = el('option', '', d.name);
+          opt.value = d.id;
+          deckSelect.append(opt);
+        }
+        setSelectValue(deckSelect, hasSuggestedExisting ? suggestedDeck.deckId : '__new__');
+        deckField.append(deckSelect);
+        body.append(deckField);
+
+        const list = el('div', 'fc-freeze-list');
+        for (const proposal of proposals) {
+          const cardEl = el('div', 'fc-freeze-card');
+          const header = el('div', 'fc-freeze-card-header');
+          const checkLabel = el('label', 'fc-check');
+          const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.checked = true;
+          checkbox.addEventListener('change', updateCommitLabel, { signal: ds });
+          checkLabel.append(checkbox, document.createTextNode(proposal.name || 'Frozen card'));
+          header.append(checkLabel);
+          if (proposal.evidence) header.append(el('span', 'fc-freeze-evidence', proposal.evidence));
+          cardEl.append(header);
+
+          const question = field(cardEl, 'Question', proposal.question || '', 'textarea');
+          question.rows = 2;
+          const answer = field(cardEl, 'Answer', proposal.answer || '', 'textarea');
+          answer.rows = 2;
+          list.append(cardEl);
+          entries.push({ proposal, checkbox, question, answer });
+        }
+        body.append(list);
+
+        if (typeof result.onRefine === 'function') {
+          const refineBar = el('div', 'fc-actions');
+          button(refineBar, 'Refine with AI', run(async () => {
+            status.textContent = 'Refining cards with AI…';
+            const refined = await result.onRefine();
+            if (ds.aborted) return;
+            renderLoaded(refined);
+          }), ds);
+          body.append(refineBar);
+        }
+
+        updateCommitLabel();
+      };
+
+      void (async () => {
+        try {
+          const [state, result] = await Promise.all([
+            snapshot ? Promise.resolve(snapshot) : ctx.call('get-state'),
+            loadProposals(ds),
+          ]);
+          if (ds.aborted) return;
+          if (state) publish(state);
+          decks = (snapshot || state)?.decks || [];
+          renderLoaded(result);
+        } catch (cause) {
+          if (!ds.aborted) {
+            status.textContent = '';
+            const alert = root.querySelector('.fc-error');
+            if (alert) alert.textContent = message(cause);
+          }
+        }
+      })();
+    });
+  }
+
+  function openFreezeDialog(proposeInput, parentSignal) {
+    renderProposalCommitDialog({
+      title: proposeInput.focusText ? 'Freeze selection' : 'Freeze session',
+      parentSignal,
+      sourceKind: proposeInput.focusText ? 'selection' : 'session',
+      meta: proposeInput.sessionId ? { chatId: proposeInput.sessionId } : undefined,
+      commitVerb: 'Freeze',
+      emptyMessage: 'No fragile facts or unresolved confusions found in this excerpt. Nothing needs to be memorized.',
+      loadProposals: () => ctx.call('propose-freeze', proposeInput),
+      onManualFallback: decks => {
+        if (decks.length) createCard(decks[0], null, parentSignal, () => {});
+        else editDeck(null, parentSignal);
+      },
+    });
+  }
+
+  async function probeMistrackerActive(parentSignal) {
+    if (typeof fetch !== 'function') return false;
+    const probeScope = lifetime(parentSignal);
+    const timer = setTimeout(() => probeScope.abort(), MISTRACKER_PROBE_TIMEOUT_MS);
+    try {
+      const response = await fetch('/api/plugins', { signal: probeScope.signal });
+      if (!response?.ok) return false;
+      const data = await response.json();
+      const list = Array.isArray(data) ? data : (Array.isArray(data?.plugins) ? data.plugins : []);
+      return list.some(p => p && p.id === 'mistracker' && p.enabled && p.status === 'active');
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      probeScope.abort();
+    }
+  }
+
+  function openMistrackerImport(parentSignal) {
+    renderProposalCommitDialog({
+      title: 'Import from Mistracker',
+      parentSignal,
+      sourceKind: 'mistracker',
+      commitVerb: 'Import',
+      emptyMessage: 'No unimported saved Mistracker entries found.',
+      loadProposals: async ds => {
+        const res = await fetch('/api/plugins/mistracker/call', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ operation: 'list-entries', input: {} }),
+          signal: ds,
+        });
+        if (!res?.ok) throw new Error('Could not load Mistracker entries.');
+        const payload = await res.json();
+        const rawEntries = Array.isArray(payload) ? payload : (Array.isArray(payload?.entries) ? payload.entries : (Array.isArray(payload?.result) ? payload.result : (Array.isArray(payload?.result?.entries) ? payload.result.entries : [])));
+        const existingMistakeIds = new Set(
+          (snapshot?.propositions || [])
+            .filter(p => !p.archived && p.freezeMeta?.mistakeId && p.cues.some(c => !c.deleted))
+            .map(p => p.freezeMeta.mistakeId)
+        );
+        const savedUnimported = rawEntries.filter(e => e && (!e.status || e.status === 'saved') && (!e.id || !existingMistakeIds.has(String(e.id))));
+        const proposals = draftMistrackerCards(savedUnimported);
+        const existingDeck = (snapshot?.decks || []).find(d => d.name.trim().toLowerCase() === 'mistracker');
+        const suggestedDeck = existingDeck
+          ? { deckId: existingDeck.id, name: existingDeck.name }
+          : { name: 'Mistracker' };
+        return {
+          proposals,
+          suggestedDeck,
+          skippedDuplicateCount: Math.max(0, rawEntries.filter(e => e && (!e.status || e.status === 'saved')).length - savedUnimported.length),
+          onRefine: proposals.length ? async () => {
+            const items = savedUnimported.map(e => ({
+              concept: e.concept || e.subject || 'Mistake',
+              mistake: e.whyHappened || e.problemStatement || '',
+              correction: e.howToAvoid || '',
+              context: [e.subject, e.cause].filter(Boolean).join(' · '),
+              mistakeId: e.id ? String(e.id) : undefined,
+            }));
+            const refined = await ctx.call('propose-freeze', { kind: 'evidence', title: 'Mistracker', items });
+            return { ...refined, suggestedDeck };
+          } : undefined,
+        };
+      },
     });
   }
   function cueFields(root, cue = {}) {
@@ -293,6 +673,11 @@ export function activate(ctx) {
     deckToolbar.append(searchLabel);
     button(deckToolbar, 'Create deck', () => editDeck(null, signal), signal);
     const exportAction = button(deckToolbar, 'Export Anki (.tsv)', guarded(() => exportAnki(currentScope())), signal, { disabled: true });
+    void probeMistrackerActive(signal).then(active => {
+      if (active && !signal.aborted) {
+        button(deckToolbar, 'Import from Mistracker', () => openMistrackerImport(signal), signal);
+      }
+    });
     const updateSelection = () => {
       const selected = selection.count > 0;
       selectionCount.textContent = `${selection.count} selected`;
@@ -344,14 +729,28 @@ export function activate(ctx) {
           const opened = await ctx.call('open-file-deck', { sourceId: preflight.existingSourceId });
           if (signal.aborted) return;
           publish(opened.state); revealDeck(opened.deckId);
-        } else confirmFileGeneration(preflight, converted.notices, signal, state => revealDeck(state.batch?.deckId));
+        } else confirmFileGeneration(
+          preflight,
+          converted.notices,
+          signal,
+          state => revealDeck(state.batch?.deckId),
+          opts => ctx.call('preflight-file', { name: converted.name, markdown: converted.markdown, ...opts }),
+        );
       } catch (cause) { if (!signal.aborted) showError(message(cause)); }
       finally { if (!signal.aborted) { filePreparing = false; fileStatus.textContent = ''; updateGenerationButtons(); } }
     }, { signal });
     const retryFileGeneration = async batchId => {
       try {
         const preflight = await ctx.call('preflight-file-retry', { batchId });
-        if (!signal.aborted) confirmFileGeneration(preflight, [], signal, state => revealDeck(state.batch?.deckId));
+        if (!signal.aborted) {
+          confirmFileGeneration(
+            preflight,
+            [],
+            signal,
+            state => revealDeck(state.batch?.deckId),
+            opts => ctx.call('preflight-file-retry', { batchId, ...opts }),
+          );
+        }
       } catch (cause) { if (!signal.aborted) showError(message(cause)); }
     };
     let batchScope = lifetime(signal);
@@ -384,8 +783,9 @@ export function activate(ctx) {
 
   function mountSettings(container, hostSignal) {
     const scope = lifetime(hostSignal, ctx.signal), signal = scope.signal;
-    const root = el('div', 'fc-root fc-settings'), error = el('p', 'fc-error'), fields = el('div'), modelArea = el('div', 'fc-model-settings'), instructionsArea = el('div', 'fc-instructions-settings');
-    error.setAttribute('role', 'alert'); root.append(fields, modelArea, instructionsArea, error); container.append(root);
+    const root = el('div', 'fc-root fc-settings'), error = el('p', 'fc-error'), fields = el('div'), budgetHint = el('p', 'fc-muted fc-budget-hint', 'Small chunk budgets (under 1,500 tokens) split sources into many chunks and multiply background worker counts.'), modelArea = el('div', 'fc-model-settings'), instructionsArea = el('div', 'fc-instructions-settings');
+    budgetHint.hidden = true;
+    error.setAttribute('role', 'alert'); root.append(fields, budgetHint, modelArea, instructionsArea, error); container.append(root);
     let initialized = false, rows, followRows, modelPicker, thinkingPicker, modelPickers, modelRow, thinkingRow, catalog = null;
     let overrideDraft = false, modelBusy = false;
     let instructionsInput, instructionsCount, saveInstructionsButton, savedInstructions = '', instructionsBusy = false;
@@ -395,7 +795,7 @@ export function activate(ctx) {
     const followingCheap = settings => !overrideDraft && !settings.modelOverride && settings.thinkingOverride == null;
     const showError = cause => { if (!signal.aborted) error.textContent = message(cause); };
     const save = async patch => {
-      try { const state = await ctx.call('save-settings', patch); if (signal.aborted) return; error.textContent = ''; publish(state); rows?.update({ rows: settingsRows(snapshot.settings) }); updateModels(snapshot.settings); }
+      try { const state = await ctx.call('save-settings', patch); if (signal.aborted) return; error.textContent = ''; publish(state); rows?.update({ rows: settingsRows(snapshot.settings) }); budgetHint.hidden = !(snapshot.settings.chunkBudget < 1500); updateModels(snapshot.settings); }
       catch (cause) { showError(cause); throw cause; }
     };
     const settingsRows = settings => {
@@ -442,6 +842,7 @@ export function activate(ctx) {
       if (signal.aborted) return; if (loadError) { showError(loadError); return; }
       if (!initialized) {
         initialized = true; rows = widget(ctx.ui.mountSettingsRows(fields, { rows: settingsRows(state.settings) }, { signal }), signal);
+        budgetHint.hidden = !(state.settings.chunkBudget < 1500);
         const followSlot = el('div', 'fc-follow-cheap-row');
         modelPickers = el('div', 'fc-model-overrides');
         modelRow = el('div', 'fc-model-row'); thinkingRow = el('div', 'fc-thinking-row');
@@ -490,7 +891,9 @@ export function activate(ctx) {
         updateInstructions();
         void ctx.call('get-catalog').then(value => { if (!signal.aborted) { catalog = value; updateModels(snapshot.settings); } }).catch(showError);
       } else {
-        rows.update({ rows: settingsRows(state.settings) }); updateModels(state.settings);
+        rows.update({ rows: settingsRows(state.settings) });
+        budgetHint.hidden = !(state.settings.chunkBudget < 1500);
+        updateModels(state.settings);
         const nextSaved = savedValue(state.settings);
         const untouched = !instructionsBusy && instructionsInput.value === savedInstructions;
         savedInstructions = nextSaved;
@@ -503,6 +906,33 @@ export function activate(ctx) {
   registrations.push(ctx.registerView({ id: 'library', name: 'Flashcards', mount: mountLibrary }));
   registrations.push(ctx.registerAction({ id: 'open', name: 'Flashcards', icon: flashcardsIcon, run: () => ctx.app.openView('library') }));
   registrations.push(ctx.placeAction({ id: 'open-sidebar', actionId: 'open', location: 'sidebar' }));
+  registrations.push(ctx.registerAction({
+    id: 'freeze-session',
+    name: 'Freeze',
+    icon: freezeIcon,
+    run: actionCtx => {
+      if (actionCtx?.surface === 'session' && actionCtx.sessionId) {
+        openFreezeDialog({ kind: 'session', sessionId: actionCtx.sessionId }, ctx.signal);
+      }
+    },
+  }));
+  registrations.push(ctx.placeAction({ id: 'freeze-session-topbar', actionId: 'freeze-session', location: 'top-bar', sessions: ['teaching', 'practice'] }));
+  if (typeof ctx.registerSelectionAction === 'function') {
+    registrations.push(ctx.registerSelectionAction({
+      id: 'freeze-selection',
+      label: 'Freeze card',
+      icon: freezeIcon,
+      when: sel => typeof sel?.text === 'string' && sel.text.trim().length > 0,
+      run: sel => {
+        openFreezeDialog({
+          kind: 'session',
+          sessionId: sel.sessionId,
+          focusText: sel.text,
+          sourceMessageId: sel.sourceMessageId,
+        }, ctx.signal);
+      },
+    }));
+  }
   registrations.push(ctx.registerSettings(mountSettings));
   registrations.push(ctx.onNotification(event => { if ((!event.pluginId || event.pluginId === ctx.manifest.id) && ['changed', 'batch-changed'].includes(event.topic)) void refresh(); }));
   registrations.push(ctx.onResync(() => { void refresh(); }));

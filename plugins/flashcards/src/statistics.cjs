@@ -1,6 +1,8 @@
 'use strict';
 const { dayBounds, studyDay } = require('./scheduler.cjs');
 
+const LOCAL_ORIGINS = new Set(['file', 'manual', 'freeze', 'mistracker']);
+
 function statistics(state, live, now) {
   const dayStart = state.settings.dayStart;
   const today = studyDay(now, dayStart), { start } = dayBounds(now, dayStart);
@@ -17,7 +19,7 @@ function statistics(state, live, now) {
   const dueDays = new Map(due.slice(1).map(row => [row.day, row]));
   const activityDays = new Map(activity.map(row => [row.day, row]));
   for (const p of Object.values(state.propositions)) {
-    if ((p.origin !== 'file' && p.origin !== 'manual' && !live.has(p.id)) || !p.cues.some(c => !c.deleted)) continue;
+    if ((!LOCAL_ORIGINS.has(p.origin) && !live.has(p.id)) || !p.cues.some(c => !c.deleted)) continue;
     const schedule = p.schedule;
     states[names[schedule.state]]++;
     if (schedule.state === 0) continue;

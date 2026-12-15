@@ -6,8 +6,10 @@ const scheduler = require('./scheduler.cjs');
 const { statistics } = require('./statistics.cjs');
 const fileGeneration = require('./file-generation.cjs');
 const { buildAnkiTsv, sanitizeAnkiSlug } = require('./anki-export.cjs');
+const freeze = require('./freeze.cjs');
+const prompts = require('./generation-prompts.cjs');
 
-const { graphInstructions: instructions, graphPromptFor: promptFor } = require('./generation-prompts.cjs');
+const { graphInstructions: instructions, graphPromptFor: promptFor } = prompts;
 const resultSchema = {
   type: 'object', additionalProperties: false, required: ['propositions'], properties: {
     propositions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['propositionId', 'cards'], properties: {
@@ -16,11 +18,13 @@ const resultSchema = {
   },
 };
 const MAX_CUSTOM_INSTRUCTIONS = 1000;
-const estimate = (input, customInstructions) => Math.ceil(Buffer.byteLength(instructions + JSON.stringify(resultSchema) + promptFor(input, customInstructions), 'utf8') / 3) + 256;
+const estimate = (input, customInstructions, focusProfile) => Math.ceil(Buffer.byteLength(instructions + JSON.stringify(resultSchema) + promptFor(input, customInstructions, focusProfile), 'utf8') / 3) + 256;
 const fingerprint = (input) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 const activeBatch = (s) => s.batches.findLast(b => ['running', 'cancelling'].includes(b.status));
 const memberships = (s, id) => s.decks.filter(d => d.propositionIds.includes(id)).map(d => d.id);
-const isLocal = p => p.origin === 'file' || p.origin === 'manual';
+const LOCAL_ORIGINS = new Set(['file', 'manual', 'freeze', 'mistracker']);
+const isLocal = p => LOCAL_ORIGINS.has(p.origin);
+const FREEZE_SOURCE_KINDS = new Set(['session', 'selection', 'exam_planner_proposal', 'cold_check', 'mistracker', 'manual']);
 const reviewConfiguration = s => fingerprint({ retention: s.retention, learningSteps: s.learningSteps, relearningSteps: s.relearningSteps, dayStart: s.dayStart, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
 const DEFAULT_THINKING_ORDER = ['medium', 'high', 'low', 'minimal', 'xhigh', 'max'];
 const HIGH_THINKING_LEVELS = new Set(['high', 'xhigh', 'max']);
@@ -30,6 +34,48 @@ const effectiveThinkingLevel = (model, entry) => model?.thinkingLevel
 const workerTimeoutMs = (model, entry) => HIGH_THINKING_LEVELS.has(effectiveThinkingLevel(model, entry)) ? 240000 : 120000;
 const fail = (message) => { throw new Error(message); };
 function requiredText(value, label) { if (typeof value !== 'string' || !value.trim()) fail(`${label} must not be blank.`); return value; }
+function normalizeOptionalStringMap(value, allowedKeys, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) fail(`${label} must be an object.`);
+  const out = {};
+  for (const key of Object.keys(value)) {
+    if (!allowedKeys.includes(key)) fail(`Unsupported ${label} field: ${key}`);
+    const v = value[key];
+    if (v === undefined || v === null || v === '') continue;
+    if (typeof v !== 'string' || !v.trim()) fail(`Invalid ${label}.${key}.`);
+    out[key] = v.trim();
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+function normalizeThinkingCap(value) {
+  if (value === undefined || value === null) return null;
+  if (value !== 'medium') fail('Thinking cap must be "medium" or null.');
+  return 'medium';
+}
+function applyThinkingCap(resolved, thinkingCap) {
+  const cap = normalizeThinkingCap(thinkingCap);
+  if (cap === 'medium') {
+    const level = freeze.resolveFreezeThinking(resolved.spec, resolved.entry);
+    const spec = { provider: resolved.spec.provider, id: resolved.spec.id, ...(level ? { thinkingLevel: level } : {}) };
+    return { spec, entry: resolved.entry, thinkingLevel: level ?? null };
+  }
+  return { spec: resolved.spec, entry: resolved.entry, thinkingLevel: effectiveThinkingLevel(resolved.spec, resolved.entry) ?? null };
+}
+function estimateCardRange({ kind, focusProfile, propositionCount, chunkCount }) {
+  if (kind === 'file') {
+    const chunks = Math.max(1, chunkCount || 1);
+    if (focusProfile === 'concise') return { min: 0, max: Math.max(3, chunks * 6) };
+    if (focusProfile === 'full') return { min: Math.max(2, chunks * 6), max: Math.max(8, chunks * 16) };
+    return { min: Math.max(1, chunks * 3), max: Math.max(4, chunks * 8) };
+  }
+  const props = Math.max(1, propositionCount || 1);
+  if (focusProfile === 'concise') return { min: 0, max: Math.max(1, Math.round(props * 0.8)) };
+  if (focusProfile === 'full') return { min: Math.max(1, props), max: Math.max(2, Math.round(props * 1.6)) };
+  return { min: Math.max(1, Math.round(props * 0.4)), max: Math.max(2, Math.round(props * 1.1)) };
+}
+function computeHighCostWarning({ chunkCount, thinkingLevel, propositionCount }) {
+  return (chunkCount || 0) >= 5 || HIGH_THINKING_LEVELS.has(thinkingLevel) || (propositionCount || 0) >= 40;
+}
 function validateSettings(patch, old) {
   const allowed = new Set(['retention', 'learningSteps', 'relearningSteps', 'dayStart', 'chunkBudget', 'modelOverride', 'thinkingOverride', 'customInstructions']);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) fail(`Unsupported setting: ${key}`);
@@ -258,7 +304,13 @@ function activate(ctx) {
   register('get-state', view);
   register('get-catalog', () => ctx.inference.catalog());
   register('save-settings', patch => { change(s => { s.settings = validateSettings(patch, s.settings); }); return view(); });
-  register('create-deck', ({ name }) => { change(s => s.decks.push({ id: randomUUID(), name: requiredText(name, 'Deck name').trim(), newLimit: 20, propositionIds: [] })); return view(); });
+  register('create-deck', ({ name, sourceId, meta }) => {
+    const cleanName = requiredText(name, 'Deck name').trim();
+    const cleanSourceId = sourceId === undefined || sourceId === null ? undefined : requiredText(sourceId, 'Source ID').trim();
+    const cleanMeta = normalizeOptionalStringMap(meta, ['courseId', 'topicId'], 'Deck metadata');
+    change(s => s.decks.push({ id: randomUUID(), name: cleanName, ...(cleanSourceId ? { sourceId: cleanSourceId } : {}), ...(cleanMeta ? { meta: cleanMeta } : {}), newLimit: 20, propositionIds: [] }));
+    return view();
+  });
   function createManualCard(input, newTarget) {
     const requestId = requiredText(input.requestId, 'Request ID');
     const question = requiredText(input.question, 'Question'), answer = requiredText(input.answer, 'Answer');
@@ -291,14 +343,21 @@ function activate(ctx) {
   }
   register('create-card', input => createManualCard(input, true));
   register('create-cue', input => createManualCard(input, false));
-  register('save-deck', patch => {
+  function saveDeckHandler(patch) {
+    const cleanMeta = Object.hasOwn(patch, 'meta') ? normalizeOptionalStringMap(patch.meta, ['courseId', 'topicId'], 'Deck metadata') : undefined;
     change(s => {
       const d = deck(s, patch.id);
       if (Object.hasOwn(patch, 'name')) d.name = requiredText(patch.name, 'Deck name').trim();
       if (Object.hasOwn(patch, 'newLimit')) { if (!Number.isSafeInteger(patch.newLimit) || patch.newLimit < 0) fail('Daily limit must be a nonnegative safe whole number.'); d.newLimit = patch.newLimit; }
+      if (Object.hasOwn(patch, 'meta')) {
+        if (cleanMeta) d.meta = cleanMeta;
+        else delete d.meta;
+      }
       for (const source of Object.values(s.fileSources ?? {})) if (source.deckId === d.id) { source.deckName = d.name; source.newLimit = d.newLimit; }
     }); return view();
-  });
+  }
+  register('save-deck', saveDeckHandler);
+  register('update-deck', saveDeckHandler);
   function deleteContent(input) {
     const requestId = requiredText(input.requestId, 'Request ID');
     const ids = key => {
@@ -383,27 +442,41 @@ function activate(ctx) {
       if (other >= 0 && other < positions.length) { const a = positions[index], b = positions[other]; [list[a], list[b]] = [list[b], list[a]]; }
     }); return view();
   });
-  register('preflight', async ({ propositionIds }) => {
+  register('preflight', async ({ propositionIds, focusProfile, thinkingCap }) => {
     if (!Array.isArray(propositionIds) || propositionIds.some(id => typeof id !== 'string')) fail('Select proposition IDs.');
+    const profile = prompts.normalizeFocusProfile(focusProfile);
+    const cap = normalizeThinkingCap(thinkingCap);
     if (activeBatch(store.get())) fail('A generation batch is already active.');
     const resolved = await resolveModel(store.get().settings);
+    const effective = applyThinkingCap(resolved, cap);
     const state = store.get(), chunks = pack(graphNow(), propositionIds, state);
     const customInstructions = state.settings.customInstructions;
-    const plans = chunks.map(input => ({ input, prompt: promptFor(input, customInstructions), tokens: estimate(input, customInstructions) }));
+    const plans = chunks.map(input => ({ input, prompt: promptFor(input, customInstructions, profile), tokens: estimate(input, customInstructions, profile) }));
+    const propositionCount = new Set(propositionIds).size;
+    const estimatedTokens = plans.reduce((n, p) => n + p.tokens, 0);
+    const estimatedCards = estimateCardRange({ kind: 'graph', focusProfile: profile, propositionCount, chunkCount: plans.length });
+    const highCostWarning = computeHighCostWarning({ chunkCount: plans.length, thinkingLevel: effective.thinkingLevel, propositionCount });
     const id = randomUUID();
-    preflights.set(id, { kind: 'graph', revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
+    preflights.set(id, { kind: 'graph', revision: state.revision, settingsHash: fingerprint(state.settings), model: effective.spec, thinkingCap: cap, focusProfile: profile, plans, createdAt: Date.now() });
     for (const [key, value] of preflights) if (Date.now() - value.createdAt > 600000) preflights.delete(key);
-    return { id, chunkCount: plans.length, propositionCount: new Set(propositionIds).size, estimatedTokens: plans.reduce((n, p) => n + p.tokens, 0), modelLabel: resolved.entry.name };
+    return { id, chunkCount: plans.length, propositionCount, estimatedTokens, modelLabel: resolved.entry.name, thinkingLevel: effective.thinkingLevel, focusProfile: profile, estimatedCards, highCostWarning };
   });
-  function rememberFilePlan(file, resolved, state, source, ranges, retryOf) {
-    const plans = fileGeneration.prepareFileChunks({ name: file.name, markdown: file.markdown, chunkBudget: state.settings.chunkBudget, ...(state.settings.customInstructions ? { customInstructions: state.settings.customInstructions } : {}), ...(ranges ? { ranges } : {}) });
+  function rememberFilePlan(file, resolved, state, source, ranges, retryOf, focusProfile, thinkingCap) {
+    const profile = prompts.normalizeFocusProfile(focusProfile);
+    const effective = applyThinkingCap(resolved, thinkingCap);
+    const plans = fileGeneration.prepareFileChunks({ name: file.name, markdown: file.markdown, chunkBudget: state.settings.chunkBudget, focusProfile: profile, ...(state.settings.customInstructions ? { customInstructions: state.settings.customInstructions } : {}), ...(ranges ? { ranges } : {}) });
     const id = randomUUID(), sourceId = source?.id ?? randomUUID(), deckId = source?.deckId ?? randomUUID();
-    preflights.set(id, { kind: 'file', file, sourceId, deckId, retryOf, revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
+    const estimatedTokens = plans.reduce((n, p) => n + p.tokens, 0);
+    const estimatedCards = estimateCardRange({ kind: 'file', focusProfile: profile, chunkCount: plans.length });
+    const highCostWarning = computeHighCostWarning({ chunkCount: plans.length, thinkingLevel: effective.thinkingLevel });
+    preflights.set(id, { kind: 'file', file, sourceId, deckId, retryOf, revision: state.revision, settingsHash: fingerprint(state.settings), model: effective.spec, thinkingCap: normalizeThinkingCap(thinkingCap), focusProfile: profile, plans, createdAt: Date.now() });
     for (const [key, value] of preflights) if (Date.now() - value.createdAt > 600000) preflights.delete(key);
-    return { id, kind: 'file', name: file.name, chunkCount: plans.length, estimatedTokens: plans.reduce((n, p) => n + p.tokens, 0), modelLabel: resolved.entry.name };
+    return { id, kind: 'file', name: file.name, chunkCount: plans.length, estimatedTokens, modelLabel: resolved.entry.name, thinkingLevel: effective.thinkingLevel, focusProfile: profile, estimatedCards, highCostWarning };
   }
   register('preflight-file', async input => {
     const file = fileGeneration.validateFileInput(input), state = store.get();
+    const profile = prompts.normalizeFocusProfile(input.focusProfile);
+    const cap = normalizeThinkingCap(input.thinkingCap);
     const previous = Object.values(state.fileSources ?? {}).find(source => source.fingerprint === file.fingerprint);
     if (previous) return { existingSourceId: previous.id, ...(state.decks.some(d => d.id === previous.deckId) ? { deckId: previous.deckId } : {}), name: previous.name };
     if (activeBatch(state)) fail('A generation batch is already active.');
@@ -411,14 +484,16 @@ function activate(ctx) {
     const latest = store.get(), concurrent = Object.values(latest.fileSources ?? {}).find(source => source.fingerprint === file.fingerprint);
     if (concurrent) return { existingSourceId: concurrent.id, ...(latest.decks.some(d => d.id === concurrent.deckId) ? { deckId: concurrent.deckId } : {}), name: concurrent.name };
     if (activeBatch(latest)) fail('A generation batch is already active.');
-    return rememberFilePlan(file, resolved, latest);
+    return rememberFilePlan(file, resolved, latest, undefined, undefined, undefined, profile, cap);
   });
   register('open-file-deck', ({ sourceId }) => {
     const source = fileSource(store.get(), sourceId);
     deck(store.get(), source.deckId);
     return { state: view(), deckId: source.deckId };
   });
-  register('preflight-file-retry', async ({ batchId }) => {
+  register('preflight-file-retry', async ({ batchId, focusProfile, thinkingCap }) => {
+    const profile = prompts.normalizeFocusProfile(focusProfile);
+    const cap = normalizeThinkingCap(thinkingCap);
     const state = store.get(), batch = state.batches.find(b => b.id === batchId);
     if (!batch || batch.kind !== 'file') fail('File generation batch not found.');
     if (activeBatch(state)) fail('A generation batch is already active.');
@@ -431,7 +506,7 @@ function activate(ctx) {
     const source = fileSource(state, batch.sourceId), file = fileGeneration.validateFileInput({ name: source.name, markdown: store.readSource(source.id) });
     if (file.fingerprint !== source.fingerprint) fail('The saved file source changed. Retry was not started.');
     const resolved = await resolveModel(state.settings);
-    return rememberFilePlan(file, resolved, state, source, ranges, batch.id);
+    return rememberFilePlan(file, resolved, state, source, ranges, batch.id, profile, cap);
   });
   register('start-generation', async ({ preflightId, requestId }) => {
     requiredText(requestId, 'Request ID');
@@ -439,9 +514,10 @@ function activate(ctx) {
     if (previous) { if (previous.preflightId !== preflightId) fail('This request ID was already used for different work.'); return view(); }
     const plan = preflights.get(preflightId) ?? fail('The generation plan expired. Run preflight again.');
     const resolved = await resolveModel(store.get().settings);
+    const expectedModel = applyThinkingCap(resolved, plan.thinkingCap).spec;
     const accepted = store.get().batches.find(b => b.requestId === requestId);
     if (accepted) { if (accepted.preflightId !== preflightId) fail('This request ID was already used for different work.'); return view(); }
-    if (plan.revision !== store.get().revision || plan.settingsHash !== fingerprint(store.get().settings) || fingerprint(plan.model) !== fingerprint(resolved.spec)) fail('The library or model changed. Run preflight again.');
+    if (plan.revision !== store.get().revision || plan.settingsHash !== fingerprint(store.get().settings) || fingerprint(plan.model) !== fingerprint(expectedModel)) fail('The library or model changed. Run preflight again.');
     if (plan.kind === 'file') {
       const checked = fileGeneration.validateFileInput(plan.file);
       if (checked.fingerprint !== plan.file.fingerprint) fail('The file changed. Run preflight again.');
@@ -498,6 +574,221 @@ function activate(ctx) {
     reconcile(); return view();
   });
   register('resume-results', () => { reconcile(); return view(); });
+
+  register('propose-freeze', async input => {
+    if (typeof ctx.inference?.complete !== 'function') fail('This app build does not support Freeze inference.');
+    const kind = input.kind;
+    if (kind !== 'session' && kind !== 'evidence') fail('Freeze kind must be "session" or "evidence".');
+    let digest = '';
+    let suggestedName = '';
+    let suggestedSourceId;
+    let payload;
+    if (kind === 'session') {
+      if (typeof ctx.learning?.getSession !== 'function') fail('This app build does not expose session transcripts for Freeze.');
+      const sessionId = requiredText(input.sessionId, 'Session ID').trim();
+      const focusText = input.focusText === undefined || input.focusText === null ? undefined : requiredText(input.focusText, 'Focus text');
+      const sourceMessageId = typeof input.sourceMessageId === 'string' && input.sourceMessageId.trim() ? input.sourceMessageId.trim() : undefined;
+      const session = ctx.learning.getSession(sessionId);
+      if (!session) fail('Session not found.');
+      digest = freeze.compactSessionEvidence(session, { focusText, sourceMessageId });
+      suggestedName = (typeof session.title === 'string' && session.title.trim()) ? session.title.trim() : 'Session';
+      suggestedSourceId = session.id || sessionId;
+      payload = { kind: 'session', title: suggestedName, focusMode: !!focusText, digest };
+    } else {
+      const title = requiredText(input.title, 'Title').trim();
+      if (!Array.isArray(input.items) || !input.items.length) fail('Provide at least one evidence item.');
+      const sourceId = typeof input.sourceId === 'string' && input.sourceId.trim() ? input.sourceId.trim() : undefined;
+      digest = freeze.compactEvidenceItems(title, input.items);
+      suggestedName = title;
+      suggestedSourceId = sourceId;
+      payload = { kind: 'evidence', title, digest };
+    }
+    const resolved = await resolveModel(store.get().settings);
+    const thinkingLevel = freeze.resolveFreezeThinking(resolved.spec, resolved.entry);
+    const freezeModel = { provider: resolved.spec.provider, id: resolved.spec.id, ...(thinkingLevel ? { thinkingLevel } : {}) };
+    const response = await ctx.inference.complete({
+      model: freezeModel,
+      purpose: 'user',
+      context: {
+        systemPrompt: prompts.freezeInstructions(),
+        messages: [{ role: 'user', content: prompts.freezePromptFor(payload, store.get().settings.customInstructions), timestamp: Date.now() }],
+      },
+      options: { timeoutMs: 120000 },
+      signal: ctx.signal,
+    });
+    alive();
+    const parsed = freeze.parseFreezeResponse(response);
+    const s = store.get();
+    const existingDeck = (suggestedSourceId && s.decks.find(d => d.sourceId === suggestedSourceId))
+      || s.decks.find(d => d.name.trim().toLowerCase() === suggestedName.toLowerCase())
+      || null;
+    const allActiveCues = Object.values(s.propositions).flatMap(p => p.cues.filter(c => !c.deleted));
+    const targetDeckCues = existingDeck
+      ? existingDeck.propositionIds.flatMap(pid => (s.propositions[pid]?.cues ?? []).filter(c => !c.deleted))
+      : [];
+    const filtered = freeze.filterFreezeProposals(parsed.cards, allActiveCues, targetDeckCues);
+    return {
+      proposals: filtered.proposals,
+      suggestedDeck: existingDeck
+        ? { deckId: existingDeck.id, name: existingDeck.name, ...(existingDeck.sourceId ? { sourceId: existingDeck.sourceId } : {}) }
+        : { name: suggestedName, ...(suggestedSourceId ? { sourceId: suggestedSourceId } : {}) },
+      skippedDuplicateCount: filtered.skippedDuplicateCount,
+      skippedMirrorCount: filtered.skippedMirrorCount,
+      modelLabel: resolved.entry.name,
+      thinkingLevel: thinkingLevel ?? null,
+    };
+  });
+
+  register('commit-freeze', input => {
+    const requestId = requiredText(input.requestId, 'Request ID').trim();
+    const sourceKind = input.sourceKind === undefined ? 'session' : input.sourceKind;
+    if (!FREEZE_SOURCE_KINDS.has(sourceKind)) fail(`Unsupported freeze sourceKind: ${sourceKind}`);
+    const cleanMeta = normalizeOptionalStringMap(input.meta, ['courseId', 'topicId', 'chatId', 'proposalId'], 'Freeze metadata');
+    let cleanDeckSpec;
+    if (input.deckSpec !== undefined && input.deckSpec !== null) {
+      if (typeof input.deckSpec !== 'object' || Array.isArray(input.deckSpec)) fail('Invalid deckSpec.');
+      const specName = requiredText(input.deckSpec.name, 'Deck name').trim();
+      const specSourceId = input.deckSpec.sourceId === undefined || input.deckSpec.sourceId === null ? undefined : requiredText(input.deckSpec.sourceId, 'Deck sourceId').trim();
+      const specMeta = normalizeOptionalStringMap(input.deckSpec.meta, ['courseId', 'topicId'], 'Deck metadata');
+      cleanDeckSpec = { name: specName, ...(specSourceId ? { sourceId: specSourceId } : {}), ...(specMeta ? { meta: specMeta } : {}) };
+    }
+    const cleanDeckId = input.deckId === undefined || input.deckId === null ? undefined : requiredText(input.deckId, 'Deck ID').trim();
+    const cleanDeckName = input.deckName === undefined || input.deckName === null ? undefined : requiredText(input.deckName, 'Deck name').trim();
+    if (!cleanDeckId && !cleanDeckSpec && !cleanDeckName) fail('Specify a target deck.');
+    if (!Array.isArray(input.cards)) fail('Provide a cards array.');
+    const normalizedCards = input.cards.map(card => {
+      if (!card || typeof card !== 'object' || Array.isArray(card)) fail('Each card must be an object.');
+      const question = requiredText(card.question, 'Question').trim();
+      const answer = requiredText(card.answer, 'Answer').trim();
+      fileGeneration.validateCardContent(question, answer);
+      const name = typeof card.name === 'string' && card.name.trim() ? card.name.trim() : freeze.deriveCardName(question, answer);
+      const statement = typeof card.statement === 'string' ? card.statement.trim() : '';
+      const mistakeId = typeof card.mistakeId === 'string' && card.mistakeId.trim() ? card.mistakeId.trim() : undefined;
+      return { question, answer, name, statement, ...(mistakeId ? { mistakeId } : {}) };
+    });
+
+    const hash = fingerprint({ kind: 'commit-freeze', deckId: cleanDeckId, deckName: cleanDeckName, deckSpec: cleanDeckSpec, sourceKind, meta: cleanMeta, cards: normalizedCards });
+    const prior = store.get().creationReceipts?.find(r => r.requestId === requestId);
+    if (prior) {
+      if (prior.hash !== hash) fail('This request ID was already used for different work.');
+      return {
+        state: view(),
+        deckId: prior.deckId,
+        addedCount: prior.addedCount,
+        skippedDuplicateCount: prior.skippedDuplicateCount,
+        propositionIds: [...prior.propositionIds],
+        cueIds: [...prior.cueIds],
+      };
+    }
+
+    const origin = sourceKind === 'mistracker' ? 'mistracker' : 'freeze';
+    const committed = change(s => {
+      let targetDeck = null;
+      if (cleanDeckId) {
+        targetDeck = deck(s, cleanDeckId);
+      } else {
+        if (cleanDeckSpec?.sourceId) {
+          targetDeck = s.decks.find(d => d.sourceId === cleanDeckSpec.sourceId) ?? null;
+        }
+        const desiredName = cleanDeckSpec?.name || cleanDeckName;
+        if (!targetDeck && desiredName) {
+          targetDeck = s.decks.find(d => d.name.trim().toLowerCase() === desiredName.toLowerCase()) ?? null;
+        }
+        if (!targetDeck) {
+          targetDeck = {
+            id: randomUUID(),
+            name: desiredName,
+            ...(cleanDeckSpec?.sourceId ? { sourceId: cleanDeckSpec.sourceId } : {}),
+            ...(cleanDeckSpec?.meta ? { meta: cleanDeckSpec.meta } : {}),
+            newLimit: 20,
+            propositionIds: [],
+          };
+          s.decks.push(targetDeck);
+        } else if (cleanDeckSpec?.meta && !targetDeck.meta) {
+          targetDeck.meta = { ...cleanDeckSpec.meta };
+        }
+      }
+
+      const existingMistakeIds = new Set();
+      for (const p of Object.values(s.propositions)) {
+        if (p.freezeMeta?.mistakeId && p.cues.some(c => !c.deleted)) {
+          existingMistakeIds.add(p.freezeMeta.mistakeId);
+        }
+      }
+      const deckQuestions = new Set();
+      const deckPairs = new Set();
+      for (const pid of targetDeck.propositionIds) {
+        const p = s.propositions[pid];
+        if (!p) continue;
+        for (const c of p.cues) {
+          if (c.deleted) continue;
+          const nkQ = fileGeneration.normalizeCardKey(c.question);
+          const nkA = fileGeneration.normalizeCardKey(c.answer);
+          deckQuestions.add(nkQ);
+          deckPairs.add(`${nkQ}\u0000${nkA}`);
+        }
+      }
+
+      const propositionIds = [];
+      const cueIds = [];
+      let skippedDuplicateCount = 0;
+
+      for (const card of normalizedCards) {
+        if (card.mistakeId && existingMistakeIds.has(card.mistakeId)) {
+          skippedDuplicateCount++;
+          continue;
+        }
+        const nkQ = fileGeneration.normalizeCardKey(card.question);
+        const nkA = fileGeneration.normalizeCardKey(card.answer);
+        if (deckQuestions.has(nkQ) || deckPairs.has(`${nkA}\u0000${nkQ}`)) {
+          skippedDuplicateCount++;
+          continue;
+        }
+        deckQuestions.add(nkQ);
+        deckPairs.add(`${nkQ}\u0000${nkA}`);
+        if (card.mistakeId) existingMistakeIds.add(card.mistakeId);
+
+        const cue = { id: randomUUID(), question: card.question, answer: card.answer, latestRating: null };
+        const freezeMeta = {
+          sourceKind,
+          ...(cleanMeta ?? {}),
+          ...(card.mistakeId ? { mistakeId: card.mistakeId } : {}),
+        };
+        const p = {
+          id: `${origin}:${randomUUID()}`,
+          origin,
+          name: card.name,
+          statement: card.statement,
+          freezeMeta,
+          cues: [cue],
+          schedule: scheduler.createSchedule(),
+          firstReviewedAt: null,
+          learningCueId: null,
+          version: 1,
+        };
+        s.propositions[p.id] = p;
+        targetDeck.propositionIds.push(p.id);
+        propositionIds.push(p.id);
+        cueIds.push(cue.id);
+      }
+
+      const addedCount = propositionIds.length;
+      s.creationReceipts ??= [];
+      s.creationReceipts.push({
+        requestId,
+        hash,
+        kind: 'commit-freeze',
+        deckId: targetDeck.id,
+        addedCount,
+        skippedDuplicateCount,
+        propositionIds,
+        cueIds,
+      });
+      return { deckId: targetDeck.id, addedCount, skippedDuplicateCount, propositionIds, cueIds };
+    });
+
+    return { state: view(), ...committed };
+  });
 
   function scopeIds(s, scope) {
     if (scope.deckIds !== undefined && (!Array.isArray(scope.deckIds) || scope.deckIds.some(id => !s.decks.some(d => d.id === id)))) fail('Selected deck no longer exists.');

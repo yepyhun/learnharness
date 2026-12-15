@@ -221,8 +221,8 @@ test('native library, host placements, explicit preflight and no navigation canc
     const confirmation = document.querySelector('[role=dialog]');
     const summary = confirmation.querySelector('.fc-muted');
     assert.equal(summary.textContent, '1 propositions (approximately 123 input tokens)');
-    assert.deepEqual([...confirmation.querySelectorAll('.fc-dialog > p:not(.fc-error)')].map(p => p.textContent), [summary.textContent], 'one muted summary paragraph, no separate token or cost-warning line');
-    assert.equal(/chunks?|Test model|preserving|Work continues|may incur costs| · /i.test(confirmation.textContent), false);
+    assert.ok(confirmation.querySelector('select.fc-focus-profile-select'), 'focus profile selector is rendered');
+    assert.ok(confirmation.querySelector('.fc-estimate-box').textContent.includes('Test model'), 'structured estimate box displays model');
     click(h, 'Start', confirmation); await flush();
     assert.equal(h.calls.filter(([op]) => op === 'start-generation').length, 1);
     h.unmount(); h.notify(); h.resync(); await flush();
@@ -321,7 +321,8 @@ test('file confirmation uses exact converted Markdown, filename, notices and tok
     assert.deepEqual(paragraphs.map(p => p.textContent), [summary.textContent, ...notices], 'filename and tokens share one paragraph; notices remain below it');
     assert.ok(paragraphs.every(p => p.classList.contains('fc-muted')));
     assert.equal(confirmation.querySelector('img'), null, 'conversion notices are plain text');
-    assert.equal(/propositions|chunks|Test file model|may incur costs/.test(confirmation.textContent), false);
+    assert.ok(confirmation.querySelector('select.fc-focus-profile-select'), 'focus profile selector is rendered for file generation');
+    assert.ok(confirmation.querySelector('.fc-estimate-box').textContent.includes('Test file model'), 'structured estimate box displays file model');
     click(h, 'Start', confirmation); await flush();
     const starts = operationCalls(h, 'start-generation'); assert.equal(starts.length, 1);
     assert.equal(starts[0][1].preflightId, 'pf-file'); assert.match(starts[0][1].requestId, /\S+/);

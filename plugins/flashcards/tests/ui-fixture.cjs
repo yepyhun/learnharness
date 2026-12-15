@@ -59,6 +59,7 @@ function fixture(document) {
     registerView(value) { view = value; return () => {}; },
     registerAction(value) { registrations.push(value); return () => {}; },
     placeAction(value) { registrations.push(value); return () => {}; },
+    registerSelectionAction(value) { registrations.push({ ...value, kind: 'selection-action' }); return () => {}; },
     registerSettings(value) { settingsMount = value; return () => {}; },
     app: { openView(id) { calls.push(['openView', id]); } },
     onNotification(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -76,9 +77,15 @@ function fixture(document) {
       if (overrides[operation]) return overrides[operation](input);
       if (operation === 'get-state' || operation === 'resume-results') return clone(state);
       if (operation === 'get-catalog') return clone(catalog);
-      if (operation === 'preflight') return { id: 'pf', propositionCount: input.propositionIds.length, chunkCount: 1, estimatedTokens: 123, modelLabel: 'Test model' };
+      if (operation === 'preflight') {
+        const focusProfile = input.focusProfile || 'outline_traps';
+        const thinkingLevel = input.thinkingCap === 'medium' ? 'medium' : 'medium';
+        return { id: 'pf', propositionCount: input.propositionIds.length, chunkCount: 1, estimatedTokens: 123, modelLabel: 'Test model', thinkingLevel, focusProfile, estimatedCards: { min: 1, max: 2 }, highCostWarning: false };
+      }
       if (operation === 'preflight-file' || operation === 'preflight-file-retry') {
-        filePreflight = { id: operation === 'preflight-file' ? 'pf-file' : 'pf-file-retry', kind: 'file', name: input.name || state.batch.name, chunkCount: 1, estimatedTokens: 321, modelLabel: 'Test file model' };
+        const focusProfile = input.focusProfile || 'outline_traps';
+        const thinkingLevel = input.thinkingCap === 'medium' ? 'medium' : 'medium';
+        filePreflight = { id: operation === 'preflight-file' ? 'pf-file' : 'pf-file-retry', kind: 'file', name: input.name || state.batch.name, chunkCount: 1, estimatedTokens: 321, modelLabel: 'Test file model', thinkingLevel, focusProfile, estimatedCards: { min: 3, max: 8 }, highCostWarning: false };
         return clone(filePreflight);
       }
       if (operation === 'open-file-deck') {
