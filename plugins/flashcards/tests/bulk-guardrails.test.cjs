@@ -346,3 +346,34 @@ test('frontend bulk confirmation, settings chunkBudget hint, freeze entrypoints,
     global.fetch = prev.fetch;
   }
 });
+
+test('flashcards styles left-align multi-line/list answers with explicit markers and spacing while keeping single-paragraph answers centered', () => {
+  const srcPath = path.join(__dirname, '../src/styles.css');
+  const distPath = path.join(__dirname, '../dist/styles.css');
+  const srcCss = fs.readFileSync(srcPath, 'utf8');
+
+  const requiredPatterns = [
+    /\.fc-root \.fc-review-stage\s*\{[^}]*text-align:\s*center;/,
+    /\.fc-root \.fc-preview-card\s*\{\s*text-align:\s*center;\s*\}/,
+    /\.fc-root \.fc-answer:has\(ul, ol, br, p ~ p\),\s*\.fc-root \.fc-answer:has\(\.lh-prose > :nth-child\(2\)\)\s*\{[^}]*max-width:\s*38rem;[^}]*margin-inline:\s*auto;[^}]*text-align:\s*left;[^}]*line-height:\s*1\.55;/,
+    /\.fc-root \.fc-answer \.lh-prose :is\(ul, ol\),\s*\.fc-root \.fc-answer ul,\s*\.fc-root \.fc-answer ol\s*\{[^}]*text-align:\s*left;[^}]*list-style-position:\s*outside;[^}]*padding-inline-start:\s*1\.45rem;[^}]*margin:\s*0\.35rem 0;/,
+    /\.fc-root \.fc-answer ul\s*\{\s*list-style-type:\s*disc;\s*\}/,
+    /\.fc-root \.fc-answer ol\s*\{\s*list-style-type:\s*decimal;\s*\}/,
+    /\.fc-root \.fc-answer li\s*\{\s*text-align:\s*left;\s*margin:\s*0;\s*\}/,
+    /\.fc-root \.fc-answer li \+ li\s*\{\s*margin-top:\s*0\.4rem;\s*\}/,
+    /\.fc-root \.fc-answer li > ul, \.fc-root \.fc-answer li > ol\s*\{\s*margin-top:\s*0\.25rem;\s*\}/,
+    /\.fc-root \.fc-answer p \+ p,\s*\.fc-root \.fc-answer p \+ ul,\s*\.fc-root \.fc-answer p \+ ol,\s*\.fc-root \.fc-answer ul \+ p,\s*\.fc-root \.fc-answer ol \+ p,\s*\.fc-root \.fc-answer \.lh-prose > \* \+ \*\s*\{\s*margin-top:\s*0\.65rem;\s*\}/,
+  ];
+
+  for (const pattern of requiredPatterns) {
+    assert.match(srcCss, pattern, `src/styles.css matches ${pattern}`);
+  }
+
+  if (fs.existsSync(distPath)) {
+    const distCss = fs.readFileSync(distPath, 'utf8');
+    assert.equal(distCss, srcCss, 'compiled dist/styles.css stays synced with src/styles.css');
+    for (const pattern of requiredPatterns) {
+      assert.match(distCss, pattern, `dist/styles.css matches ${pattern}`);
+    }
+  }
+});
