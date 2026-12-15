@@ -47,6 +47,7 @@ const { jobStore } = await import("../src/store/jobs.ts");
 const { buildAnswer, normalizeOptions, resolveCorrect } = await import("../src/core/question-core.ts");
 const { endsInFailedTurn } = await import("../src/core/input-events.ts");
 const {
+	answeredQuestionType,
 	asAgentMessages,
 	hasUnresolvedQuestion,
 	newAnswerResult,
@@ -518,7 +519,7 @@ describe("firstTeachingCheckRecovery — integration", () => {
 		const chat = createConfiguredChat("Test: escape hatch non-subscription");
 		const factory = teacherFactory(engine, chat.id);
 		await turn(engine, chat.id, { type: "text", text: "Teach me inner planets." }, factory);
-		await turn(engine, chat.id, { type: "text", text: "Wait, let's pause and discuss the order first." }, factory);
+		await turn(engine, chat.id, { type: "text", text: "Wait, can we discuss the order of topics first?" }, factory);
 		const saved = chatStore.getChat(chat.id)!;
 		assert.equal(histories.length, 4, "plan_init, presentation, prose, one escape-hatch empty stop (no extra empty retry)");
 		assert.equal(endsInFailedTurn(saved.messages), false);
@@ -535,7 +536,7 @@ describe("firstTeachingCheckRecovery — integration", () => {
 			...fauxAssistantMessage("Here is the plan. Ready?"),
 			id: "sub-plan-present",
 		};
-		const approval = newUserMessage("Wait, let's pause and talk about this first.");
+		const approval = newUserMessage("Wait, can we talk about the topic order first?");
 		const initialMessages = asAgentMessages([planCall, planInitResult(true, false, "sub-tr-plan"), planPresent, approval]);
 		const purpose = { background: false };
 		const scope = { accountId: "acc-1", epoch: 1, authorityRevision: 1, selectedModelId: "gpt-6.2-sol" };
@@ -1736,5 +1737,468 @@ describe("createTurnCompletionRecovery — mid-plan & unified recovery (integrat
 		assert.match(subHistories[1]!, /Your previous response was empty/);
 		const subLast = agent.state.messages.at(-1);
 		assert.equal(subLast?.role === "assistant" && subLast.stopReason, "stop");
+	});
+});
+
+describe("P2.1 recovery surgical fixes — unit", () => {
+	it("1. isClosingPluginTool matches closing/handoff plugin tools only and excludes read/helper/builtin tools", () => {
+		const isClosingPluginTool = (teacherAgentMod as Record<string, unknown>).isClosingPluginTool as (
+			toolName: string,
+			builtinTools?: ReadonlySet<string>,
+		) => boolean;
+		assert.equal(typeof isClosingPluginTool, "function", "isClosingPluginTool must be exported");
+
+		// Closing/handoff plugin tools must match
+		for (const name of [
+			"exam_planner_propose_progress",
+			"learning_path_update_progress",
+			"learning_path_suggest_pivot",
+			"complete_lesson",
+			"finish_lesson",
+			"close_lesson",
+			"end_session",
+			"custom_end_session_now",
+		]) {
+			assert.equal(isClosingPluginTool(name), true, `${name} must be classified as a closing plugin tool`);
+		}
+
+		// Mid-lesson / read-only / helper plugin tools must NOT match
+		for (const name of [
+			"exam_planner_read_section",
+			"exam_planner_search_source",
+			"exam_planner_get_context",
+			"exam_planner_sample_questions",
+			"glossary_search",
+			"glossary_upsert",
+			"math_calculate",
+			"propose_image_occlusion",
+			"propose_mistake",
+		]) {
+			assert.equal(isClosingPluginTool(name), false, `${name} must NOT suppress check recovery`);
+		}
+
+		// Builtin tools are excluded even if name matches pattern
+		assert.equal(isClosingPluginTool("quiz"), false);
+		assert.equal(isClosingPluginTool("show_image"), false);
+		assert.equal(isClosingPluginTool("end_session", new Set(["end_session"])), false);
+	});
+
+	it("2. isExplicitPauseRequest matches strictly end-anchored English pause utterances and rejects domain answers and clarifying prose", () => {
+		const isExplicitPauseRequest = (teacherAgentMod as Record<string, unknown>).isExplicitPauseRequest as (
+			message: unknown,
+		) => boolean;
+		assert.equal(typeof isExplicitPauseRequest, "function", "isExplicitPauseRequest must be exported");
+
+		// Positive user utterances (statements, polite prefixes/tails, end-anchored questions, and short standalone words)
+		for (const text of [
+			"Let's pause",
+			"Let's pause here",
+			"Let's pause for now",
+			"Let's stop",
+			"Let's stop for now",
+			"Let's take a break",
+			"Let's call it a day",
+			"Let's wrap up",
+			"Let's continue later",
+			"Ok, let's pause",
+			"Okay, let's stop",
+			"Please pause here",
+			"I need a break",
+			"I'd like to pause",
+			"I'd like to take a break",
+			"I would like to stop",
+			"I'm done for today",
+			"That's enough for today",
+			"Enough for today",
+			"Stop here",
+			"Pause here",
+			"Take a break",
+			"Continue later",
+			"Can we pause?",
+			"Can we pause here?",
+			"Can we stop for now?",
+			"Can we take a break?",
+			"Could we pause?",
+			"Let's pause here for now, thanks.",
+			"pause",
+			"break.",
+			"stop",
+		]) {
+			assert.equal(isExplicitPauseRequest(newUserMessage(text)), true, `expected explicit pause for "${text}"`);
+		}
+
+		// Domain / clarifying / non-pause negatives and overly long messages
+		for (const text of [
+			"Let's pause on step 1, I don't get sodium influx.",
+			"Can we pause transcription at a terminator?",
+			"The sinus pause lasted 2.5 seconds on the ECG.",
+			"DNA double-strand break repair uses NHEJ.",
+			"A stop codon terminates translation.",
+			"Wait, can we discuss the order of topics first?",
+			"Let's start with the first node.",
+			`Let's take a break ${"a".repeat(120)}`,
+		]) {
+			assert.equal(isExplicitPauseRequest(newUserMessage(text)), false, `must NOT false-positive on "${text}"`);
+		}
+
+		// Answer-body fields (d.text, plugin d.answer) must NOT match 1-word domain answers ("stop", "break", "pause")
+		for (const word of ["stop", "break", "pause"]) {
+			const explainWord = newAnswerResult("chk-w", "explain", explainAnswer("chk-w", EXPLAIN_ORBITS_INPUT.question, word));
+			assert.equal(isExplicitPauseRequest(explainWord), false, `explain answer body "${word}" must NOT trigger pause`);
+		}
+		const pluginStopAnswer: LhMessage = {
+			id: "tr-plugin-stop",
+			role: "toolResult",
+			toolCallId: "pq-stop",
+			toolName: "plugin_occ",
+			content: [{ type: "text", text: "stop" }],
+			details: {
+				kind: "plugin-question",
+				questionId: "qid-stop",
+				pluginId: "fixture",
+				typeId: "occ",
+				contractVersion: 1,
+				answer: "stop",
+				answeredAt: new Date().toISOString(),
+			},
+			isError: false,
+			timestamp: Date.now(),
+		};
+		assert.equal(isExplicitPauseRequest(pluginStopAnswer), false, "plugin answer body 'stop' must NOT trigger pause");
+
+		// Multi-word explicit pause in explain answer body or side-channel thinking/readingThinking IS detected
+		const pauseAnswer = newAnswerResult("chk-p", "explain", explainAnswer("chk-p", EXPLAIN_ORBITS_INPUT.question, "Let's take a break"));
+		assert.equal(isExplicitPauseRequest(pauseAnswer), true, "explicit multi-word pause in explain answer text is detected");
+
+		const pauseThinking = newAnswerResult("chk-t", "quiz", {
+			...gradedAnswer("chk-t"),
+			thinking: "stop",
+		});
+		assert.equal(isExplicitPauseRequest(pauseThinking), true, "short standalone pause in quiz side-channel thinking is detected");
+
+		const pauseReadingThinking = newAnswerResult("chk-rt", "quiz", {
+			...gradedAnswer("chk-rt"),
+			readingThinking: "I'm done for today",
+		});
+		assert.equal(isExplicitPauseRequest(pauseReadingThinking), true, "explicit pause in readingThinking is detected");
+
+		const domainAnswer = newAnswerResult(
+			"chk-m",
+			"explain",
+			explainAnswer("chk-m", EXPLAIN_ORBITS_INPUT.question, "A sinus pause interrupts the normal SA node rhythm."),
+		);
+		assert.equal(isExplicitPauseRequest(domainAnswer), false, "domain answer containing 'pause' must NOT match");
+		assert.equal(isExplicitPauseRequest(undefined), false);
+	});
+
+	it("3. answeredQuestionType classifies posed plugin question results by input.type and rejects probe, cancelled, or unauthenticated temporary acks", () => {
+		const pluginDef = preparePluginQuestionType({
+			id: "occ",
+			label: "Occlusion check",
+			contractVersion: 1,
+			showThinking: false,
+			questionSchema: Type.Object({ prompt: Type.String() }),
+			answerSchema: Type.String(),
+			probe: { toolName: "plugin_occ_probe", description: "Pose a probe occlusion question." },
+			teach: { toolName: "plugin_occ", description: "Pose an image occlusion check." },
+		});
+
+		const makePosedPair = (
+			callId: string,
+			variant: "teach" | "probe",
+			input: Parameters<typeof fauxToolCall>[1],
+			mode: "answer" | "cancelled" | "temp-ack" = "answer",
+		): LhMessage[] => {
+			const toolName = variant === "teach" ? "plugin_occ" : "plugin_occ_probe";
+			const occurrence = { messageId: `a-${callId}`, contentIndex: 0, toolCallId: callId, toolName };
+			const posedMsg: LhMessage = {
+				...fauxAssistantMessage([fauxToolCall(toolName, input, { id: callId })], { stopReason: "toolUse" }),
+				id: `a-${callId}`,
+				lhQuestions: {
+					"0": {
+						protocolVersion: 1,
+						pluginId: "fixture",
+						typeId: "occ",
+						label: "Occlusion check",
+						variant,
+						questionId: `qid-${callId}`,
+						occurrence,
+						contractVersion: 1,
+						input: input as never,
+						questionSchema: pluginDef.questionSchema,
+						answerSchema: pluginDef.answerSchema,
+						showThinking: false,
+						requiresAnswerRefinement: false,
+					},
+				},
+			};
+			const ansMsg: LhMessage =
+				mode === "temp-ack"
+					? {
+							id: `tr-${callId}`,
+							role: "toolResult",
+							toolCallId: callId,
+							toolName,
+							content: [{ type: "text", text: "Question posed." }],
+							details: {},
+							isError: false,
+							timestamp: Date.now(),
+						}
+					: {
+							id: `tr-${callId}`,
+							role: "toolResult",
+							toolCallId: callId,
+							toolName,
+							lhQuestionOccurrence: occurrence,
+							content: [{ type: "text", text: mode === "cancelled" ? "Cancelled" : "Mercury" }],
+							details:
+								mode === "cancelled"
+									? {
+											kind: "plugin-question-cancelled",
+											questionId: `qid-${callId}`,
+											occurrence,
+											reason: "dismissed",
+										}
+									: {
+											kind: "plugin-question",
+											questionId: `qid-${callId}`,
+											pluginId: "fixture",
+											typeId: "occ",
+											contractVersion: 1,
+											answer: "Mercury",
+											answeredAt: new Date().toISOString(),
+										},
+							isError: false,
+							timestamp: Date.now(),
+						};
+			return [posedMsg, ansMsg];
+		};
+
+		assert.equal(
+			answeredQuestionType(asAgentMessages(makePosedPair("p-check", "teach", { question: "Q", type: "check", nodeId: "orbits", payload: { prompt: "x" } }))),
+			"check",
+		);
+		assert.equal(
+			answeredQuestionType(asAgentMessages(makePosedPair("p-pred", "teach", { question: "Q", type: "predict", nodeId: "orbits", payload: { prompt: "x" } }))),
+			"predict",
+		);
+		assert.equal(
+			answeredQuestionType(asAgentMessages(makePosedPair("p-cancelled", "teach", { question: "Q", type: "check", nodeId: "orbits", payload: { prompt: "x" } }, "cancelled"))),
+			undefined,
+			"cancelled plugin question returns undefined",
+		);
+		assert.equal(
+			answeredQuestionType(asAgentMessages(makePosedPair("p-temp-ack", "teach", { question: "Q", type: "check", nodeId: "orbits", payload: { prompt: "x" } }, "temp-ack"))),
+			undefined,
+			"temporary ack without lhQuestionOccurrence returns undefined",
+		);
+		assert.equal(
+			answeredQuestionType(asAgentMessages(makePosedPair("p-probe", "probe", { question: "Q", payload: { prompt: "x" } }))),
+			undefined,
+			"probe plugin question without type returns undefined",
+		);
+	});
+});
+
+describe("P2.1 recovery surgical fixes — integration", () => {
+	it("1. mid-plan read/helper plugin tools (exam_planner_read_section, glossary_search, math_calculate, propose_image_occlusion) do NOT suppress check recovery", async () => {
+		const helperNames = [
+			"exam_planner_read_section",
+			"glossary_search",
+			"math_calculate",
+			"propose_image_occlusion",
+		] as const;
+
+		for (const toolName of helperNames) {
+			const helperTool = {
+				name: toolName,
+				label: toolName,
+				description: `Helper plugin tool ${toolName}.`,
+				parameters: Type.Object({ query: Type.String() }),
+				execute: async () => ({ content: [{ type: "text" as const, text: `Result from ${toolName}` }], details: { ok: true } }),
+			};
+			const run = scripted([
+				...planInitSteps(),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall(toolName, { query: "Mercury" }, { id: `call-${toolName}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+				() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+			]);
+			const chat = createConfiguredChat(`Test: ${toolName} preserves mid-plan recovery`);
+			const factory = teacherFactory(run.engine, chat.id, () => {}, {
+				pluginContributions: () => ({ instructions: [], tools: [helperTool] }),
+			});
+			await turn(run.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+			await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+			await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, factory);
+
+			assert.equal(run.dispatchCount, 6, `${toolName} must NOT suppress mid-plan check recovery`);
+			assert.match(run.histories[5]!, /taught the next step after the learner's check answer/);
+			assert.match(JSON.stringify(chatStore.getChat(chat.id)!.messages.at(-1)), /chk-2/);
+		}
+	});
+
+	it("2. closing plugin tools (exam_planner_propose_progress, learning_path_update_progress) suppress BOTH first-check and mid-plan recovery", async () => {
+		for (const toolName of ["exam_planner_propose_progress", "learning_path_update_progress"] as const) {
+			const closingTool = {
+				name: toolName,
+				label: toolName,
+				description: `Closing plugin tool ${toolName}.`,
+				parameters: Type.Object({ status: Type.String() }),
+				execute: async () => ({ content: [{ type: "text" as const, text: "Updated." }], details: { ok: true } }),
+			};
+
+			// 2a. First-check recovery suppressed
+			const runFirst = scripted([
+				...planInitSteps(),
+				() => fauxAssistantMessage([fauxToolCall(toolName, { status: "done" }, { id: `first-${toolName}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			]);
+			const chatFirst = createConfiguredChat(`Test: ${toolName} suppresses first-check recovery`);
+			const fFirst = teacherFactory(runFirst.engine, chatFirst.id, () => {}, {
+				pluginContributions: () => ({ instructions: [], tools: [closingTool] }),
+			});
+			await turn(runFirst.engine, chatFirst.id, { type: "text", text: "Teach me." }, fFirst);
+			await turn(runFirst.engine, chatFirst.id, { type: "text", text: "Start." }, fFirst);
+			assert.equal(runFirst.dispatchCount, 4, `${toolName} suppresses first-check continuation`);
+			assert.ok(runFirst.histories.every((h) => !/delivered the opening teaching step after the plan/.test(h)));
+
+			// 2b. Mid-plan recovery suppressed
+			const runMid = scripted([
+				...planInitSteps(),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall(toolName, { status: "done" }, { id: `mid-${toolName}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			]);
+			const chatMid = createConfiguredChat(`Test: ${toolName} suppresses mid-plan recovery`);
+			const fMid = teacherFactory(runMid.engine, chatMid.id, () => {}, {
+				pluginContributions: () => ({ instructions: [], tools: [closingTool] }),
+			});
+			await turn(runMid.engine, chatMid.id, { type: "text", text: "Teach me." }, fMid);
+			await turn(runMid.engine, chatMid.id, { type: "text", text: "Start." }, fMid);
+			await turn(runMid.engine, chatMid.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, fMid);
+			assert.equal(runMid.dispatchCount, 5, `${toolName} suppresses mid-plan continuation`);
+			assert.ok(runMid.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+		}
+	});
+
+	it("3. explicit pause requests suppress continuation with 0 extra LLM calls, while clarifying/domain false positives still recover, and FIRST_TEACHING_CHECK_REMINDER carries widened escape hatch", async () => {
+		// 3a. Explicit pause utterances after plan presentation -> 0 continuation calls
+		for (const pauseText of ["Can we pause here?", "Let's take a break", "Ok, let's stop", "pause"]) {
+			const runPause = scripted([
+				...planInitSteps(),
+				() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			]);
+			const chat = createConfiguredChat(`Test: explicit pause "${pauseText}"`);
+			const factory = teacherFactory(runPause.engine, chat.id);
+			await turn(runPause.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+			await turn(runPause.engine, chat.id, { type: "text", text: pauseText }, factory);
+			assert.equal(runPause.dispatchCount, 3, `explicit pause "${pauseText}" must spend 0 extra LLM calls`);
+			assert.ok(runPause.histories.every((h) => !/delivered the opening teaching step after the plan/.test(h)));
+		}
+
+		// 3b. Explicit pause inside mid-plan check answer thinking -> 0 continuation calls
+		const runMidPause = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chatMidPause = createConfiguredChat("Test: mid-plan explicit pause in check answer");
+		const fMidPause = teacherFactory(runMidPause.engine, chatMidPause.id);
+		await turn(runMidPause.engine, chatMidPause.id, { type: "text", text: "Teach me." }, fMidPause);
+		await turn(runMidPause.engine, chatMidPause.id, { type: "text", text: "Start." }, fMidPause);
+		await turn(
+			runMidPause.engine,
+			chatMidPause.id,
+			{ type: "answer", toolCallId: "chk-1", answer: { ...gradedAnswer("chk-1"), thinking: "I'm done for today" } },
+			fMidPause,
+		);
+		assert.equal(runMidPause.dispatchCount, 4, "mid-plan explicit pause suppresses continuation with 0 extra LLM calls");
+		assert.ok(runMidPause.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+
+		// 3c. Clarifying/domain text with 'pause' still recovers (no false positive) + widened FIRST_TEACHING_CHECK_REMINDER wording
+		const runDomain = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-domain" })], { stopReason: "toolUse" }),
+		]);
+		const chatDomain = createConfiguredChat("Test: domain false positive still recovers");
+		const fDomain = teacherFactory(runDomain.engine, chatDomain.id);
+		await turn(runDomain.engine, chatDomain.id, { type: "text", text: "Teach me action potentials." }, fDomain);
+		await turn(runDomain.engine, chatDomain.id, { type: "text", text: "Let's pause on step 1, I don't get sodium influx." }, fDomain);
+		assert.equal(runDomain.dispatchCount, 4, "clarifying/domain phrase must NOT suppress check recovery");
+		assert.match(runDomain.histories[3]!, /answer a clarifying question, or start a free-form closing review/);
+		assert.match(JSON.stringify(chatStore.getChat(chatDomain.id)!.messages.at(-1)), /chk-domain/);
+	});
+
+	it("4. answered plugin question tool with nodeId triggers mid-plan recovery identically to built-in quiz/explain", async () => {
+		const pluginDef = preparePluginQuestionType({
+			id: "img-occ",
+			label: "Image occlusion",
+			contractVersion: 1,
+			showThinking: false,
+			questionSchema: Type.Object({ prompt: Type.String() }),
+			answerSchema: Type.String(),
+			teach: { toolName: "plugin_image_occlusion", description: "Pose an image occlusion check." },
+		});
+		const contribution: NativePluginQuestionContribution = {
+			pluginId: "fixture",
+			definition: pluginDef,
+			variant: "teach",
+			signal: new AbortController().signal,
+			requireActive() {},
+		};
+
+		const run = scripted([
+			...planInitSteps(),
+			() =>
+				fauxAssistantMessage(
+					[
+						fauxToolCall(
+							"plugin_image_occlusion",
+							{ question: "Identify the innermost planet.", type: "check", nodeId: "orbits", payload: { prompt: "innermost" } },
+							{ id: "pq-mid-1" },
+						),
+					],
+					{ stopReason: "toolUse" },
+				),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-after-pq" })], { stopReason: "toolUse" }),
+		]);
+		const chat = createConfiguredChat("Test: plugin check answer triggers mid-plan recovery");
+		const factory = teacherFactory(run.engine, chat.id, () => {}, {
+			pluginContributions: () => ({ instructions: [], tools: [], questionTypes: [contribution] }),
+		});
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me inner planets." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+		const afterPose = chatStore.getChat(chat.id)!;
+		const snapshot = pendingPluginQuestionOf(afterPose.messages);
+		assert.ok(snapshot, "plugin check must be pending");
+
+		const answered = preparePluginQuestionAnswer(
+			{ id: chat.id, messages: afterPose.messages },
+			{
+				type: "plugin-question-answer",
+				questionId: snapshot.questionId,
+				occurrence: snapshot.occurrence,
+				answer: "Mercury",
+			},
+			() => ({
+				status: "available" as const,
+				definition: pluginDef,
+				signal: contribution.signal,
+				requireActive() {},
+			}),
+		);
+		chatStore.saveMessages(chat.id, [...afterPose.messages, ...answered]);
+		await turn(run.engine, chat.id, { type: "continue" }, factory);
+
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(run.dispatchCount, 5, "plan_init, present, plugin check pose, prose-only next step, mid-plan recovery");
+		assert.match(run.histories[4]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(saved.messages.at(-1)), /chk-after-pq/);
+		assert.equal(hasUnresolvedQuestion(saved.messages), true);
+		assert.equal(endsInFailedTurn(saved.messages), false);
 	});
 });

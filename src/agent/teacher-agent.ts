@@ -350,7 +350,7 @@ const PREDICTION_CHECK_REMINDER =
 	"The learner answered your prediction and you resolved it, but your turn ended without the step's check. Continue now: finish teaching the step if anything is missing, then pose its check, without waiting for another learner message.";
 const FIRST_TEACHING_CHECK_REMINDER =
 	"You delivered the opening teaching step after the plan, but your turn ended without a check. " +
-	"If the learner asked to pause, stop, or discuss/revise the plan instead of starting, end with an empty response. " +
+	"If the learner asked to pause, stop, discuss/revise the plan, answer a clarifying question, or start a free-form closing review instead of starting, end with an empty response. " +
 	"Otherwise, pose this opening step's tagged check now (using an available check tool with the step's nodeId) " +
 	"without repeating the explanation or waiting for another learner message.";
 const MID_PLAN_CHECK_REMINDER =
@@ -433,6 +433,85 @@ export function hasUnvisitedPlanNodes(messages: readonly AgentMessage[], fallbac
 	return tree.nodes.some((n) => derivedNodeStatus(statuses, n.id) === "upcoming");
 }
 
+const DEFAULT_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set(CONVERSATION_TOOL_NAMES);
+export const CLOSING_PLUGIN_TOOL_RE =
+	/(?:^|_)(?:propose_progress|update_progress|suggest_pivot|complete_lesson|finish_lesson|close_lesson|end_session)(?:$|_)/i;
+
+export function isClosingPluginTool(
+	toolName: string,
+	builtinTools: ReadonlySet<string> = DEFAULT_BUILTIN_TOOL_NAMES,
+): boolean {
+	return !builtinTools.has(toolName) && CLOSING_PLUGIN_TOOL_RE.test(toolName);
+}
+
+const EXPLICIT_PAUSE_MAX_CHARS = 120;
+const EXPLICIT_PAUSE_SHORT_MAX_CHARS = 20;
+const PAUSE_PREFIX = String.raw`(?:(?:ok|okay|wait)[,\s]+)?(?:please[,\s]+)?`;
+const PAUSE_TAIL = String.raw`(?:(?:,\s*|\s+)(?:here|for now|for today|please|thanks|thank you))*`;
+const EXPLICIT_PAUSE_STATEMENT_RE = new RegExp(
+	String.raw`^${PAUSE_PREFIX}(?:` +
+		String.raw`let'?s\s+(?:pause|stop|take a break|call it a day|wrap up|continue later)` +
+		String.raw`|i(?:'d| would)\s+like to\s+(?:pause|stop|take a break|wrap up)` +
+		String.raw`|i\s+need a break` +
+		String.raw`|need a break` +
+		String.raw`|i(?:'m| am)\s+done\s+for\s+(?:today|now)` +
+		String.raw`|(?:that'?s\s+)?enough for (?:today|now)` +
+		String.raw`|(?:pause|stop)\s+(?:here|for now|for today)` +
+		String.raw`|take a break` +
+		String.raw`|call it a day` +
+		String.raw`|continue later` +
+		String.raw`)${PAUSE_TAIL}[.!?\u2026]*$`,
+	"i",
+);
+const EXPLICIT_PAUSE_QUESTION_RE = new RegExp(
+	String.raw`^${PAUSE_PREFIX}(?:can|could)\s+(?:we|i)\s+(?:pause|stop|take a break|call it a day|wrap up|continue later)${PAUSE_TAIL}[?!.\u2026]*$`,
+	"i",
+);
+const EXPLICIT_PAUSE_SHORT_RE = /^(?:pause|break|stop)\s*[.!?\u2026]*$/i;
+
+function matchesExplicitPauseText(raw: string, allowShort: boolean): boolean {
+	const trimmed = raw.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim();
+	if (!trimmed || trimmed.length > EXPLICIT_PAUSE_MAX_CHARS) return false;
+	if (EXPLICIT_PAUSE_STATEMENT_RE.test(trimmed) || EXPLICIT_PAUSE_QUESTION_RE.test(trimmed)) return true;
+	return allowShort && trimmed.length <= EXPLICIT_PAUSE_SHORT_MAX_CHARS && EXPLICIT_PAUSE_SHORT_RE.test(trimmed);
+}
+
+export function isExplicitPauseRequest(message: AgentMessage | undefined): boolean {
+	if (!message) return false;
+	if (message.role === "user") {
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: Array.isArray(message.content)
+					? message.content
+							.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+							.map((b) => b.text)
+							.join("\n")
+					: "";
+		return matchesExplicitPauseText(text, true);
+	}
+	if (message.role === "toolResult" && !message.isError && message.details && typeof message.details === "object") {
+		const d = message.details as {
+			kind?: unknown;
+			text?: unknown;
+			other?: unknown;
+			thinking?: unknown;
+			note?: unknown;
+			readingThinking?: unknown;
+			answer?: unknown;
+		};
+		for (const field of [d.other, d.thinking, d.note, d.readingThinking]) {
+			if (typeof field === "string" && matchesExplicitPauseText(field, true)) return true;
+		}
+		if (typeof d.text === "string" && matchesExplicitPauseText(d.text, false)) return true;
+		if (d.kind === "plugin-question" && typeof d.answer === "string" && matchesExplicitPauseText(d.answer, false)) {
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 function isDispatchedJobResult(message: AgentMessage): boolean {
 	if (message.role !== "toolResult" || message.isError) return false;
 	if ((TOGGLEABLE_TOOLS as readonly string[]).includes(message.toolName)) return true;
@@ -448,10 +527,13 @@ function isDispatchedJobResult(message: AgentMessage): boolean {
  *      (deferred while async jobs are in-flight).
  *   3. Missing check after a Teacher mid-plan check answer when unvisited plan
  *      nodes remain and substantial prose was delivered (suppressed by plan
- *      rewrites, clean non-builtin plugin tools, in-flight jobs, or short /
- *      clarifying prose) — one continuation with an empty escape hatch.
+ *      rewrites, clean closing/handoff plugin tools, explicit pause requests,
+ *      in-flight jobs, or short / clarifying prose) — one continuation with an
+ *      empty escape hatch.
  *   4. Missing check on the Teacher's opening teaching step right after plan
- *      presentation/approval — one continuation with an empty escape hatch.
+ *      presentation/approval (suppressed by plan rewrites, clean closing/handoff
+ *      plugin tools, explicit pause requests, in-flight jobs, or short /
+ *      clarifying prose) — one continuation with an empty escape hatch.
  *
  * Practice and the Claude Code provider (which drops system messages) keep
  * their normal stop. Intentional empty closes after `send_to_user` and empty
@@ -470,10 +552,11 @@ function createTurnCompletionRecovery(
 	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER) return undefined;
 	const tail = tailIgnoringSideQuestions(messages);
 	const last = tail.at(-1);
+	const pauseRequested = isExplicitPauseRequest(last);
 	const isAnswerMode =
 		last?.role === "toolResult" &&
 		!last.isError &&
-		(QUESTION_TOOLS as readonly string[]).includes(last.toolName) &&
+		((QUESTION_TOOLS as readonly string[]).includes(last.toolName) || Boolean(questionLedger?.hasTool(last.toolName))) &&
 		needsContinuation(tail as LhMessage[]);
 	let mode: "answer" | "firstTeachingCheck";
 	let afterPrediction = false;
@@ -482,8 +565,12 @@ function createTurnCompletionRecovery(
 		mode = "answer";
 		const answeredType = kind === "teacher" ? answeredQuestionType(tail) : undefined;
 		afterPrediction = answeredType === "predict";
-		afterMidPlanCheck = answeredType === "check" && hasCheckTool && hasUnvisitedPlanNodes(messages, fallbackTree);
-	} else if (kind === "teacher" && hasCheckTool && isAwaitingFirstTeachingCheck(messages)) {
+		afterMidPlanCheck =
+			!pauseRequested &&
+			answeredType === "check" &&
+			hasCheckTool &&
+			hasUnvisitedPlanNodes(messages, fallbackTree);
+	} else if (kind === "teacher" && hasCheckTool && !pauseRequested && isAwaitingFirstTeachingCheck(messages)) {
 		mode = "firstTeachingCheck";
 	} else {
 		return undefined;
@@ -498,7 +585,7 @@ function createTurnCompletionRecovery(
 	const inFlightJobs = new Set<string>();
 	let planInitInTurn = false;
 	let questionPosedInTurn = false;
-	let nonBuiltinToolInTurn = false;
+	let closingPluginToolInTurn = false;
 	let used: "empty" | "prediction" | "check" | undefined;
 	let reminder: string | undefined;
 
@@ -516,6 +603,7 @@ function createTurnCompletionRecovery(
 		!used &&
 		!planInitInTurn &&
 		!questionPosedInTurn &&
+		!closingPluginToolInTurn &&
 		inFlightJobs.size === 0 &&
 		isSubstantialTeachingProse(deliveredChunks.join("\n"));
 	const canContinueMidPlanCheck = () =>
@@ -524,7 +612,7 @@ function createTurnCompletionRecovery(
 		!used &&
 		!planInitInTurn &&
 		!questionPosedInTurn &&
-		!nonBuiltinToolInTurn &&
+		!closingPluginToolInTurn &&
 		inFlightJobs.size === 0 &&
 		isSubstantialTeachingProse(deliveredChunks.join("\n"));
 
@@ -562,10 +650,10 @@ function createTurnCompletionRecovery(
 						inFlightJobs.add(message.toolCallId);
 					} else if (
 						!message.isError &&
-						!builtinToolNames.has(message.toolName) &&
-						!questionLedger?.hasTool(message.toolName)
+						!questionLedger?.hasTool(message.toolName) &&
+						isClosingPluginTool(message.toolName, builtinToolNames)
 					) {
-						nonBuiltinToolInTurn = true;
+						closingPluginToolInTurn = true;
 					}
 				}
 				return;

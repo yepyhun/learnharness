@@ -1384,16 +1384,30 @@ export function deliversLearnerOutput(message: AgentMessage): boolean {
 }
 
 /** The teaching-cycle role of the question whose answer ends `record`,
- * read from that question's own call (`quiz`/`explain` carry `type`). */
+ * read from that question's own call (`quiz`/`explain` carry `type`, and
+ * posed teach-variant plugin questions carry `snapshot.input.type`). */
 export function answeredQuestionType(record: readonly AgentMessage[]): QuizQuestionType | undefined {
 	const messages = tailIgnoringSideQuestions(record);
 	const last = messages[messages.length - 1];
 	if (!last || last.role !== "toolResult" || last.isError) return undefined;
+	const lastOccurrence = (last as LhMessage).lhQuestionOccurrence;
 	for (let i = messages.length - 2; i >= 0; i--) {
 		const m = messages[i]!;
 		if (m.role !== "assistant") continue;
-		const call = m.content.find((block) => block.type === "toolCall" && block.id === last.toolCallId);
-		if (call?.type === "toolCall") return call.name === last.toolName ? normalizeQuizType((call.arguments as { type?: unknown } | undefined)?.type) : undefined;
+		for (const [contentIndex, call] of m.content.entries()) {
+			if (call.type !== "toolCall" || call.id !== last.toolCallId) continue;
+			const annotation = readPluginQuestionMessageAnnotation(m as LhMessage, contentIndex);
+			if (annotation.status !== "absent") {
+				if (annotation.status !== "posed") return undefined;
+				const occurrence = { messageId: (m as LhMessage).id, contentIndex, toolCallId: call.id, toolName: call.name };
+				if (lastOccurrence && !samePluginQuestionOccurrence(lastOccurrence, occurrence)) continue;
+				if (call.name !== last.toolName || readPluginQuestionCancellation(last.details, annotation.snapshot) !== null) return undefined;
+				if (!pluginQuestionResultMatches(last as LhMessage, occurrence, annotation)) return undefined;
+				if (annotation.snapshot.variant !== "teach") return undefined;
+				return normalizeQuizType(annotation.snapshot.input.type);
+			}
+			return call.name === last.toolName ? normalizeQuizType((call.arguments as { type?: unknown } | undefined)?.type) : undefined;
+		}
 	}
 	return undefined;
 }
