@@ -35,7 +35,8 @@ import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
 import { QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
 import { appendLanguageDirective } from "../core/language.ts";
 import type { PluginToolContext } from "../core/plugins.ts";
-import { toLlmMessages, nativeInputCause, needsContinuation, deliversLearnerOutput, answeredQuestionType, tailIgnoringSideQuestions, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL, sendToUserText, type LhMessage } from "../core/native-messages.ts";
+import { toLlmMessages, nativeInputCause, needsContinuation, answeredQuestionType, tailIgnoringSideQuestions, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL, sendToUserText, isFinalSendToUser, type LhMessage } from "../core/native-messages.ts";
+import { derivePlanStatusesLh, derivedNodeStatus, type PlanTree } from "../core/contracts/plan.ts";
 import { readPluginQuestionMessageAnnotation } from "../core/plugin-questions.ts";
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
 import type { ChatGPTRequestCycle } from "./chatgpt-request-cycle.ts";
@@ -82,7 +83,7 @@ export type AgentKind = "prober" | "teacher" | "practice";
 /** Reserve conversation builtins even when role/mechanics/settings gates hide them.
  * New builtin names must join this catalog; actual turn tools are reserved too. */
 export const CONVERSATION_TOOL_NAMES = Object.freeze([
-	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, "probe_done", "read", "ls", "find", "grep",
+	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, "probe_done", "read", "ls", "find", "grep", "show_image",
 	"plan_init", "list_sessions", "list_propositions", "problem", "conclude", "amend_conclude", sendToUserTool.name,
 ] as const);
 
@@ -183,6 +184,9 @@ export interface AgentBuildOptions {
 	 *  <chatId>.jsonl via providerEventObserver — the GLM-truncation /
 	 *  DeepSeek-id incident layer. Absent or env-off → no observer. */
 	chatId?: string;
+	/** Optional fallback plan tree (e.g. from persisted chat record) used when
+	 *  the transcript carries no plan_init result or in bare-agent tests. */
+	planTree?: PlanTree;
 }
 
 /**
@@ -349,6 +353,11 @@ const FIRST_TEACHING_CHECK_REMINDER =
 	"If the learner asked to pause, stop, or discuss/revise the plan instead of starting, end with an empty response. " +
 	"Otherwise, pose this opening step's tagged check now (using an available check tool with the step's nodeId) " +
 	"without repeating the explanation or waiting for another learner message.";
+const MID_PLAN_CHECK_REMINDER =
+	"You taught the next step after the learner's check answer, but your turn ended without posing a check. " +
+	"If you are wrapping up the lesson, starting a free-form closing review, or pausing at the learner's request, end with an empty response. " +
+	"Otherwise, pose this step's tagged check now (using an available check tool with the step's nodeId) " +
+	"without repeating the explanation or waiting for another learner message.";
 const FIRST_TEACHING_CHECK_MIN_CHARS = 200;
 const CLARIFYING_QUESTION_MAX_CHARS = 400;
 const TRAILING_QUESTION_RE = /[?？]["'”’)\]*_`]*$/;
@@ -407,6 +416,23 @@ export function isSubstantialTeachingProse(text: string): boolean {
 	return true;
 }
 
+export function latestPlanTree(messages: readonly AgentMessage[]): PlanTree | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i]!;
+		if (m.role !== "toolResult" || !isCleanPlanInitResult(m)) continue;
+		const tree = (m.details as { tree?: PlanTree } | null | undefined)?.tree;
+		if (tree && Array.isArray(tree.nodes) && tree.nodes.length > 0) return tree;
+	}
+	return undefined;
+}
+
+export function hasUnvisitedPlanNodes(messages: readonly AgentMessage[], fallbackTree?: PlanTree): boolean {
+	const tree = latestPlanTree(messages) ?? fallbackTree;
+	if (!tree || tree.nodes.length === 0) return false;
+	const statuses = derivePlanStatusesLh(tree, messages as readonly LhMessage[]);
+	return tree.nodes.some((n) => derivedNodeStatus(statuses, n.id) === "upcoming");
+}
+
 function isDispatchedJobResult(message: AgentMessage): boolean {
 	if (message.role !== "toolResult" || message.isError) return false;
 	if ((TOGGLEABLE_TOOLS as readonly string[]).includes(message.toolName)) return true;
@@ -415,135 +441,133 @@ function isDispatchedJobResult(message: AgentMessage): boolean {
 }
 
 /**
- * One bounded continuation after a learner's question answer (#482, ported
- * from #480). Some models complete the answer reaction with nothing for the
- * learner, or (teacher, after a prediction) resolve it in prose and stop
- * without the step's check; either way the lesson idles until "go on".
- * When the teacher dispatches an async job that is still in-flight after a
- * prediction, the prediction check reminder is deferred so the job's delivery
- * steer can wake the follow-up naturally.
+ * Unified bounded turn-completion recovery for Prober and Teacher turns:
+ *   1. Empty reaction after a learner question answer (#482 / #763) — one
+ *      continuation; a second empty reaction becomes a failed turn with Retry.
+ *   2. Missing check after a Teacher prediction answer — one continuation
+ *      (deferred while async jobs are in-flight).
+ *   3. Missing check after a Teacher mid-plan check answer when unvisited plan
+ *      nodes remain and substantial prose was delivered (suppressed by plan
+ *      rewrites, clean non-builtin plugin tools, in-flight jobs, or short /
+ *      clarifying prose) — one continuation with an empty escape hatch.
+ *   4. Missing check on the Teacher's opening teaching step right after plan
+ *      presentation/approval — one continuation with an empty escape hatch.
  *
- * Owed only when the run starts from a successful built-in question answer
- * in the prober or teacher. Practice, plugin questions and the Claude Code
- * engine (which drops system messages, so the reminder could not reach it)
- * keep the normal stop. At most one continuation per answer: a second empty
- * reaction becomes a failed turn with Retry; a second prose-only reaction
- * stands as teaching.
+ * Practice and the Claude Code provider (which drops system messages) keep
+ * their normal stop. Intentional empty closes after `send_to_user` and empty
+ * escape-hatch stops on continuation turns are protected from empty-response
+ * retries.
  */
-function answerReactionRecovery(kind: AgentKind, messages: readonly AgentMessage[], provider: string) {
-	const tail = tailIgnoringSideQuestions(messages);
-	const last = tail.at(-1);
-	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER || last?.role !== "toolResult" || last.isError ||
-		!(QUESTION_TOOLS as readonly string[]).includes(last.toolName) || !needsContinuation(tail as LhMessage[])) return undefined;
-	const afterPrediction = kind === "teacher" && answeredQuestionType(tail) === "predict";
-	let delivered = false;
-	const inFlightJobs = new Set<string>();
-	let used: "empty" | "prediction" | undefined;
-	let reminder: string | undefined;
-	const terminal = (message: AgentMessage) => message.role === "assistant" && message.stopReason === "stop" && !message.content.some((block) => block.type === "toolCall");
-	return {
-		handlesEmptyStop(): boolean {
-			return !delivered && (used === undefined || used === "empty");
-		},
-		/** message_end: track learner-facing output; classify a second empty reaction
-		 * before the loop and downstream listeners consume it (existing Retry path). */
-		observe(message: AgentMessage): void {
-			if (message.role === "toolResult") {
-				if (isDispatchedJobResult(message)) inFlightJobs.add(message.toolCallId);
-				return;
-			}
-			if (message.role === "custom" && (message.customType === "subagent-steer" || message.customType === "subagent-abort")) {
-				const toolCallId = (message.details as { toolCallId?: unknown } | null | undefined)?.toolCallId;
-				if (typeof toolCallId === "string") inFlightJobs.delete(toolCallId);
-				return;
-			}
-			if (deliversLearnerOutput(message)) delivered = true;
-			else if (used === "empty" && !delivered && terminal(message)) {
-				Object.assign(message, { stopReason: "error", errorMessage: EMPTY_TWICE_ERROR });
-			}
-		},
-		finish(turn: AgentTurnContext, signal: AbortSignal | undefined, requestCycle: AgentBuildOptions["requestCycle"]): AgentTurnDecision | undefined {
-			if (used || signal?.aborted || !terminal(turn.message)) return undefined;
-			if (!delivered) { used = "empty"; reminder = EMPTY_REACTION_REMINDER; }
-			else if (afterPrediction && inFlightJobs.size === 0) { used = "prediction"; reminder = PREDICTION_CHECK_REMINDER; }
-			else return undefined;
-			// Normal admission, usage and steering still apply; no learner input or tool replay.
-			requestCycle?.oweForegroundContinuation();
-			return { action: "continue" };
-		},
-		/** The hidden reminder rides the continuation request only; settlement filters system messages. */
-		takeReminder(): AgentMessage | undefined {
-			const text = reminder;
-			reminder = undefined;
-			return text ? { role: "system", content: text, timestamp: Date.now() } : undefined;
-		},
-	};
-}
-
-/**
- * One bounded continuation when the teacher delivers substantial opening
- * teaching prose right after plan presentation/approval and stops without
- * posing the step's tagged check. At most one continuation: if the learner
- * actually wanted to pause or discuss the plan, the model can take the empty
- * escape-hatch stop (protected from empty-response retries); otherwise it
- * poses the opening step's check without repeating the explanation.
- */
-function firstTeachingCheckRecovery(
+function createTurnCompletionRecovery(
 	kind: AgentKind,
 	messages: readonly AgentMessage[],
 	provider: string,
 	hasCheckTool: boolean,
 	questionLedger: PluginQuestionLedger | undefined,
+	builtinToolNames: ReadonlySet<string>,
+	fallbackTree?: PlanTree,
 ) {
-	if (
-		kind !== "teacher" ||
-		provider === CLAUDE_CODE_PROVIDER ||
-		!hasCheckTool ||
-		!isAwaitingFirstTeachingCheck(messages)
-	) {
+	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER) return undefined;
+	const tail = tailIgnoringSideQuestions(messages);
+	const last = tail.at(-1);
+	const isAnswerMode =
+		last?.role === "toolResult" &&
+		!last.isError &&
+		(QUESTION_TOOLS as readonly string[]).includes(last.toolName) &&
+		needsContinuation(tail as LhMessage[]);
+	let mode: "answer" | "firstTeachingCheck";
+	let afterPrediction = false;
+	let afterMidPlanCheck = false;
+	if (isAnswerMode) {
+		mode = "answer";
+		const answeredType = kind === "teacher" ? answeredQuestionType(tail) : undefined;
+		afterPrediction = answeredType === "predict";
+		afterMidPlanCheck = answeredType === "check" && hasCheckTool && hasUnvisitedPlanNodes(messages, fallbackTree);
+	} else if (kind === "teacher" && hasCheckTool && isAwaitingFirstTeachingCheck(messages)) {
+		mode = "firstTeachingCheck";
+	} else {
 		return undefined;
 	}
+
+	let delivered = false;
 	const deliveredChunks: string[] = [];
-	const pendingSendToUser = new Map<string, string>();
+	const pendingSendToUser = new Map<string, { text: string; final: boolean }>();
+	const cleanFinalSendToUserIds = new Set<string>();
+	let lastBatchOnlySendToUser = false;
+	let awaitingSendToUserClose = false;
 	const inFlightJobs = new Set<string>();
-	let sendToUserDelivered = false;
 	let planInitInTurn = false;
 	let questionPosedInTurn = false;
-	let used = false;
+	let nonBuiltinToolInTurn = false;
+	let used: "empty" | "prediction" | "check" | undefined;
 	let reminder: string | undefined;
-	const terminal = (message: AgentMessage) =>
+
+	const isPlainTerminalStop = (message: AgentMessage): message is AssistantMessage =>
 		message.role === "assistant" &&
 		message.stopReason === "stop" &&
 		!message.content.some((block) => block.type === "toolCall");
-	const canContinue = () =>
+	const isFinalSendToUserStop = (message: AgentMessage): boolean => {
+		if (message.role !== "assistant" || message.stopReason !== "toolUse") return false;
+		const toolCalls = message.content.filter((b) => b.type === "toolCall");
+		return toolCalls.length > 0 && toolCalls.every((b) => cleanFinalSendToUserIds.has(b.id));
+	};
+	const canContinueFirstCheck = () =>
+		mode === "firstTeachingCheck" &&
 		!used &&
 		!planInitInTurn &&
 		!questionPosedInTurn &&
 		inFlightJobs.size === 0 &&
 		isSubstantialTeachingProse(deliveredChunks.join("\n"));
+	const canContinueMidPlanCheck = () =>
+		mode === "answer" &&
+		afterMidPlanCheck &&
+		!used &&
+		!planInitInTurn &&
+		!questionPosedInTurn &&
+		!nonBuiltinToolInTurn &&
+		inFlightJobs.size === 0 &&
+		isSubstantialTeachingProse(deliveredChunks.join("\n"));
+
 	return {
 		handlesEmptyStop(): boolean {
-			return used || (sendToUserDelivered && canContinue());
+			if (used === "check" || used === "prediction") return true;
+			if (mode === "answer" && !delivered && (used === undefined || used === "empty")) return true;
+			if (awaitingSendToUserClose) return true;
+			return false;
 		},
+		/** message_end: track learner-facing output, tool activity, and
+		 *  classify a second empty answer reaction before downstream listeners
+		 *  consume it (existing Retry path). */
 		observe(message: AgentMessage): void {
 			if (message.role === "toolResult") {
 				if (message.toolName === "plan_init") planInitInTurn = true;
 				if (message.toolName === SEND_TO_USER_TOOL) {
-					const text = pendingSendToUser.get(message.toolCallId);
+					const pending = pendingSendToUser.get(message.toolCallId);
 					pendingSendToUser.delete(message.toolCallId);
-					if (!message.isError && text) {
-						sendToUserDelivered = true;
-						deliveredChunks.push(text);
+					if (!message.isError && pending?.text) {
+						delivered = true;
+						deliveredChunks.push(pending.text);
+						if (pending.final) cleanFinalSendToUserIds.add(message.toolCallId);
+						else if (lastBatchOnlySendToUser) awaitingSendToUserClose = true;
+					}
+				} else {
+					awaitingSendToUserClose = false;
+					if (
+						!message.isError &&
+						((QUESTION_TOOLS as readonly string[]).includes(message.toolName) ||
+							Boolean(questionLedger?.isAcknowledgment(message)))
+					) {
+						questionPosedInTurn = true;
+					} else if (isDispatchedJobResult(message)) {
+						inFlightJobs.add(message.toolCallId);
+					} else if (
+						!message.isError &&
+						!builtinToolNames.has(message.toolName) &&
+						!questionLedger?.hasTool(message.toolName)
+					) {
+						nonBuiltinToolInTurn = true;
 					}
 				}
-				if (
-					!message.isError &&
-					((QUESTION_TOOLS as readonly string[]).includes(message.toolName) ||
-						Boolean(questionLedger?.isAcknowledgment(message)))
-				) {
-					questionPosedInTurn = true;
-				}
-				if (isDispatchedJobResult(message)) inFlightJobs.add(message.toolCallId);
 				return;
 			}
 			if (
@@ -554,15 +578,36 @@ function firstTeachingCheckRecovery(
 				if (typeof toolCallId === "string") inFlightJobs.delete(toolCallId);
 				return;
 			}
-			if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
-				for (const block of message.content) {
-					if (block.type === "text") {
-						const trimmed = block.text.trim();
-						if (trimmed) deliveredChunks.push(trimmed);
-					} else if (block.type === "toolCall") {
-						if (block.name === "plan_init") planInitInTurn = true;
-						const text = sendToUserText(block);
-						if (text) pendingSendToUser.set(block.id, text.trim());
+			if (message.role === "assistant") {
+				const hasNonEmptyText =
+					message.stopReason !== "error" &&
+					message.stopReason !== "aborted" &&
+					message.content.some((b) => b.type === "text" && b.text.trim().length > 0);
+				if (hasNonEmptyText) {
+					delivered = true;
+					awaitingSendToUserClose = false;
+				} else if (mode === "answer" && used === "empty" && !delivered && isPlainTerminalStop(message)) {
+					Object.assign(message, { stopReason: "error", errorMessage: EMPTY_TWICE_ERROR });
+				}
+				if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+					const toolCalls = message.content.filter((b) => b.type === "toolCall");
+					if (toolCalls.length > 0) {
+						lastBatchOnlySendToUser = toolCalls.every((b) => b.name === SEND_TO_USER_TOOL);
+						awaitingSendToUserClose = false;
+					}
+					for (const block of message.content) {
+						if (block.type === "text") {
+							const trimmed = block.text.trim();
+							if (trimmed) deliveredChunks.push(trimmed);
+						} else if (block.type === "toolCall") {
+							if (block.name === "plan_init") planInitInTurn = true;
+							if (block.name === SEND_TO_USER_TOOL) {
+								const text = sendToUserText(block);
+								if (text) {
+									pendingSendToUser.set(block.id, { text: text.trim(), final: isFinalSendToUser(block) });
+								}
+							}
+						}
 					}
 				}
 			}
@@ -572,19 +617,52 @@ function firstTeachingCheckRecovery(
 			signal: AbortSignal | undefined,
 			requestCycle: AgentBuildOptions["requestCycle"],
 		): AgentTurnDecision | undefined {
-			const isTerminalStop = terminal(turn.message);
-			if (used) {
-				if (isTerminalStop && isEmptyStop(turn.message)) return { action: "end" };
-				return undefined;
+			const plainStop = isPlainTerminalStop(turn.message);
+			const terminalStop = plainStop || isFinalSendToUserStop(turn.message);
+			if (used === "check" || used === "prediction") {
+				awaitingSendToUserClose = false;
+				return plainStop && isEmptyStop(turn.message) ? { action: "end" } : undefined;
 			}
-			if (signal?.aborted || !isTerminalStop || !canContinue()) {
-				return undefined;
+			if (used === "empty" && awaitingSendToUserClose && plainStop && isEmptyStop(turn.message)) {
+				awaitingSendToUserClose = false;
+				return { action: "end" };
 			}
-			used = true;
-			reminder = FIRST_TEACHING_CHECK_REMINDER;
-			requestCycle?.oweForegroundContinuation();
-			return { action: "continue" };
+			if (used || signal?.aborted || !terminalStop) return undefined;
+			if (mode === "answer" && !delivered) {
+				used = "empty";
+				awaitingSendToUserClose = false;
+				reminder = EMPTY_REACTION_REMINDER;
+				requestCycle?.oweForegroundContinuation();
+				return { action: "continue" };
+			}
+			if (mode === "answer" && afterPrediction && inFlightJobs.size === 0) {
+				used = "prediction";
+				awaitingSendToUserClose = false;
+				reminder = PREDICTION_CHECK_REMINDER;
+				requestCycle?.oweForegroundContinuation();
+				return { action: "continue" };
+			}
+			if (canContinueMidPlanCheck()) {
+				used = "check";
+				awaitingSendToUserClose = false;
+				reminder = MID_PLAN_CHECK_REMINDER;
+				requestCycle?.oweForegroundContinuation();
+				return { action: "continue" };
+			}
+			if (canContinueFirstCheck()) {
+				used = "check";
+				awaitingSendToUserClose = false;
+				reminder = FIRST_TEACHING_CHECK_REMINDER;
+				requestCycle?.oweForegroundContinuation();
+				return { action: "continue" };
+			}
+			if (awaitingSendToUserClose && plainStop && isEmptyStop(turn.message)) {
+				awaitingSendToUserClose = false;
+				return { action: "end" };
+			}
+			return undefined;
 		},
+		/** The hidden reminder rides the continuation request only; settlement filters system messages. */
 		takeReminder(): AgentMessage | undefined {
 			const text = reminder;
 			reminder = undefined;
@@ -653,7 +731,7 @@ function createThinkingOnlyTurnRecovery() {
 }
 
 function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: AgentTool<any, any>[], nodeExists?: (nodeId: string) => boolean,
-	practice?: { gate: PracticeGate; graphNodes: PracticeToolContext["graphNodes"] }) {
+	practice?: { gate: PracticeGate; graphNodes: PracticeToolContext["graphNodes"] }, fallbackTree?: PlanTree) {
 	// Practice never reaches the role fallback (the handler ALWAYS injects
 	// the session's conversation engine — practice rides the same
 	// conversation-spec resolution as teaching); the cast keeps AgentKind
@@ -677,6 +755,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			? [withArgumentHeal(sendToUserTool)]
 			: []),
 	];
+	const builtinToolNames = new Set<string>([...CONVERSATION_TOOL_NAMES, ...builtinTools.map((t) => t.name)]);
 	const contributions = opts.tools === undefined && opts.chatId && opts.pluginContributions
 		? opts.pluginContributions({ chatId: opts.chatId, agent: kind }, [...CONVERSATION_TOOL_NAMES, ...builtinTools.map(tool => tool.name)])
 		: undefined;
@@ -706,9 +785,15 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 	const hasCheckTool =
 		tools.some((t) => (QUESTION_TOOLS as readonly string[]).includes(t.name)) ||
 		Boolean(questionLedger?.tools.length);
-	const recovery =
-		answerReactionRecovery(kind, opts.messages ?? [], engine.model.provider) ??
-		firstTeachingCheckRecovery(kind, opts.messages ?? [], engine.model.provider, hasCheckTool, questionLedger);
+	const recovery = createTurnCompletionRecovery(
+		kind,
+		opts.messages ?? [],
+		engine.model.provider,
+		hasCheckTool,
+		questionLedger,
+		builtinToolNames,
+		opts.planTree ?? fallbackTree,
+	);
 	const thinkingRecovery = opts.requestCycle ? createThinkingOnlyTurnRecovery() : undefined;
 	const agent = new Agent({
 		identity: APP_IDENTITY,
@@ -748,9 +833,9 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		// exits BEFORE the steering poll — the parked-marker stranding our
 		// Wave C registerLiveAgent-before-runPiTurn design depends on.
 		// undefined preserves normal scheduling (the old boolean false).
-		// An answer reaction that ends with nothing for the learner (or, after a
-		// prediction, without its check) gets one continuation; see
-		// answerReactionRecovery.
+		// An answer reaction or teaching step that ends with nothing for the
+		// learner (or without its expected check) gets one bounded continuation;
+		// see createTurnCompletionRecovery.
 		finishTurn: (turn, signal) => (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn)
 			? { action: "end" }
 			: recovery?.finish(turn, signal, opts.requestCycle) ?? thinkingRecovery?.finish(turn, signal, opts.requestCycle)),
@@ -846,9 +931,17 @@ export function createTeacherAgent(
 	opts: AgentBuildOptions = {},
 ) {
 	const tools = opts.tools ?? (ctx ? createTeacherTools(ctx, opts.toolToggles, opts.teachQuestionMode) : bareQuestionTools());
-	return baseAgentOptions("teacher", opts, Object.values(tools), ctx
-		? nodeId => ctx.chatStore.getChat(ctx.chatId)?.tree?.nodes.some(node => node.id === nodeId) ?? false
-		: undefined);
+	const fallbackTree = opts.planTree ?? ctx?.chatStore.getChat(ctx.chatId)?.tree;
+	return baseAgentOptions(
+		"teacher",
+		opts,
+		Object.values(tools),
+		ctx
+			? nodeId => ctx.chatStore.getChat(ctx.chatId)?.tree?.nodes.some(node => node.id === nodeId) ?? false
+			: undefined,
+		undefined,
+		fallbackTree,
+	);
 }
 
 /** The bare teach question set (tests, bare agents): quiz with the shared

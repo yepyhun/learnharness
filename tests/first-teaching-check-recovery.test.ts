@@ -926,3 +926,815 @@ describe("firstTeachingCheckRecovery — integration", () => {
 		assert.equal(last.errorMessage, EMPTY_THINKING_TWICE_ERROR);
 	});
 });
+
+// 1x1 valid PNG (67 bytes) for real show_image integration test
+const TINY_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+const THREE_NODE_PLAN_MERMAID = [
+	"graph TD",
+	"  orbits[Inner planet order] --> periods[Orbital periods] --> seasons[Axial tilt and seasons]",
+].join("\n");
+
+const PERIODS_QUIZ_INPUT = {
+	question: "Which inner planet completes an orbit around the Sun in the shortest time?",
+	options: [{ label: "Mercury" }, { label: "Mars" }],
+	correctAnswer: "Mercury",
+	explanation: "Mercury has the smallest orbital radius and fastest orbital speed.",
+	type: "check",
+	nodeId: "periods",
+};
+
+const SEASONS_QUIZ_INPUT = {
+	question: "What primarily causes Earth's seasonal temperature cycle?",
+	options: [{ label: "Axial tilt" }, { label: "Distance to Sun" }],
+	correctAnswer: "Axial tilt",
+	explanation: "Earth's 23.5-degree axial tilt changes solar incidence angles through the year.",
+	type: "check",
+	nodeId: "seasons",
+};
+
+const EXPLAIN_ORBITS_INPUT = {
+	question: "List the four rocky inner planets in order from the Sun outward.",
+	correctAnswer: "Mercury, Venus, Earth, Mars.",
+	type: "check",
+	nodeId: "orbits",
+};
+
+const EXPLAIN_PERIODS_INPUT = {
+	question: "Explain why inner planets have shorter orbital periods than outer planets.",
+	correctAnswer: "They orbit closer to the Sun, with a shorter path and stronger gravitational pull giving higher orbital speed.",
+	type: "check",
+	nodeId: "periods",
+};
+
+function explainAnswer(toolCallId = "exp-1", question = EXPLAIN_ORBITS_INPUT.question, text = "Mercury, Venus, Earth, Mars") {
+	const qd: QuestionData = {
+		id: toolCallId,
+		kind: "explain",
+		question,
+		mode: "text",
+		options: [],
+		correctIndices: [],
+		committedAnswer: EXPLAIN_ORBITS_INPUT.correctAnswer,
+		createdAt: new Date().toISOString(),
+	};
+	return buildAnswer(qd, { text, confidence: 90 });
+}
+
+function gradedQuizAnswer(toolCallId: string, input: typeof QUIZ_INPUT, choice: string) {
+	const options = normalizeOptions(input.options);
+	const qd: QuestionData = {
+		id: toolCallId,
+		kind: "quiz",
+		question: input.question,
+		mode: "single-select",
+		options,
+		correctIndices: resolveCorrect(input.correctAnswer, options).indices,
+		explanation: input.explanation,
+		createdAt: new Date().toISOString(),
+	};
+	return buildAnswer(qd, { values: [choice], thinking: "Reasoning checked", confidence: 90 });
+}
+
+describe("createTurnCompletionRecovery — plan helpers (unit)", () => {
+	it("1. latestPlanTree returns the latest clean plan_init tree (across compaction and rewrites) and ignores invalid/errored results", () => {
+		const latestPlanTree = (teacherAgentMod as Record<string, unknown>).latestPlanTree as (
+			messages: readonly unknown[],
+		) => { nodes: Array<{ id: string }>; edges: unknown[]; version: number } | undefined;
+		assert.equal(typeof latestPlanTree, "function", "latestPlanTree must be exported");
+
+		const treeV1 = {
+			nodes: [
+				{ id: "orbits", title: "Orbits" },
+				{ id: "periods", title: "Periods" },
+			],
+			edges: [{ from: "orbits", to: "periods" }],
+			version: 1,
+		};
+		const treeV2 = {
+			nodes: [
+				{ id: "orbits", title: "Orbits" },
+				{ id: "periods", title: "Periods" },
+				{ id: "seasons", title: "Seasons" },
+			],
+			edges: [
+				{ from: "orbits", to: "periods" },
+				{ from: "periods", to: "seasons" },
+			],
+			version: 2,
+		};
+		const planMsg = (id: string, details: { ok: boolean; tree?: { nodes: Array<{ id: string; title: string }>; edges: Array<{ from: string; to: string }>; version: number } }, isError = false): LhMessage => ({
+			id,
+			role: "toolResult",
+			toolCallId: `call-${id}`,
+			toolName: "plan_init",
+			content: [{ type: "text", text: "{}" }],
+			details,
+			isError,
+			timestamp: Date.now(),
+		});
+		const compact = newCompactionMarker("summary", {
+			firstKeptMessageId: "m-kept",
+			tokensBefore: 2000,
+			model: "fixture",
+			at: "2026-01-01T00:00:00Z",
+		});
+
+		assert.equal(latestPlanTree(asAgentMessages([newUserMessage("hi")])), undefined);
+		assert.equal(latestPlanTree(asAgentMessages([planMsg("p-err", { ok: true, tree: treeV1 }, true)])), undefined);
+		assert.equal(latestPlanTree(asAgentMessages([planMsg("p-empty", { ok: true, tree: { nodes: [], edges: [], version: 1 } })])), undefined);
+		assert.deepEqual(
+			latestPlanTree(
+				asAgentMessages([
+					planMsg("p1", { ok: true, tree: treeV1 }),
+					compact,
+					newUserMessage("continue"),
+				]),
+			),
+			treeV1,
+			"scans across compaction markers to find pre-compaction plan_init",
+		);
+		assert.deepEqual(
+			latestPlanTree(
+				asAgentMessages([
+					planMsg("p1", { ok: true, tree: treeV1 }),
+					planMsg("p2", { ok: true, tree: treeV2 }),
+					planMsg("p3-bad", { ok: false }, true),
+				]),
+			),
+			treeV2,
+			"returns latest valid plan_init and ignores trailing errored rewrite",
+		);
+	});
+
+	it("2. hasUnvisitedPlanNodes tracks upcoming nodes accurately across compaction and fallbackTree", () => {
+		const hasUnvisitedPlanNodes = (teacherAgentMod as Record<string, unknown>).hasUnvisitedPlanNodes as (
+			messages: readonly unknown[],
+			fallbackTree?: { nodes: Array<{ id: string; title: string }>; edges: Array<{ from: string; to: string }>; version: number },
+		) => boolean;
+		assert.equal(typeof hasUnvisitedPlanNodes, "function", "hasUnvisitedPlanNodes must be exported");
+
+		const twoNodeTree = {
+			nodes: [
+				{ id: "orbits", title: "Orbits" },
+				{ id: "periods", title: "Periods" },
+			],
+			edges: [{ from: "orbits", to: "periods" }],
+			version: 1,
+		};
+		const planMsg: LhMessage = {
+			id: "tr-plan-2",
+			role: "toolResult",
+			toolCallId: "plan-1",
+			toolName: "plan_init",
+			content: [{ type: "text", text: "{}" }],
+			details: { ok: true, tree: twoNodeTree },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const q1: LhMessage = {
+			...fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "q-1" })], { stopReason: "toolUse" }),
+			id: "a-q1",
+		};
+		const q2: LhMessage = {
+			...fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "q-2" })], { stopReason: "toolUse" }),
+			id: "a-q2",
+		};
+		const compact = newCompactionMarker("summary", {
+			firstKeptMessageId: "a-q2",
+			tokensBefore: 1500,
+			model: "fixture",
+			at: "2026-01-01T00:00:00Z",
+		});
+
+		assert.equal(hasUnvisitedPlanNodes(asAgentMessages([newUserMessage("hi")])), false, "no tree -> false");
+		assert.equal(hasUnvisitedPlanNodes(asAgentMessages([planMsg, q1])), true, "periods still upcoming");
+		assert.equal(hasUnvisitedPlanNodes(asAgentMessages([planMsg, q1, compact, q2])), false, "all nodes visited/current across compaction");
+		assert.equal(hasUnvisitedPlanNodes(asAgentMessages([q1]), twoNodeTree), true, "fallbackTree resolves when transcript has no plan_init");
+		assert.equal(hasUnvisitedPlanNodes(asAgentMessages([q1, q2]), twoNodeTree), false, "fallbackTree returns false when all nodes visited");
+	});
+});
+
+describe("createTurnCompletionRecovery — mid-plan & unified recovery (integration)", () => {
+	it("1a. mid-plan post-check (quiz) prose without check triggers MID_PLAN_CHECK_REMINDER once and poses next node check", async () => {
+		const run = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+		]);
+		const chat = createConfiguredChat("Test: mid-plan quiz check recovery");
+		const factory = teacherFactory(run.engine, chat.id);
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me inner planets." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Let's start." }, factory);
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, factory);
+
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(run.dispatchCount, 5, "plan_init, present, chk-1, prose-only next step, one mid-plan check recovery");
+		assert.match(run.histories[4]!, /taught the next step after the learner's check answer, but your turn ended without posing a check/);
+		assert.doesNotMatch(JSON.stringify(saved.messages), /taught the next step after the learner's check answer/, "system reminder never persists");
+		assert.match(JSON.stringify(saved.messages.at(-1)), /chk-2/);
+		assert.equal(hasUnresolvedQuestion(saved.messages), true);
+		assert.equal(endsInFailedTurn(saved.messages), false);
+		assert.equal(saved.turns?.at(-1)?.steps.length, 2);
+	});
+
+	it("1b. mid-plan post-check (explain) behind trailing side-question markers recovers and poses next explain check", async () => {
+		const run = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("explain", EXPLAIN_ORBITS_INPUT, { id: "exp-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("explain", EXPLAIN_PERIODS_INPUT, { id: "exp-2" })], { stopReason: "toolUse" }),
+		]);
+		const chat = createConfiguredChat("Test: mid-plan explain check behind side-question markers");
+		const factory = teacherFactory(run.engine, chat.id, () => {}, { teachQuestionMode: "free" });
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me inner planets." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Let's start." }, factory);
+
+		// Persist the explain answer + trailing side-question markers, then run continuation (mirrors A4#64)
+		const beforeAnswer = chatStore.getChat(chat.id)!.messages;
+		chatStore.saveMessages(chat.id, [
+			...beforeAnswer,
+			newAnswerResult("exp-1", "explain", explainAnswer("exp-1")),
+			sideMarker("side-question", "sq-mid-1"),
+			sideMarker("side-question-told", "sq-mid-2"),
+		]);
+		await turn(run.engine, chat.id, { type: "continue" }, factory);
+
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(run.dispatchCount, 5, "plan_init, present, exp-1, prose-only, one mid-plan check recovery");
+		assert.match(run.histories[4]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(saved.messages.at(-1)), /exp-2/);
+		assert.equal(hasUnresolvedQuestion(saved.messages), true);
+		assert.equal(endsInFailedTurn(saved.messages), false);
+	});
+
+	it("1c. consecutive 3-node mid-plan drops recover on nodes 2 and 3, then stop cleanly once all nodes are visited", async () => {
+		const run = scripted([
+			...planInitSteps(THREE_NODE_PLAN_MERMAID, "plan-3"),
+			// Node 1 check
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "c-n1" })], { stopReason: "toolUse" }),
+			// Answer node 1 -> prose-only for node 2 -> mid-plan recovery poses node 2 check
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "c-n2" })], { stopReason: "toolUse" }),
+			// Answer node 2 -> prose-only for node 3 -> mid-plan recovery poses node 3 check
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", SEASONS_QUIZ_INPUT, { id: "c-n3" })], { stopReason: "toolUse" }),
+			// Answer node 3 -> all 3 nodes visited -> substantial closing prose must NOT trigger continuation
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat = createConfiguredChat("Test: 3-node consecutive mid-plan flow");
+		const factory = teacherFactory(run.engine, chat.id);
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me planets." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "c-n1", answer: gradedQuizAnswer("c-n1", QUIZ_INPUT, "Mercury") }, factory);
+		assert.equal(run.dispatchCount, 5, "node 2 check recovered");
+		assert.match(JSON.stringify(chatStore.getChat(chat.id)!.messages.at(-1)), /c-n2/);
+
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "c-n2", answer: gradedQuizAnswer("c-n2", PERIODS_QUIZ_INPUT, "Mercury") }, factory);
+		assert.equal(run.dispatchCount, 7, "node 3 check recovered");
+		assert.match(JSON.stringify(chatStore.getChat(chat.id)!.messages.at(-1)), /c-n3/);
+
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "c-n3", answer: gradedQuizAnswer("c-n3", SEASONS_QUIZ_INPUT, "Axial tilt") }, factory);
+		assert.equal(run.dispatchCount, 8, "all nodes visited -> 0 continuations on closing prose");
+		assert.equal(hasUnresolvedQuestion(chatStore.getChat(chat.id)!.messages), false);
+		assert.equal(endsInFailedTurn(chatStore.getChat(chat.id)!.messages), false);
+	});
+
+	it("2. all plan nodes visited (unvisited === 0) suppresses mid-plan continuation on substantial closing prose", async () => {
+		const run = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat = createConfiguredChat("Test: all plan nodes visited");
+		const factory = teacherFactory(run.engine, chat.id);
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-1", answer: gradedQuizAnswer("chk-1", QUIZ_INPUT, "Mercury") }, factory);
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-2", answer: gradedQuizAnswer("chk-2", PERIODS_QUIZ_INPUT, "Mercury") }, factory);
+
+		assert.equal(run.dispatchCount, 5, "zero continuation after final node check");
+		assert.ok(run.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+		assert.equal(endsInFailedTurn(chatStore.getChat(chat.id)!.messages), false);
+	});
+
+	it("3. non-builtin plugin tool suppresses mid-plan continuation, errored plugin tool does NOT, and built-in show_image does NOT", async () => {
+		assert.ok(
+			(teacherAgentMod.CONVERSATION_TOOL_NAMES as readonly string[]).includes("show_image"),
+			"show_image must be reserved in CONVERSATION_TOOL_NAMES",
+		);
+
+		// 3a. Clean non-builtin plugin tool (exam_planner_propose_progress) suppresses mid-plan continuation
+		const pluginTool = {
+			name: "exam_planner_propose_progress",
+			label: "exam_planner_propose_progress",
+			description: "Propose exam progress update.",
+			parameters: Type.Object({ status: Type.String() }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "Proposed progress." }], details: { ok: true } }),
+		};
+		const runClean = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("exam_planner_propose_progress", { status: "done" }, { id: "ep-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat1 = createConfiguredChat("Test: clean plugin tool suppresses mid-plan recovery");
+		const f1 = teacherFactory(runClean.engine, chat1.id, () => {}, {
+			pluginContributions: () => ({ instructions: [], tools: [pluginTool] }),
+		});
+		await turn(runClean.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(runClean.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(runClean.engine, chat1.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f1);
+		assert.equal(runClean.dispatchCount, 5, "clean non-builtin plugin tool suppresses mid-plan continuation");
+		assert.ok(runClean.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+
+		// 3b. Errored non-builtin plugin tool does NOT suppress mid-plan continuation
+		const failingPluginTool = {
+			name: "exam_planner_propose_progress",
+			label: "exam_planner_propose_progress",
+			description: "Propose exam progress update.",
+			parameters: Type.Object({ status: Type.String() }),
+			execute: async () => {
+				throw new Error("Plugin service unavailable");
+			},
+		};
+		const runErr = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("exam_planner_propose_progress", { status: "done" }, { id: "ep-err" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+		]);
+		const chat2 = createConfiguredChat("Test: errored plugin tool does not suppress mid-plan recovery");
+		const f2 = teacherFactory(runErr.engine, chat2.id, () => {}, {
+			pluginContributions: () => ({ instructions: [], tools: [failingPluginTool] }),
+		});
+		await turn(runErr.engine, chat2.id, { type: "text", text: "Teach me." }, f2);
+		await turn(runErr.engine, chat2.id, { type: "text", text: "Start." }, f2);
+		await turn(runErr.engine, chat2.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f2);
+		assert.equal(runErr.dispatchCount, 6, "errored plugin tool still triggers mid-plan check recovery");
+		assert.match(runErr.histories[5]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(chatStore.getChat(chat2.id)!.messages.at(-1)), /chk-2/);
+
+		// 3c. Built-in show_image tool does NOT suppress mid-plan continuation
+		const imgPath = path.join(scratch, "orbit-diagram.png");
+		fs.writeFileSync(imgPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+		const runImg = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("show_image", { path: imgPath, caption: "Orbit layout" }, { id: "img-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+		]);
+		const chat3 = createConfiguredChat("Test: built-in show_image does not suppress mid-plan recovery");
+		const f3 = teacherFactory(runImg.engine, chat3.id);
+		await turn(runImg.engine, chat3.id, { type: "text", text: "Teach me." }, f3);
+		await turn(runImg.engine, chat3.id, { type: "text", text: "Start." }, f3);
+		await turn(runImg.engine, chat3.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f3);
+		const saved3 = chatStore.getChat(chat3.id)!;
+		const imgResult = saved3.messages.find((m) => m.role === "toolResult" && m.toolCallId === "img-1");
+		assert.ok(imgResult?.role === "toolResult" && !imgResult.isError, "real show_image executed cleanly");
+		assert.equal(runImg.dispatchCount, 6, "built-in show_image does not suppress mid-plan check recovery");
+		assert.match(runImg.histories[5]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(saved3.messages.at(-1)), /chk-2/);
+	});
+
+	it("4. mid-plan empty escape hatch works on non-subscription & subscription paths, and 2nd prose-only stop is bounded to max 1", async () => {
+		// 4a. Non-subscription empty escape hatch
+		const runNonSub = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage(""),
+		]);
+		const chat1 = createConfiguredChat("Test: mid-plan escape hatch non-sub");
+		const f1 = teacherFactory(runNonSub.engine, chat1.id);
+		await turn(runNonSub.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(runNonSub.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(runNonSub.engine, chat1.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f1);
+		const saved1 = chatStore.getChat(chat1.id)!;
+		assert.equal(runNonSub.dispatchCount, 5, "no extra empty-stream retry on mid-plan escape hatch");
+		assert.equal(endsInFailedTurn(saved1.messages), false);
+		const last1 = saved1.messages.at(-1);
+		assert.equal(last1?.role === "assistant" && last1.stopReason, "stop");
+
+		// 4b. Subscription (requestCycle) empty escape hatch
+		const twoNodeTree = {
+			nodes: [
+				{ id: "orbits", title: "Orbits" },
+				{ id: "periods", title: "Periods" },
+			],
+			edges: [{ from: "orbits", to: "periods" }],
+			version: 1,
+		};
+		const planTr: LhMessage = {
+			id: "sub-mid-plan",
+			role: "toolResult",
+			toolCallId: "plan-1",
+			toolName: "plan_init",
+			content: [{ type: "text", text: "{}" }],
+			details: { ok: true, tree: twoNodeTree },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const chkPose: LhMessage = {
+			...fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-sub" })], { stopReason: "toolUse" }),
+			id: "sub-mid-pose",
+		};
+		const chkAns = newAnswerResult("chk-sub", "quiz", gradedAnswer("chk-sub"));
+		const initialMessages = asAgentMessages([newUserMessage("Teach me."), planTr, chkPose, chkAns]);
+		const purpose = { background: false };
+		const scope = { accountId: "acc-1", epoch: 1, authorityRevision: 1, selectedModelId: "gpt-6.2-sol" };
+		const cycle = new SubscriptionRequestCycle({
+			initialMessages,
+			foregroundOwed: true,
+			purpose,
+			scopeCurrent: () => true,
+			restoreAutomatic: () => {},
+		});
+		const subFaux = createFauxCore({ provider: "chatgpt", models: [{ id: "gpt-6.2-sol" }] });
+		let subDispatches = 0;
+		const subHistories: string[] = [];
+		subFaux.setResponses([
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage(""),
+		]);
+		const agent = createTeacherAgent(undefined, {
+			engine: {
+				model: subFaux.getModel(),
+				streamFn: (model, context, options) => {
+					subDispatches++;
+					subHistories.push(JSON.stringify(context.messages));
+					cycle.captured(scope);
+					cycle.beforeDispatch(scope);
+					return subFaux.streamSimple(model, context, options);
+				},
+			},
+			messages: initialMessages,
+			requestCycle: cycle,
+			callPurpose: purpose,
+		});
+		agent.subscribe((event) => {
+			cycle.hold(event);
+		});
+		await agent.continue();
+		assert.equal(subDispatches, 2, "subscription mid-plan escape hatch stops in 2 dispatches without thinkingRecovery retry");
+		assert.match(subHistories[1]!, /taught the next step after the learner's check answer/);
+		const subLast = agent.state.messages.at(-1);
+		assert.equal(subLast?.role === "assistant" && subLast.stopReason, "stop");
+
+		// 4c. Max-1 bound on 2nd prose-only stop
+		const runMax1 = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat3 = createConfiguredChat("Test: mid-plan max-1 bound");
+		const f3 = teacherFactory(runMax1.engine, chat3.id);
+		await turn(runMax1.engine, chat3.id, { type: "text", text: "Teach me." }, f3);
+		await turn(runMax1.engine, chat3.id, { type: "text", text: "Start." }, f3);
+		await turn(runMax1.engine, chat3.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f3);
+		assert.equal(runMax1.dispatchCount, 5, "bounded to at most 1 continuation");
+		assert.equal(endsInFailedTurn(chatStore.getChat(chat3.id)!.messages), false);
+	});
+
+	it("5. send_to_user non-final, final:true, short empty close, and mixed send_to_user+read empty-stream rescue", async () => {
+		// 5a. Mid-plan non-final send_to_user + empty close -> triggers MID_PLAN_CHECK_REMINDER
+		const runNonFinal = scripted(
+			[
+				() => fauxAssistantMessage([fauxToolCall("plan_init", { mermaid: PLAN_MERMAID }, { id: "plan-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Here is the plan.", final: true }, { id: "say-plan" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: SUBSTANTIAL_PROSE }, { id: "say-mid" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(""),
+				() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+			],
+			{ models: [{ id: "claude-faux" }] },
+		);
+		const chat1 = createConfiguredChat("Test: mid-plan send_to_user non-final");
+		const f1 = teacherFactory(runNonFinal.engine, chat1.id);
+		await turn(runNonFinal.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(runNonFinal.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(runNonFinal.engine, chat1.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f1);
+		assert.equal(runNonFinal.dispatchCount, 6);
+		assert.match(runNonFinal.histories[5]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(chatStore.getChat(chat1.id)!.messages.at(-1)), /chk-2/);
+
+		// 5b. Mid-plan final:true send_to_user -> triggers MID_PLAN_CHECK_REMINDER directly on final termination
+		const runFinal = scripted(
+			[
+				() => fauxAssistantMessage([fauxToolCall("plan_init", { mermaid: PLAN_MERMAID }, { id: "plan-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Here is the plan.", final: true }, { id: "say-plan" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: SUBSTANTIAL_PROSE, final: true }, { id: "say-mid-final" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+			],
+			{ models: [{ id: "claude-faux" }] },
+		);
+		const chat2 = createConfiguredChat("Test: mid-plan send_to_user final:true");
+		const f2 = teacherFactory(runFinal.engine, chat2.id);
+		await turn(runFinal.engine, chat2.id, { type: "text", text: "Teach me." }, f2);
+		await turn(runFinal.engine, chat2.id, { type: "text", text: "Start." }, f2);
+		await turn(runFinal.engine, chat2.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f2);
+		assert.equal(runFinal.dispatchCount, 5, "final:true send_to_user directly triggers mid-plan recovery without needing an empty close");
+		assert.match(runFinal.histories[4]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(chatStore.getChat(chat2.id)!.messages.at(-1)), /chk-2/);
+
+		// 5c. Short non-final send_to_user + empty close -> awaitingSendToUserClose ends cleanly with zero empty-stream retry
+		const runShortClose = scripted(
+			[
+				() => fauxAssistantMessage([fauxToolCall("plan_init", { mermaid: PLAN_MERMAID }, { id: "plan-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Here is the plan.", final: true }, { id: "say-plan" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Great job! We can pause here." }, { id: "say-short" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(""),
+			],
+			{ models: [{ id: "claude-faux" }] },
+		);
+		const chat3 = createConfiguredChat("Test: short send_to_user empty close");
+		const f3 = teacherFactory(runShortClose.engine, chat3.id);
+		await turn(runShortClose.engine, chat3.id, { type: "text", text: "Teach me." }, f3);
+		await turn(runShortClose.engine, chat3.id, { type: "text", text: "Start." }, f3);
+		await turn(runShortClose.engine, chat3.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f3);
+		assert.equal(runShortClose.dispatchCount, 5, "awaitingSendToUserClose prevents empty-stream retry on intentional empty close");
+		assert.equal(endsInFailedTurn(chatStore.getChat(chat3.id)!.messages), false);
+
+		// 5d. Mixed batch [read(...), send_to_user("Checking...")] (send_to_user LAST so
+		// lastBatchOnlySendToUser === false is the sole guard keeping awaitingSendToUserClose === false)
+		// -> thinking-only empty stop IS still rescued by empty-stream guard
+		const notesPath = path.join(scratch, "planet-notes.txt");
+		fs.writeFileSync(notesPath, "Mercury orbital period is 88 days.");
+		const runMixed = scripted(
+			[
+				() => fauxAssistantMessage([fauxToolCall("plan_init", { mermaid: PLAN_MERMAID }, { id: "plan-1" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Here is the plan.", final: true }, { id: "say-plan" })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+				() =>
+					fauxAssistantMessage(
+						[
+							fauxToolCall("read", { path: notesPath }, { id: "rd-1" }),
+							fauxToolCall("send_to_user", { message: "Let me check your notes first." }, { id: "say-check" }),
+						],
+						{ stopReason: "toolUse" },
+					),
+				() => fauxAssistantMessage([fauxThinking("Reading the 88-day orbital period silently.")]),
+				() => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "Your notes confirm Mercury takes 88 days.", final: true }, { id: "say-recovered" })], { stopReason: "toolUse" }),
+			],
+			{ models: [{ id: "claude-faux" }] },
+		);
+		const chat4 = createConfiguredChat("Test: mixed send_to_user + read still rescued on thinking-only empty stop");
+		const f4 = teacherFactory(runMixed.engine, chat4.id);
+		await turn(runMixed.engine, chat4.id, { type: "text", text: "Teach me." }, f4);
+		await turn(runMixed.engine, chat4.id, { type: "text", text: "Start." }, f4);
+		await turn(runMixed.engine, chat4.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f4);
+		assert.equal(runMixed.dispatchCount, 6, "mixed batch does not set awaitingSendToUserClose, so guardThinkingOnlyEmptyStream rescues");
+		assert.ok(runMixed.histories[5]!.includes(EMPTY_THINKING_RETRY_NUDGE));
+		assert.equal(endsInFailedTurn(chatStore.getChat(chat4.id)!.messages), false);
+	});
+
+	it("6. mid-plan in-flight visual job defers continuation, and in-run subagent-steer re-arms it", async () => {
+		const visualCall = (id: string) => fauxToolCall("visual", { brief: "Compare inner orbital periods." }, { id });
+
+		// 6a. Deferred while in-flight
+		const deferred = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([visualCall("vis-mid-1")], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat1 = createConfiguredChat("Test: mid-plan in-flight visual deferral");
+		const f1 = teacherFactory(deferred.engine, chat1.id);
+		await turn(deferred.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(deferred.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(deferred.engine, chat1.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f1);
+		assert.equal(deferred.dispatchCount, 5, "in-flight visual defers mid-plan check reminder");
+		assert.ok(deferred.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+
+		// 6b. Re-armed on in-run subagent-steer
+		const rearmed = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([visualCall("vis-mid-2")], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+		]);
+		const chat2 = createConfiguredChat("Test: mid-plan in-run steer re-arms");
+		const f2 = teacherFactory(rearmed.engine, chat2.id, (job, agent) => {
+			agent.steer(buildSubagentSteer(job, { svg: "<svg/>", notes: "Orbital period chart" }));
+		});
+		await turn(rearmed.engine, chat2.id, { type: "text", text: "Teach me." }, f2);
+		await turn(rearmed.engine, chat2.id, { type: "text", text: "Start." }, f2);
+		await turn(rearmed.engine, chat2.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f2);
+		assert.equal(rearmed.dispatchCount, 6, "in-run steer clears inFlightJobs and re-arms mid-plan check recovery");
+		assert.match(rearmed.histories[5]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(chatStore.getChat(chat2.id)!.messages.at(-1)), /chk-2/);
+	});
+
+	it("7. mid-plan plan_init rewrite, short reply (<200 chars), and clarifying question (<400 chars ending in '?') suppress continuation", async () => {
+		// 7a. plan_init rewrite in mid-plan turn
+		const rewriteRun = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("plan_init", { mermaid: REVISED_PLAN_MERMAID }, { id: "plan-rev" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat1 = createConfiguredChat("Test: mid-plan plan_init rewrite suppresses");
+		const f1 = teacherFactory(rewriteRun.engine, chat1.id);
+		await turn(rewriteRun.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(rewriteRun.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(rewriteRun.engine, chat1.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f1);
+		assert.equal(rewriteRun.dispatchCount, 5);
+		assert.ok(rewriteRun.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+
+		// 7b. Short reply (<200 chars)
+		const shortRun = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage("Correct! Let's take a quick breather before continuing."),
+		]);
+		const chat2 = createConfiguredChat("Test: mid-plan short reply suppresses");
+		const f2 = teacherFactory(shortRun.engine, chat2.id);
+		await turn(shortRun.engine, chat2.id, { type: "text", text: "Teach me." }, f2);
+		await turn(shortRun.engine, chat2.id, { type: "text", text: "Start." }, f2);
+		await turn(shortRun.engine, chat2.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f2);
+		assert.equal(shortRun.dispatchCount, 4);
+
+		// 7c. Clarifying question (<400 chars ending with '?')
+		const qRun = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(CLARIFYING_QUESTION_260),
+		]);
+		const chat3 = createConfiguredChat("Test: mid-plan clarifying question suppresses");
+		const f3 = teacherFactory(qRun.engine, chat3.id);
+		await turn(qRun.engine, chat3.id, { type: "text", text: "Teach me." }, f3);
+		await turn(qRun.engine, chat3.id, { type: "text", text: "Start." }, f3);
+		await turn(qRun.engine, chat3.id, { type: "answer", toolCallId: "chk-1", answer: gradedAnswer("chk-1") }, f3);
+		assert.equal(qRun.dispatchCount, 4);
+	});
+
+	it("8. post-compaction mid-plan check recovery still resolves pre-compaction plan_init and unvisited nodes", async () => {
+		const run = scripted([
+			...planInitSteps(THREE_NODE_PLAN_MERMAID, "plan-3"),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage([fauxToolCall("quiz", PERIODS_QUIZ_INPUT, { id: "chk-2" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", SEASONS_QUIZ_INPUT, { id: "chk-3" })], { stopReason: "toolUse" }),
+		]);
+		const chat = createConfiguredChat("Test: post-compaction mid-plan recovery");
+		const factory = teacherFactory(run.engine, chat.id);
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-1", answer: gradedQuizAnswer("chk-1", QUIZ_INPUT, "Mercury") }, factory);
+
+		// Insert a compaction marker before chk-2 is answered
+		const preCompact = chatStore.getChat(chat.id)!.messages;
+		const lastMsgId = preCompact.at(-1)!.id;
+		const compact = newCompactionMarker("Earlier summary of inner planet order", {
+			firstKeptMessageId: lastMsgId,
+			tokensBefore: 4000,
+			model: "fixture",
+			at: "2026-01-01T00:00:00Z",
+		});
+		chatStore.saveMessages(chat.id, [...preCompact.slice(0, -1), compact, preCompact.at(-1)!]);
+
+		await turn(run.engine, chat.id, { type: "answer", toolCallId: "chk-2", answer: gradedQuizAnswer("chk-2", PERIODS_QUIZ_INPUT, "Mercury") }, factory);
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(run.dispatchCount, 6, "post-compaction mid-plan check recovers for remaining 'seasons' node");
+		assert.match(run.histories[5]!, /taught the next step after the learner's check answer/);
+		assert.match(JSON.stringify(saved.messages.at(-1)), /chk-3/);
+		assert.equal(hasUnresolvedQuestion(saved.messages), true);
+	});
+
+	it("9. used === 'prediction' followed by empty stop ends cleanly without extra guardThinkingOnlyEmptyStream or thinkingRecovery retry", async () => {
+		// 9a. Non-subscription path (guardThinkingOnlyEmptyStream active)
+		const runNonSub = scripted([
+			...planInitSteps(),
+			() => fauxAssistantMessage([fauxToolCall("quiz", { ...QUIZ_INPUT, type: "predict" }, { id: "pred-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage("Right: Mercury is closest to the Sun."),
+			() => fauxAssistantMessage([fauxThinking("Nothing more to add.")]),
+		]);
+		const chat1 = createConfiguredChat("Test: prediction continuation empty stop non-sub");
+		const f1 = teacherFactory(runNonSub.engine, chat1.id);
+		await turn(runNonSub.engine, chat1.id, { type: "text", text: "Teach me." }, f1);
+		await turn(runNonSub.engine, chat1.id, { type: "text", text: "Start." }, f1);
+		await turn(runNonSub.engine, chat1.id, { type: "answer", toolCallId: "pred-1", answer: gradedAnswer("pred-1") }, f1);
+		const saved1 = chatStore.getChat(chat1.id)!;
+		assert.equal(runNonSub.dispatchCount, 5, "plan_init, present, pred-1, prose, empty stop — ZERO extra empty-stream retry");
+		assert.equal(endsInFailedTurn(saved1.messages), false);
+		const predLast1 = saved1.messages.at(-1);
+		assert.equal(predLast1?.role === "assistant" && predLast1.stopReason, "stop");
+
+		// 9b. Subscription path (requestCycle + thinkingRecovery active)
+		const predPose: LhMessage = {
+			...fauxAssistantMessage([fauxToolCall("quiz", { ...QUIZ_INPUT, type: "predict" }, { id: "pred-sub" })], { stopReason: "toolUse" }),
+			id: "sub-pred-pose",
+		};
+		const predAns = newAnswerResult("pred-sub", "quiz", gradedAnswer("pred-sub"));
+		const initialMessages = asAgentMessages([newUserMessage("Teach me."), predPose, predAns]);
+		const purpose = { background: false };
+		const scope = { accountId: "acc-1", epoch: 1, authorityRevision: 1, selectedModelId: "gpt-6.2-sol" };
+		const cycle = new SubscriptionRequestCycle({
+			initialMessages,
+			foregroundOwed: true,
+			purpose,
+			scopeCurrent: () => true,
+			restoreAutomatic: () => {},
+		});
+		const subFaux = createFauxCore({ provider: "chatgpt", models: [{ id: "gpt-6.2-sol" }] });
+		let subDispatches = 0;
+		subFaux.setResponses([
+			() => fauxAssistantMessage("Right: Mercury is closest to the Sun."),
+			() => fauxAssistantMessage([fauxThinking("Stopping cleanly.")]),
+		]);
+		const agent = createTeacherAgent(undefined, {
+			engine: {
+				model: subFaux.getModel(),
+				streamFn: (model, context, options) => {
+					subDispatches++;
+					cycle.captured(scope);
+					cycle.beforeDispatch(scope);
+					return subFaux.streamSimple(model, context, options);
+				},
+			},
+			messages: initialMessages,
+			requestCycle: cycle,
+			callPurpose: purpose,
+		});
+		agent.subscribe((event) => {
+			cycle.hold(event);
+		});
+		await agent.continue();
+		assert.equal(subDispatches, 2, "subscription prediction continuation empty stop ends in 2 dispatches without thinkingRecovery retry");
+		const subLast = agent.state.messages.at(-1);
+		assert.equal(subLast?.role === "assistant" && subLast.stopReason, "stop");
+	});
+
+	it("10. subscription (requestCycle): used === 'empty' recovered via non-final send_to_user ends cleanly on intentional empty close without thinkingRecovery retry", async () => {
+		const chkPose: LhMessage = {
+			...fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-empty-sub" })], { stopReason: "toolUse" }),
+			id: "sub-empty-pose",
+		};
+		const chkAns = newAnswerResult("chk-empty-sub", "quiz", gradedAnswer("chk-empty-sub"));
+		const initialMessages = asAgentMessages([newUserMessage("Teach me."), chkPose, chkAns]);
+		const purpose = { background: false };
+		const scope = { accountId: "acc-1", epoch: 1, authorityRevision: 1, selectedModelId: "claude-faux" };
+		const cycle = new SubscriptionRequestCycle({
+			initialMessages,
+			foregroundOwed: true,
+			purpose,
+			scopeCurrent: () => true,
+			restoreAutomatic: () => {},
+		});
+		const subFaux = createFauxCore({ provider: "openrouter", models: [{ id: "claude-faux" }] });
+		let subDispatches = 0;
+		const subHistories: string[] = [];
+		subFaux.setResponses([
+			// Attempt 1: accidental empty reaction -> sets used = "empty", triggers EMPTY_REACTION_REMINDER
+			() => fauxAssistantMessage(""),
+			// Attempt 2: recovers via non-final send_to_user -> sets awaitingSendToUserClose = true
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("send_to_user", { message: "Correct — Mercury sits closest to the Sun." }, { id: "say-rec-1" })],
+					{ stopReason: "toolUse" },
+				),
+			// Attempt 3: deliberate empty close after non-final send_to_user -> must end cleanly without thinkingRecovery retry
+			() => fauxAssistantMessage(""),
+			// Guardrail 4th step: must never be reached
+			() => fauxAssistantMessage("Unexpected thinkingRecovery retry"),
+		]);
+		const agent = createTeacherAgent(undefined, {
+			engine: {
+				model: subFaux.getModel(),
+				streamFn: (model, context, options) => {
+					subDispatches++;
+					subHistories.push(JSON.stringify(context.messages));
+					cycle.captured(scope);
+					cycle.beforeDispatch(scope);
+					return subFaux.streamSimple(model, context, options);
+				},
+			},
+			messages: initialMessages,
+			requestCycle: cycle,
+			callPurpose: purpose,
+		});
+		agent.subscribe((event) => {
+			cycle.hold(event);
+		});
+		await agent.continue();
+		assert.equal(subDispatches, 3, "empty reaction, send_to_user recovery, deliberate empty close — ZERO thinkingRecovery retry");
+		assert.match(subHistories[1]!, /Your previous response was empty/);
+		const subLast = agent.state.messages.at(-1);
+		assert.equal(subLast?.role === "assistant" && subLast.stopReason, "stop");
+	});
+});
