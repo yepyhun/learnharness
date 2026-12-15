@@ -595,7 +595,7 @@ describe("adaptive teach prompt overrides (8-row composition matrix + token-delt
 		}
 	});
 
-	it("keeps the 4 factory prompt doctrine delta within <= +150 est. tokens and tracks adaptive tool-schema overhead", async () => {
+	it("keeps the 4 factory prompt doctrine delta within <= +265 est. tokens and tracks adaptive tool-schema overhead", async () => {
 		const { createTeacherTools } = await import("../src/agent/tools.ts");
 		const promptsRoot = path.resolve(import.meta.dirname, "../src/agent/prompts");
 		let totalChars = 0;
@@ -605,8 +605,9 @@ describe("adaptive teach prompt overrides (8-row composition matrix + token-delt
 		}
 		const charDelta = totalChars - BASELINE_FOUR_FILES_CHARS;
 		const estTokenDelta = charDelta / 4;
-		assert.ok(charDelta <= 600, `factory doctrine char delta ${charDelta} exceeds +600 char budget`);
-		assert.ok(estTokenDelta <= 150, `factory doctrine est. token delta ${estTokenDelta} exceeds +150 token budget`);
+		// Cumulative budget covering adaptive-teach-v1 + lh-a9v (first-turn check rule) + whole-frame-before-parts.
+		assert.ok(charDelta <= 1050, `factory doctrine char delta ${charDelta} exceeds +1050 char budget`);
+		assert.ok(estTokenDelta <= 265, `factory doctrine est. token delta ${estTokenDelta} exceeds +265 token budget`);
 
 		// Explicitly measure tool-schema overhead of registering explain alongside quiz in adaptive mode
 		const fakeCtx = { chatId: "chat_delta", chatStore: undefined as never, jobStore: undefined as never, spawn: () => {} };
@@ -636,6 +637,34 @@ describe("adaptive teach prompt overrides (8-row composition matrix + token-delt
 				teacherAgent.composeInstructions(kind),
 				firstTurnRule,
 				`${kind} must not inherit the Teacher post-plan-approval pacing rule`,
+			);
+		}
+	});
+
+	it("defines the whole-frame-before-parts carve-out verbatim after the no-preview rule without leaking to Prober or Practice", () => {
+		const teachingPath = path.resolve(import.meta.dirname, "../src/agent/prompts/teacher/20-teaching.md");
+		const teachingSource = fs.readFileSync(teachingPath, "utf8");
+		const teacherComposed = teacherAgent.composeInstructions("teacher");
+		const noPreviewLine =
+			"- **Never drop or tease untaught jargon.** Do not name-drop upcoming technical terms, abbreviations, or exam traps as teasers before the step that teaches them, and never slip undefined technical terms into prose, tables, examples, or quiz options — every technical term must already be known or defined in plain words on first use.";
+		const wholeFrameRule =
+			/Whole frame before parts \(named multi-step frameworks\)[^\n]*plain-word skeleton[^\n]*no deep detail yet[^\n]*never spoiling Socratic derivations[^\n]*restating the plan map[^\n]*sole carve-out to the no-preview rule/i;
+
+		for (const [label, text] of [
+			["teacher/20-teaching.md", teachingSource],
+			["composeInstructions(teacher)", teacherComposed],
+		] as const) {
+			assert.ok(text.includes(noPreviewLine), `${label} must preserve the no-preview rule verbatim`);
+			assert.match(text, wholeFrameRule, `${label} must include the whole-frame-before-parts rule and its guardrails`);
+			const noPreviewIdx = text.indexOf(noPreviewLine);
+			const wholeFrameIdx = text.indexOf("- **Whole frame before parts (named multi-step frameworks).**");
+			assert.ok(wholeFrameIdx > noPreviewIdx, `${label} must place whole-frame-before-parts immediately after the no-preview rule`);
+		}
+		for (const kind of ["prober", "practice"] as const) {
+			assert.doesNotMatch(
+				teacherAgent.composeInstructions(kind),
+				wholeFrameRule,
+				`${kind} must not inherit the Teacher whole-frame-before-parts rule`,
 			);
 		}
 	});
