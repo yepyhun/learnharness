@@ -260,10 +260,10 @@ describe("the practice draft (?mode=practice, 2026-10-04)", () => {
 			body = JSON.parse(String(init?.body));
 			return new Response(JSON.stringify({ id: "c_skip" }), { status: 201 });
 		}) as unknown as typeof fetch;
-		await startDraftSession("TCP congestion control", f, undefined, undefined, undefined, undefined, true);
+		await startDraftSession("TCP congestion control", f, undefined, undefined, undefined, undefined, [], undefined, true);
 		assert.deepEqual(body, { title: "TCP congestion control", skipProbing: true });
 
-		await startDraftSession("TCP practice", f, "practice", [], undefined, undefined, true);
+		await startDraftSession("TCP practice", f, "practice", [], undefined, undefined, [], undefined, true);
 		assert.deepEqual(body, { title: "TCP practice", kind: "practice" });
 	});
 

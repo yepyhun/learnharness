@@ -15,6 +15,7 @@ import {
 	type ReactNode,
 } from "react";
 import { BotIcon, KeyIcon, KeyboardIcon, PaletteIcon, PlugIcon, PuzzleIcon, SettingsIcon, WaypointsIcon, type LucideIcon } from "lucide-react";
+import { PluginIdentityIcon } from "@/components/plugin-icon";
 import { HostDialog } from "@/components/host-dialog";
 import type { CloseOutcome } from "@/components/interaction-layers";
 import {
@@ -25,6 +26,7 @@ import {
 	type DisclosureKind,
 	type GraphSettings,
 	type ModelsSettings,
+	type PluginInfo,
 	type UserSettings,
 } from "@/src/core";
 import { useAppearance } from "./appearance.tsx";
@@ -204,22 +206,24 @@ export function SettingsDialogBody({
 		setActive(initialSection);
 	}, [initialSection, navigationRequest]);
 
-	const enabledPlugins = snapshot.plugins.filter(plugin => plugin.info.enabled);
+	const enabledPlugins = snapshot.plugins.filter(plugin => plugin.info.enabled && (plugin.info.origin === "core" || snapshot.communityEnabled));
 	const activePluginId = active.startsWith("plugin:") ? active.slice("plugin:".length) : null;
-	const activePlugin = enabledPlugins.find(plugin => plugin.info.id === activePluginId);
-	// Keep a deep link pending while discovery loads. Once discovery settles,
-	// disabled/uninstalled destinations return to management, never stale DOM.
-	const missingPlugin = activePluginId !== null && !activePlugin && !snapshot.loading;
-	const management = snapshot.plugins.find(plugin => plugin.info.id === activePluginId)?.info.origin === "core" ? "core-plugins" : "plugins";
+	const installedPlugin = snapshot.plugins.find(plugin => plugin.info.id === activePluginId);
+	const restrictedPlugin = installedPlugin?.info.origin === "community" && !snapshot.communityEnabled;
+	const activePlugin = restrictedPlugin ? undefined : installedPlugin;
+	// Keep a deep link pending while discovery loads. Restricted and uninstalled
+	// destinations return to management without retaining the previous page.
+	const missingPlugin = activePluginId !== null && (restrictedPlugin || (!activePlugin && !snapshot.loading));
+	const management = installedPlugin?.info.origin === "core" ? "core-plugins" : "plugins";
 	useEffect(() => {
 		if (missingPlugin) setActive(management);
 	}, [missingPlugin, management]);
 	const selected = missingPlugin ? management : active;
-	const navSections: { id: SectionId; label: string; icon?: LucideIcon }[] = [
+	const navSections: ({ id: SectionId; label: string } & ({ icon: LucideIcon } | { plugin: PluginInfo }))[] = [
 		...SECTIONS,
 		{ id: "core-plugins", label: "Core plugins", icon: PlugIcon },
 		{ id: "plugins", label: "Community plugins", icon: PuzzleIcon },
-		...enabledPlugins.map(plugin => ({ id: `plugin:${plugin.info.id}` as const, label: plugin.info.manifest?.name ?? plugin.info.id })),
+		...enabledPlugins.map(({ info }) => ({ id: `plugin:${info.id}` as const, label: info.manifest?.name ?? info.id, plugin: info })),
 	];
 
 	// A save may finish after its original dialog closes. Publish its
@@ -469,7 +473,8 @@ export function SettingsDialogBody({
 								}`}
 								onClick={() => setActive(s.id)}
 							>
-								{s.icon && <s.icon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />}
+								{"icon" in s ? <s.icon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />
+									: <PluginIdentityIcon info={s.plugin} className="size-3.5 shrink-0" />}
 								<span className="min-w-0">{s.label}</span>
 							</button>
 							{s.id === "plugins" && <hr className="my-2 border-border" />}

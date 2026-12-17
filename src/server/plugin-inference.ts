@@ -1,15 +1,18 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { normalizeContext, type AssistantMessage, type AssistantMessageEvent, type SimpleStreamOptions, type Usage } from "@earendil-works/pi-ai";
+import { normalizeContext, type AssistantMessage, type AssistantMessageEvent, type SimpleStreamOptions, type Usage, type UserMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { PiEngine } from "../agent/models.ts";
 import { CLAUDE_CODE_PROVIDER } from "../agent/claude-code/constants.ts";
+import { ANTIGRAVITY_PROVIDER } from "../agent/antigravity/constants.ts";
+import type { RunAcpBinary } from "../agent/antigravity/acp-agent.ts";
+import { preparePluginSubmissionImage } from "../core/plugin-submissions.ts";
+import { rejectAntigravityStream } from "../agent/antigravity/provider.ts";
 import { markUnadmittedUsage, usageWasAdmitted, type SubscriptionDispatchLifecycle } from "../agent/subscription-request-cycle.ts";
 import type { PluginCallPurpose, PluginModelSpec } from "../core/plugin-agents.ts";
 import type { PluginInference, PluginInferenceOptions, PluginInferenceRequest } from "../core/plugins.ts";
 import type { ModelCatalogResponse } from "../core/contracts/models.ts";
-import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { providerKeyMissing } from "../core/settings.ts";
 import { validatePluginInferenceOptions as optionsFor } from "../core/plugin-validation.ts";
@@ -17,7 +20,10 @@ import { validatePluginInferenceOptions as optionsFor } from "../core/plugin-val
 /** Complete dependency seam for off-network tests; production defaults are lazy
  * so supplying it never initializes host stores, accounts, or model collections. */
 export interface PluginInferenceDeps {
+	/** Host-only offline ACP fixture. */
+	runAcp?: RunAcpBinary;
 	catalog(): ModelCatalogResponse | Promise<ModelCatalogResponse>;
+	prepareModel?(provider: string): Promise<void> | undefined;
 	providerKeyPresent(provider: string): boolean | Promise<boolean>;
 	engineForSpec(model: PluginModelSpec, background: boolean, lifecycle?: SubscriptionDispatchLifecycle): PiEngine | Promise<PiEngine>;
 }
@@ -46,6 +52,24 @@ function modelSpec(value: PluginModelSpec): PluginModelSpec {
 function purposeOf(purpose: PluginCallPurpose): PluginCallPurpose {
 	if (purpose !== "user" && purpose !== "background") throw new Error("Explicit inference purpose must be user or background");
 	return purpose;
+}
+function managedInput(context: PluginInferenceRequest["context"]): { systemPrompt: string; message: UserMessage } {
+	// Detach before catalog lookup. Only project user content into the native turn.
+	const { systemPrompt = "", messages, tools } = structuredClone(context);
+	if (typeof systemPrompt !== "string" || !Array.isArray(messages) || messages.length !== 1 || messages[0]?.role !== "user" ||
+		(tools !== undefined && (!Array.isArray(tools) || tools.length))) {
+		throw new Error("Antigravity tasks require a single user message and no tools");
+	}
+	const { content, timestamp } = messages[0];
+	if (!Number.isFinite(timestamp) || !(typeof content === "string" || Array.isArray(content))) throw new Error("Invalid user message");
+	const blocks = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+	const parts = blocks.map(block => {
+		if (block?.type === "image") return preparePluginSubmissionImage(block);
+		if (block?.type === "text" && typeof block.text === "string") return { type: "text" as const, text: block.text };
+		throw new Error("Only user text and images are supported");
+	});
+	if (!parts.some(part => part.type === "image" || part.text.trim())) throw new Error("Empty user message");
+	return { systemPrompt, message: { role: "user", timestamp, content: parts } };
 }
 function failure(engine: PiEngine, partial: AssistantMessage | undefined, aborted: boolean, error?: unknown): AssistantMessage {
 	return { ...(partial ?? { role: "assistant", api: engine.model.api, provider: engine.model.provider, model: engine.model.id,
@@ -87,6 +111,7 @@ export function createPluginInference(
 		if (injected) return Promise.resolve(injected);
 		return defaults ??= Promise.all([import("./model-catalog.ts"), import("../agent/models.ts"), import("./keys.ts")]).then(([catalog, models, keys]) => ({
 			catalog: catalog.modelCatalog, providerKeyPresent: keys.providerKeyPresent, engineForSpec: models.piEngineForSpec,
+			prepareModel: (provider) => provider === ANTIGRAVITY_PROVIDER ? catalog.refreshConnectionCatalog(provider) : undefined,
 		}));
 	};
 	const catalog = async (caller = signal) => {
@@ -95,6 +120,8 @@ export function createPluginInference(
 	};
 	const available = async (spec: PluginModelSpec, caller: AbortSignal) => {
 		const deps = await bounded(dependencies(), caller);
+		const preparation = deps.prepareModel?.(spec.provider);
+		if (preparation) await bounded(preparation, caller);
 		const listing = await bounded(deps.catalog(), caller);
 		if (!listing.providers.some((p) => p.id === spec.provider)) throw new Error(`Unknown model provider: ${spec.provider}`);
 		if (!await bounded(deps.providerKeyPresent(spec.provider), caller)) {
@@ -117,14 +144,21 @@ export function createPluginInference(
 		fs.mkdirSync(directory, { recursive: true });
 		fs.appendFileSync(path.join(/* turbopackIgnore: true */ directory, "usage.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 });
 	};
-	const engineFor = async (model: PluginModelSpec, purpose: PluginCallPurpose, options?: PluginInferenceOptions): Promise<PiEngine> => {
-		check(signal);
+	const engineFor = async (model: PluginModelSpec, purpose: PluginCallPurpose, options?: PluginInferenceOptions, caller = signal): Promise<PiEngine> => {
+		check(caller);
 		const boundOptions = optionsFor(options);
 		const spec = modelSpec(model), classified = purposeOf(purpose);
-		const deps = await available(spec, signal);
-		const base = await bounded(deps.engineForSpec(spec, classified === "background"), signal);
+		const deps = await available(spec, caller);
+		const base = await bounded(deps.engineForSpec(spec, classified === "background"), caller);
 		if (base.model.provider !== spec.provider || base.model.id !== spec.id) throw new Error("Inference engine did not honor the explicitly selected model");
 		if (boundOptions.reasoning !== undefined && boundOptions.reasoning !== base.level) throw new Error("Set model.thinkingLevel instead of overriding engine reasoning");
+		// Native ACP owns generation controls. A managed task may select its
+		// model/thinking level, but unsupported raw transport controls must
+		// not silently appear to work or reopen a generic inference route.
+		if (spec.provider === ANTIGRAVITY_PROVIDER) {
+			if (Object.keys(boundOptions).some(key => key !== "reasoning")) throw new Error("Antigravity managed tasks support model selection and thinking level, not raw inference options.");
+			return { model: base.model, level: base.level, streamFn: rejectAntigravityStream };
+		}
 		return { model: base.model, level: base.level, streamFn: (_model, context, runtime) => {
 			const controller = new AbortController();
 			const combined = AbortSignal.any([signal, controller.signal, ...(runtime?.signal ? [runtime.signal] : [])]);
@@ -194,10 +228,35 @@ export function createPluginInference(
 			});
 		} };
 	};
+	const managedComplete = async (request: PluginInferenceRequest): Promise<AssistantMessage> => {
+		const model = modelSpec(request.model), purpose = purposeOf(request.purpose);
+		if (model.provider !== ANTIGRAVITY_PROVIDER) throw new Error("Managed completion requires an explicit Antigravity model");
+		const options = optionsFor(request.options);
+		if (Object.keys(options).some(key => key !== "reasoning" && key !== "timeoutMs")) throw new Error("Unsupported managed completion option");
+		if (options.timeoutMs !== undefined && options.timeoutMs > 2_147_483_647) throw new Error("Invalid managed timeoutMs");
+		const combined = AbortSignal.any([signal, ...(request.signal ? [request.signal] : []),
+			...(options.timeoutMs ? [AbortSignal.timeout(options.timeoutMs)] : [])]);
+		check(combined);
+		const { systemPrompt, message } = managedInput(request.context);
+		const engine = await engineFor(model, purpose, { reasoning: options.reasoning }, combined);
+		const { runSubagent } = await bounded(import("../agent/subagents/pi-run.ts"), combined);
+		const { newMessages } = await runSubagent([], {
+			engine, systemPrompt, messages: [message], maxTurns: 1, abortSignal: combined,
+			onUsage: usage => onUsage(model, usage), runAcp: injected?.runAcp,
+		});
+		const answer = newMessages.at(-1);
+		if (answer?.role !== "assistant" || answer.stopReason !== "stop" || !answer.content.some(block => block.type === "text" && block.text.trim())) {
+			throw new Error("Antigravity did not return a complete answer");
+		}
+		return answer;
+	};
 	const stream = async function* (request: PluginInferenceRequest): AsyncGenerator<AssistantMessageEvent> {
 		const combined = request.signal ? AbortSignal.any([signal, request.signal]) : signal;
 		check(combined);
 		const options = optionsFor(request.options), model = modelSpec(request.model), purpose = purposeOf(request.purpose);
+		// ACP is a native agent connection, not a raw model backend. Refuse
+		// before catalog discovery or engine construction can touch the CLI.
+		if (model.provider === ANTIGRAVITY_PROVIDER) throw new Error("Antigravity (ACP) is not available for raw plugin inference (stream/complete).");
 		const engine = await bounded(engineFor(model, purpose), combined);
 		if (options.reasoning !== undefined && options.reasoning !== engine.level) throw new Error("Set model.thinkingLevel instead of overriding engine reasoning");
 		// One-shot calls have no saved conversation. Own one routing identity per
@@ -216,7 +275,7 @@ export function createPluginInference(
 		}
 	};
 	return {
-		inference: { catalog: () => catalog(), stream, async complete(request) {
+		inference: { catalog: () => catalog(), stream, managedComplete, async complete(request) {
 			let final: AssistantMessage | undefined;
 			for await (const event of stream(request)) {
 				if (event.type === "done") final = event.message;

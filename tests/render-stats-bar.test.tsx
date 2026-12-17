@@ -67,10 +67,11 @@ describe("stats bar", () => {
 		assert.match(html, /data-testid="stats-model"[^>]*>\s*<span[^>]*>—<\/span>/);
 	});
 
-	it("shows — for cost when every turn is unpriceable, never a fake $0", () => {
-		const html = renderToStaticMarkup(
-			<StatsBar turns={[turn({ model: "nope/unknown" })]} contextTokens={11_000} pricing={sessionCost({ turns: [turn({ model: "nope/unknown" })] })} />,
-		);
+	it("shows — for legacy usage on a retired model, not the former $0 free rate", () => {
+		const turns = [turn({ model: "openrouter:recursive/flint-v1.0:free" })];
+		const pricing = sessionCost({ turns });
+		assert.equal(pricing.unpriced, 1);
+		const html = renderToStaticMarkup(<StatsBar turns={turns} contextTokens={11_000} pricing={pricing} />);
 		assert.match(html, /data-testid="stats-cost">—</);
 		// unknown model: no catalog limit exists, but the footprint is
 		// still an honest reading — usage-only (never "—" theater over

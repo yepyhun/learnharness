@@ -1,17 +1,14 @@
-import React, { act, useState } from "react";
+import React, { act, useRef, useState } from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { Quote } from "lucide-react";
-import {
-	SelectionToolbar,
-	SelectionToolbarButtons,
-	isValidPluginSvgIcon,
-	runSelectionAction,
-	type SelectionAction,
-} from "../components/selection-toolbar.tsx";
+import { usePageSurfaceBoundary } from "../components/plugin-surfaces.tsx";
+import { isValidPluginSvgIcon } from "../components/plugin-svg-icon.ts";
+import { SelectionToolbar, SelectionToolbarButtons, resolveSelectionButtons, runSelectionAction } from "../components/selection-toolbar.tsx";
+import { nativeSelectionAction, type SelectionAction } from "../components/selection-action-registry.ts";
 import type { CapturedSelection } from "../components/selection-text.ts";
 import { SideThreadPopover } from "../components/side-thread.tsx";
 import type { SideThreadState } from "../components/use-side-thread.ts";
@@ -23,29 +20,42 @@ import {
 import { INTERACTION_LAYER_Z_BASE } from "../components/host-dialog.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
-const capture = { messageId: "m", range: {} as Range, selector: { text: "x", start: 0, end: 1, prefix: "", suffix: "" } } satisfies CapturedSelection;
-const action = (over: Partial<SelectionAction>): SelectionAction => ({
-	id: "a", label: "A", ariaLabel: "Do A", icon: Quote, visible: () => true, onSelect: () => true, ...over,
+const capture = { viewport: {} as Element, messageId: "m", range: {} as Range, selector: { text: "x", start: 0, end: 1, prefix: "", suffix: "" } } satisfies CapturedSelection;
+const action = (over: Partial<Parameters<typeof nativeSelectionAction>[0]> = {}) => nativeSelectionAction({
+	id: "a", name: "A", ariaLabel: "Do A", icon: Quote, visible: () => true, onSelect: () => true, ...over,
 });
-const documentFor = (node: React.ReactNode) => parseHTML(`<html><body>${renderToStaticMarkup(node)}</body></html>`).document;
+const documentFor = (actions: SelectionAction[]) => parseHTML(`<html><body>${renderToStaticMarkup(<SelectionToolbarButtons buttons={resolveSelectionButtons(actions, capture)} onInvoke={() => {}} />)}</body></html>`).document;
 
 describe("SelectionToolbarButtons", () => {
-	it("shows one button per visible action", () => {
-		const document = documentFor(<SelectionToolbarButtons capture={capture} actions={[action({}), action({ id: "b", label: "B", visible: () => false })]} onDone={() => {}} />);
+	it("shows one button per visible action and resolves each predicate once", () => {
+		let checks = 0;
+		const document = documentFor([action({ disabledLabel: () => { checks++; return null; } }), action({ id: "b", name: "B", visible: () => false })]);
 		assert.deepEqual([...document.querySelectorAll("button")].map((b) => b.textContent), ["A"]);
+		assert.equal(checks, 1);
 	});
 
-	it("renders a disabled action with its replacement label", () => {
-		const document = documentFor(<SelectionToolbarButtons capture={capture} actions={[action({ disabledLabel: () => "Shorten selection" })]} onDone={() => {}} />);
+	it("renders a disabled action with its replacement label and accessible name", () => {
+		const document = documentFor([action({ disabledLabel: () => "Shorten selection" })]);
 		const button = document.querySelector("button")!;
 		assert.equal(button.textContent, "Shorten selection");
+		assert.equal(button.getAttribute("aria-label"), "Shorten selection");
 		assert.ok(button.hasAttribute("disabled"));
 	});
-});
 
-describe("toolbar button surface", () => {
+	it("renders trusted plugin SVG and busy state, with a fallback icon and name", () => {
+		const document = documentFor([
+			{ ...action(), key: "plugin/a/read/1", name: "Read aloud", ariaLabel: undefined, icon: '<svg data-read-icon="true" />', availability: () => ({ disabledLabel: null, busy: true }) },
+			{ ...action(), key: "plugin/b/read/2", icon: undefined },
+		]);
+		const [busy, fallback] = [...document.querySelectorAll("button")];
+		assert.equal(busy!.getAttribute("aria-label"), "Read aloud");
+		assert.equal(busy!.getAttribute("aria-busy"), "true");
+		assert.ok(busy!.hasAttribute("disabled") && busy!.querySelector("[data-read-icon]"));
+		assert.ok(fallback!.querySelector("svg.lucide-puzzle"));
+	});
+
 	it("is opaque in dark mode too (the outline variant's dark fill is translucent)", () => {
-		const document = documentFor(<SelectionToolbarButtons capture={capture} actions={[action({})]} onDone={() => {}} />);
+		const document = documentFor([action()]);
 		const classes = document.querySelector("button")!.getAttribute("class")!.split(/\s+/);
 		assert.ok(classes.includes("dark:bg-popover"), classes.join(" "));
 		assert.ok(!classes.includes("dark:bg-input/30"));
@@ -53,38 +63,36 @@ describe("toolbar button surface", () => {
 	});
 });
 
-describe("runSelectionAction", () => {
-	it("reports done only when the action handled the selection", () => {
-		assert.equal(runSelectionAction(action({ onSelect: () => true }), capture), true);
-		assert.equal(runSelectionAction(action({ onSelect: () => false }), capture), false);
-		assert.equal(runSelectionAction(action({ disabledLabel: () => "no", onSelect: () => assert.fail("disabled") }), capture), false);
+describe("native selection adapter", () => {
+	it("reports done only when handled, and rechecks availability on admission", () => {
+		assert.equal(action().invoke(capture), true);
+		assert.equal(action({ onSelect: () => false }).invoke(capture), false);
+		assert.equal(action({ disabledLabel: () => "no", onSelect: () => assert.fail("disabled") }).invoke(capture), false);
+		assert.equal(action({ visible: () => false, onSelect: () => assert.fail("hidden") }).invoke(capture), false);
 	});
 
 	it("fails closed and reports when visible or onSelect throws", () => {
 		const reported: unknown[] = [];
-		const throwingVisible = action({
-			id: "bad-vis",
-			label: "Broken",
-			visible: () => { throw new Error("vis boom"); },
-			onError: (err) => reported.push(err),
-		});
-		const healthy = action({ id: "ok", label: "OK" });
-		const doc = documentFor(<SelectionToolbarButtons capture={capture} actions={[throwingVisible, healthy]} onDone={() => {}} />);
+		const throwingVisible: SelectionAction = {
+			...action({ id: "bad-vis", name: "Broken", visible: () => { throw new Error("vis boom"); } }),
+			onError: err => reported.push(err),
+		};
+		const healthy = action({ id: "ok", name: "OK" });
+		const doc = documentFor([throwingVisible, healthy]);
 		assert.deepEqual([...doc.querySelectorAll("button")].map((b) => b.textContent), ["OK"]);
 		assert.equal(reported.length, 1);
 
-		const throwingSelect = action({
-			id: "bad-sel",
-			onSelect: () => { throw new Error("select boom"); },
-			onError: (err) => reported.push(err),
-		});
+		const throwingSelect: SelectionAction = {
+			...action({ id: "bad-sel", onSelect: () => { throw new Error("select boom"); } }),
+			onError: err => reported.push(err),
+		};
 		assert.equal(runSelectionAction(throwingSelect, capture), false);
 		assert.equal(reported.length, 2);
 	});
 });
 
 describe("plugin selection action SVG hardening", () => {
-	it("renders safe inline SVG iconSvg and rejects dangerous SVG payloads", () => {
+	it("renders safe inline SVG and rejects dangerous SVG payloads", () => {
 		const safeSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 5v14"/></svg>';
 		assert.equal(isValidPluginSvgIcon(safeSvg), true);
 		for (const bad of [
@@ -104,17 +112,11 @@ describe("plugin selection action SVG hardening", () => {
 		]) {
 			assert.equal(isValidPluginSvgIcon(bad), false, `expected invalid: ${bad}`);
 		}
-		const doc = documentFor(
-			<SelectionToolbarButtons
-				capture={capture}
-				actions={[
-					action({ id: "svg-ok", label: "Safe", icon: undefined, iconSvg: safeSvg }),
-					action({ id: "svg-bad", label: "Unsafe", icon: undefined, iconSvg: "<svg><script>x</script></svg>" }),
-					action({ id: "svg-style", label: "Style", icon: undefined, iconSvg: "<svg><style>body{display:none}</style><path d=\"M0 0\"/></svg>" }),
-				]}
-				onDone={() => {}}
-			/>,
-		);
+		const doc = documentFor([
+			{ ...action({ id: "svg-ok", name: "Safe" }), icon: safeSvg },
+			{ ...action({ id: "svg-bad", name: "Unsafe" }), icon: "<svg><script>x</script></svg>" },
+			{ ...action({ id: "svg-style", name: "Style" }), icon: '<svg><style>body{display:none}</style><path d="M0 0"/></svg>' },
+		]);
 		const buttons = [...doc.querySelectorAll("button")];
 		assert.equal(buttons.length, 3);
 		assert.ok(buttons[0]!.querySelector("svg"));
@@ -296,15 +298,17 @@ async function withSelectionDom(run: (ctx: {
 	let viewportEl: HTMLElement | null = null;
 	function Harness() {
 		controller = useInteractionLayers();
+		const bodyRef = useRef<HTMLDivElement>(null);
+		const target = usePageSurfaceBoundary({ active: true, viewKey: "chat_1", bodyRef });
 		const [vp, setVp] = useState<HTMLElement | null>(null);
 		return (
-			<>
+			<div ref={bodyRef}>
 				<div id="viewport" ref={(node) => { viewportEl = node; if (node && !vp) setVp(node); }}>
 					<div data-source-message-id="m1"><p id="tutor-text">Selected tutor text</p></div>
 				</div>
-				<SelectionToolbar viewport={vp} actions={[action({ id: "cite", label: "Cite" })]} />
+				<SelectionToolbar viewport={vp} pageTarget={target} actions={[action({ id: "cite", name: "Cite" })]} />
 				<SideThreadPopover state={sideThreadState} chatId="chat_1" composer={() => null} {...sideHandlers} />
-			</>
+			</div>
 		);
 	}
 

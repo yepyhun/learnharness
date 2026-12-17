@@ -1,68 +1,98 @@
-import { accessSync, constants, statSync } from "node:fs";
-import { homedir } from "node:os";
-import path from "node:path";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
-function getEnvCaseInsensitive(env: Record<string, string | undefined>, name: string): string | undefined {
-	const direct = env[name];
-	if (typeof direct === "string" && direct.trim().length > 0) return direct;
-	const target = name.toUpperCase();
-	for (const [key, value] of Object.entries(env)) {
-		if (key.toUpperCase() === target && typeof value === "string" && value.trim().length > 0) {
-			return value;
-		}
-	}
-	return undefined;
+type BinaryLookup = {
+	env: Record<string, string | undefined>;
+	platform: NodeJS.Platform;
+	homeDir: string;
+	cwd?: string;
+	isExecutable: (path: string) => boolean;
+};
+
+type SearchSpec = {
+	paths: path.PlatformPath;
+	names: string[];
+	knownDirs: string[];
+};
+
+function getWindowsSearchSpec(env: BinaryLookup["env"], homeDir: string): SearchSpec {
+	const paths = path.win32;
+	const localAppData = env.LOCALAPPDATA ?? paths.join(homeDir, "AppData", "Local");
+	const appData = env.APPDATA ?? paths.join(homeDir, "AppData", "Roaming");
+
+	return {
+		paths,
+		// Direct spawn deliberately uses no shell.
+		names: ["agy.exe"],
+		knownDirs: [
+			paths.join(localAppData, "agy", "bin"),
+			paths.join(homeDir, ".local", "bin"),
+			paths.join(homeDir, ".gemini", "antigravity-cli", "bin"),
+			env.npm_config_prefix ?? paths.join(appData, "npm"),
+		],
+	};
 }
 
-export function getAntigravityBinary(
-	env: Record<string, string | undefined> = process.env,
-	platform: NodeJS.Platform = process.platform,
-): string | null {
-	const override = getEnvCaseInsensitive(env, "LH_AGY_BINARY");
-	let candidates: string[];
+function getPosixSearchSpec(env: BinaryLookup["env"], homeDir: string): SearchSpec {
+	const paths = path.posix;
+	const npmBin = env.npm_config_prefix
+		? paths.join(env.npm_config_prefix, "bin")
+		: paths.join(homeDir, ".npm-global", "bin");
+
+	return {
+		paths,
+		names: ["agy"],
+		knownDirs: [
+			paths.join(homeDir, ".local", "bin"),
+			paths.join(homeDir, ".gemini", "antigravity-cli", "bin"),
+			paths.join(homeDir, ".agy", "bin"),
+			npmBin,
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			...(env.USER ? [paths.join("/etc/profiles/per-user", env.USER, "bin")] : []),
+			paths.join(homeDir, ".nix-profile", "bin"),
+			"/run/current-system/sw/bin",
+		],
+	};
+}
+
+export function resolveAntigravityBinary({ env, platform, homeDir, cwd = process.cwd(), isExecutable }: BinaryLookup): string | null {
+	const { paths, names, knownDirs } = platform === "win32"
+		? getWindowsSearchSpec(env, homeDir)
+		: getPosixSearchSpec(env, homeDir);
+
+	const override = env.LH_AGY_BINARY?.trim();
 	if (override) {
-		candidates = [path.resolve(override)];
-	} else {
-		const isWin = platform === "win32";
-		const pathValue = getEnvCaseInsensitive(env, "PATH") ?? "";
-		const rawDirs = pathValue.split(isWin ? ";" : ":").filter(Boolean);
-		if (isWin) {
-			const userProfile = getEnvCaseInsensitive(env, "USERPROFILE") ?? homedir();
-			const localAppData = getEnvCaseInsensitive(env, "LOCALAPPDATA") ?? path.join(userProfile, "AppData", "Local");
-			const appData = getEnvCaseInsensitive(env, "APPDATA") ?? path.join(userProfile, "AppData", "Roaming");
-			rawDirs.push(
-				path.join(localAppData, "agy", "bin"),
-				path.join(userProfile, ".gemini", "antigravity-cli", "bin"),
-				path.join(appData, "npm"),
-				path.join(userProfile, ".local", "bin"),
-			);
-		} else {
-			const home = homedir();
-			rawDirs.push(
-				path.join(home, ".local", "bin"),
-				path.join(home, ".gemini", "antigravity-cli", "bin"),
-				"/opt/homebrew/bin",
-				"/usr/local/bin",
-			);
-		}
-		const seen = new Set<string>();
-		const dirs: string[] = [];
-		for (const dir of rawDirs) {
-			const normalized = path.resolve(dir);
-			const key = isWin ? normalized.toLowerCase() : normalized;
-			if (seen.has(key)) continue;
-			seen.add(key);
-			dirs.push(normalized);
-		}
-		// Never execute .cmd/.bat shims via shell:true on Windows.
-		const binName = isWin ? "agy.exe" : "agy";
-		candidates = dirs.map((dir) => path.resolve(dir, binName));
+		if (!paths.isAbsolute(override) || (platform === "win32" && paths.extname(override).toLowerCase() !== ".exe")) return null;
+		return isExecutable(override) ? override : null;
 	}
-	for (const file of candidates) {
-		try {
-			accessSync(file, constants.X_OK);
-			if (statSync(file).isFile()) return file;
-		} catch { /* Try the next installation directory. */ }
+	const pathDirs = (env.PATH ?? (platform === "win32" ? env.Path : undefined) ?? "").split(paths.delimiter).filter(Boolean);
+
+	for (const name of names) {
+		for (const dir of [...pathDirs, ...knownDirs]) {
+			const candidate = paths.resolve(cwd, dir, name);
+			if (isExecutable(candidate)) return candidate;
+		}
 	}
+
 	return null;
+}
+
+function isExecutableFile(filePath: string): boolean {
+	try {
+		fs.accessSync(filePath, fs.constants.X_OK);
+		return fs.statSync(filePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export function getAntigravityBinary(): string | null {
+	return resolveAntigravityBinary({
+		env: process.env,
+		platform: process.platform,
+		homeDir: os.homedir(),
+		isExecutable: isExecutableFile,
+	});
 }

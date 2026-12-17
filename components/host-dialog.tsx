@@ -1,7 +1,7 @@
 "use client";
 
 import {
-	cloneElement, useCallback, useLayoutEffect, useRef, useState,
+	cloneElement, useCallback, useEffect, useLayoutEffect, useRef, useState,
 	type HTMLAttributes, type ReactElement, type ReactNode, type Ref, type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
@@ -100,7 +100,9 @@ function OpenHostDialog({
 		return hideOthers(boundaryRef.current);
 	}, [layer.active]);
 
-	useLayoutEffect(() => {
+	// Let the child FocusScope install its focusin listener before the
+	// first focus, so it can restore that target on an immediate escape.
+	useEffect(() => {
 		if (!layer.active || focusedRef.current) return;
 		focusedRef.current = true;
 		// Existing explicit autofocus remains an approved explicit focus choice.

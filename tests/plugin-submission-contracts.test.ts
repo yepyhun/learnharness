@@ -59,6 +59,21 @@ describe("submission immutable boundary", () => {
 });
 
 describe("browser native image structure (not byte processing)", () => {
+	for (const sizeMiB of [4, 10]) {
+		it(`preserves a ${sizeMiB} MiB base64-encoded image without exhausting the stack`, () => {
+			const data = Buffer.alloc(sizeMiB * 1024 * 1024, 0xff).toString("base64");
+			assert.equal(preparePluginSubmissionImage({ ...image, data }).data, data);
+		});
+	}
+	it("requires the standard alphabet, complete quartets and canonical trailing padding", () => {
+		for (const data of ["+/09", "Zg==", "Zm8="]) assert.equal(preparePluginSubmissionImage({ ...image, data }).data, data);
+		for (const data of ["A===", "A=AA", "AA=A", "AA==AA==", "AA-_", "AA\nA", "A\u0100AA", "AAA", "AAAAA", "AAAA=="]) {
+			assert.throws(() => preparePluginSubmissionImage({ ...image, data }), /native base64/);
+		}
+		for (const data of ["Zh==", "Zm9="]) assert.throws(() => preparePluginSubmissionImage({ ...image, data }), /canonical base64/);
+		const badTail = "AAAA".repeat(1024 * 1024) + "AA!A";
+		assert.throws(() => preparePluginSubmissionImage({ ...image, data: badTail }), /native base64/);
+	});
 	it("accepts only supported MIME/native canonical base64 blocks, preserving bytes", () => {
 		for (const mimeType of ["image/png", "image/jpeg", "image/webp", "image/gif"]) assert.deepEqual(preparePluginSubmissionImage({ ...image, mimeType }), { ...image, mimeType });
 		for (const invalid of ["drawing.png", { ...image, type: "file" }, { ...image, mimeType: "image/svg+xml" }, { ...image, data: "" }, { ...image, data: "data:image/png;base64,aGVsbG8=" }, { ...image, data: "blob:foo" }, { ...image, data: "aGV sbG8=" }, { ...image, data: "aGVsbG8" }, { ...image, data: "Zh==" }, { ...image, data: "Zm9=" }, { ...image, extra: true }]) assert.throws(() => preparePluginSubmissionImage(invalid));

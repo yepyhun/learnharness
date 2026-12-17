@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	parseAgentSettingsBody,
+	parseAntigravitySettingsBody,
 	parseModelsSettingsBody,
 	parseAppearanceSettingsBody,
 	parseGeneralSettingsBody,
@@ -313,6 +314,15 @@ describe("parseCompactionSettingsBody (owner round 14)", () => {
 		}
 		assert.equal(parseCompactionSettingsBody({ contextWindows: { "openai:gpt-6.1-sol": 872_000 } }).ok, false);
 		assert.equal(parseCompactionSettingsBody({ contextWindows: [] }).ok, false);
+	});
+});
+
+describe("parseAntigravitySettingsBody", () => {
+	it("is an explicit opt-in and accepts only a boolean", () => {
+		assert.deepEqual(parseAntigravitySettingsBody({}), { ok: true, settings: {} });
+		assert.deepEqual(parseAntigravitySettingsBody({ enabled: true }), { ok: true, settings: { enabled: true } });
+		assert.deepEqual(parseAntigravitySettingsBody({ enabled: false }), { ok: true, settings: { enabled: false } });
+		assert.equal(parseAntigravitySettingsBody({ enabled: "true" }).ok, false);
 	});
 });
 

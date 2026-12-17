@@ -375,3 +375,19 @@ test('propose-freeze and commit-freeze run one-shot inference, enforce idempoten
   assert.ok(exported.tsv.includes(`lh-${committed.cueIds[0]}\t`));
   assert.ok(exported.tsv.includes(`lh-${dupCommit.cueIds[0]}\t`));
 });
+
+test('Freeze uses a managed single task on Antigravity', async t => {
+  const model = { provider: 'antigravity', id: 'native' };
+  const h = createHarness(t, { catalog: { models: [{ ...model, supportedLevels: ['medium'] }], slots: { cheap: { model } } } });
+  let calls = 0;
+  h.ctx.inference.managedComplete = async request => {
+    calls++;
+    assert.deepEqual(request.model, { ...model, thinkingLevel: 'medium' });
+    assert.equal(request.context.messages.length, 1);
+    assert.deepEqual(request.options, { timeoutMs: 120000 });
+    return { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '{"cards":[]}' }] };
+  };
+  await h.call('propose-freeze', { kind: 'evidence', title: 'Review', items: [{ concept: 'Forces' }] });
+  assert.equal(calls, 1);
+  assert.equal(h.inferenceCalls.length, 0);
+});

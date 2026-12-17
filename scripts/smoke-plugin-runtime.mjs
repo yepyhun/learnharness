@@ -119,8 +119,9 @@ exports.activate = async (ctx) => {
         const last = input.messages.at(-1);
         const review = last?.role === "tool" && last.tool_call_id === "question_predict_good";
         const check = !review && JSON.stringify(lastUser?.content).includes(questionFixture.checkPrompt);
+        const recovery = !review && !check && JSON.stringify(input.messages).includes("The learner answered your prediction");
         questionRequests.push({ model: input.model, stream: input.stream, authenticated: Boolean(req.headers.authorization), keylessPlaceholder: req.headers.authorization === "Bearer not-needed", tools: input.tools?.map(tool => tool.function?.name),
-          phase: review ? "review" : check ? "check" : "predict", reviewContent: review ? last.content : undefined,
+          phase: recovery ? "prediction-recovery" : review ? "review" : check ? "check" : "predict", reviewContent: review ? last.content : undefined,
           modelHistoryHasQuestionMetadata: JSON.stringify(input.messages).includes('"lhQuestions"') });
         res.once("finish", () => { questionCounts.completed++; });
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -132,6 +133,13 @@ exports.activate = async (ctx) => {
         // browser has attached to the native event stream. No result injection.
         chunk({ role: "assistant" });
         res.flushHeaders();
+        // A prose-only prediction review earns one automatic reminder. Give
+        // another plain stop to prove it is bounded before the next manual check.
+        if (recovery) {
+          chunk({ role: "assistant", content: "Offline prediction review complete." }); chunk({}, "stop");
+          res.end("data: [DONE]\\n\\n");
+          return;
+        }
         questionResponses.set(res, () => {
         if (review) {
           questionCounts.reviews++;
@@ -313,12 +321,14 @@ export function mountMarkdownProof(ctx, container, signal, scope, mountCount, cu
     invalid() { handle.update({ text: invalidDiagram }); },
     race() {
       const owner = handle; clearTimeout(raceTimer); raceObserver?.disconnect();
-      const retirePending = () => {
-        if (!output.querySelector('[aria-busy="true"]')) return;
+      const retireDiagram = () => {
+        // Pele renders complete fences synchronously. Wait for this exact
+        // diagram to mount before replacing it with the plain snapshot.
+        if (!output.querySelector('[data-testid="md-mermaid"] svg')?.textContent.includes("Updated finish")) return;
         raceObserver.disconnect(); raceTimer = setTimeout(() => owner.update({ text: "Static latest plain proof." }), 0);
       };
-      raceObserver = new MutationObserver(retirePending); raceObserver.observe(output, { subtree: true, childList: true, attributes: true });
-      owner.update({ text: updatedDiagram }); retirePending();
+      raceObserver = new MutationObserver(retireDiagram); raceObserver.observe(output, { subtree: true, childList: true, attributes: true });
+      owner.update({ text: updatedDiagram }); retireDiagram();
     },
     abort() { clearTimeout(raceTimer); raceObserver?.disconnect(); widgetScope.abort(); handle.update({ text: formatted() }); probe(); },
     dispose() { clearTimeout(raceTimer); raceObserver?.disconnect(); handle.dispose(); handle.dispose(); handle.update({ text: formatted() }); probe(); },
@@ -474,12 +484,13 @@ import { registerSessionProof } from "./assets/session-proof.js";
 export function activate(ctx) {
   registerQuestionProof(ctx);
   const sessionProof = registerSessionProof(ctx);
-  let dialogMounts = 0, markdownViewMounts = 0, markdownDialogMounts = 0, customCodeBlockMounts = 0;
+  let dialogMounts = 0, markdownViewMounts = 0, markdownDialogMounts = 0, customCodeBlockMounts = 0, fenceCleanups = 0, peakFences = 0;
   ctx.registerCodeBlock({ language: "smoke-note", mount(container, block) {
     customCodeBlockMounts++;
+    peakFences = Math.max(peakFences, customCodeBlockMounts - fenceCleanups);
     container.dataset.smokeFence = "true"; container.dataset.smokeMeta = block.meta;
     container.textContent = "Rendered fence: " + block.source;
-    return () => container.replaceChildren();
+    return () => { fenceCleanups++; container.replaceChildren(); };
   }});
   ctx.registerToolRenderer({ toolName: "native_smoke_echo", backgroundPresentation: "plain", mount(container, tool) {
     container.dataset[tool.background ? "smokeBackground" : "smokeTool"] = "true";
@@ -525,6 +536,8 @@ export function activate(ctx) {
     let draft = "";
     const composerProps = () => ({ value: draft, onChange(value) { draft = value; widget.update({ composer: composerProps() }); }, onSend() { const sent = document.createElement("p"); sent.dataset.smokeSubmitted = "true"; sent.textContent = draft; container.append(sent); draft = ""; widget.update({ composer: composerProps() }); }, placeholder: "Plugin composer proof" });
     const widget = ctx.ui.mountStandardComposer(controls, { composer: composerProps(), model: { value: undefined, onChange() {} }, thinking: { model: undefined, value: undefined, onChange() {} }, dictation: { onTranscript(text) { draft = (draft + " " + text).trim(); widget.update({ composer: composerProps() }); } } }, { signal });
+    container.dataset.fenceCleanups = String(fenceCleanups);
+    container.dataset.peakFences = String(peakFences);
     const cleanupMarkdown = mountMarkdownProof(ctx, container, signal, "view", ++markdownViewMounts, () => customCodeBlockMounts);
     const result = await ctx.call("proof", "browser-bridge");
     if (ctx.signal.aborted) return;

@@ -26,7 +26,7 @@ import { QUESTION_TOOLS } from "../core/pending.ts";
 import { planBlocksFor } from "../core/plan-blocks.ts";
 import { readPluginQuestionCancellation } from "../core/plugin-questions.ts";
 import { coverageOf } from "../core/coverage.ts";
-import type { ChatStore, GraphStore } from "../core/ports.ts";
+import type { ChatStore, ChatWriteOptions, GraphStore } from "../core/ports.ts";
 import type { ExtractionPipeline } from "../agent/subagents/extraction.ts";
 import { ModelsNotConfiguredError, ProviderKeyMissingError } from "../core/settings.ts";
 
@@ -66,6 +66,7 @@ export function persistTurn(
 	baseCount: number,
 	turnMessages: readonly AgentMessage[],
 	isAborted: boolean,
+	options?: ChatWriteOptions,
 ): LhMessage[] {
 	try {
 		const record = chatStore.getChat(chatId);
@@ -88,7 +89,7 @@ export function persistTurn(
 			...record.messages,
 			...stamped,
 		]);
-		chatStore.saveMessages(chatId, [...record.messages, ...stamped, ...blocks]);
+		chatStore.saveMessages(chatId, [...record.messages, ...stamped, ...blocks], options);
 		return stamped;
 	} catch (err) {
 		console.error(`[chat ${chatId}] persist failed:`, err, { isAborted });

@@ -983,14 +983,8 @@ describe("side chat provider routing", () => {
 		assert.equal(seen, chat.id);
 	});
 
-	it("isolates Antigravity side-chat threads with side:<chatId>:<threadId>, reuses Hot across Q1->Q2, keeps Claude Code undefined, and disposes parked side sessions on stopAll", async () => {
-		const { spawn } = await import("node:child_process");
-		const { ANTIGRAVITY_PROVIDER } = await import("../src/core/contracts/antigravity.ts");
+	it("omits the main session identity for Claude Code side questions", async () => {
 		const { CLAUDE_CODE_PROVIDER } = await import("../src/agent/claude-code/constants.ts");
-		const { ANTIGRAVITY_MODELS } = await import("../src/agent/antigravity/provider.ts");
-		const { createAntigravityStream } = await import("../src/agent/antigravity/stream.ts");
-		const { disposeAllAntigravitySessions } = await import("../src/agent/antigravity/live-processes.ts");
-
 		// Claude Code must still omit sessionId
 		const faux = createFauxCore({});
 		faux.appendResponses([() => fauxAssistantMessage("Claude side answer.")]);
@@ -1009,98 +1003,61 @@ describe("side chat provider routing", () => {
 			quotes: [],
 		}));
 		assert.equal(claudeSeen, undefined, "Claude Code side-chat must keep sessionId undefined");
+	});
 
-		// Antigravity: Q1 (thinking + leading newline) -> Q2 hits Tier-1 Hot via side:<chatId>:<threadId>; stopAll disposes parked chat session only
-		const agyModel = ANTIGRAVITY_MODELS[0]!;
-		const spawns: { cwd: string; closed: boolean; closePromise: Promise<void>; kill: () => void }[] = [];
-		const scriptBySpawn = [
-			[
-				{ thought: "Thinking through Q1", response: "\nFirst side answer  ", conv: "conv-sc-1" },
-				{ thought: "", response: "Second side answer", conv: "conv-sc-1" },
-			],
-			[
-				{ thought: "", response: "Other chat answer", conv: "conv-sc-2" },
-			],
-		];
-		let spawnIndex = 0;
-		const agyStream = createAntigravityStream((_binary, _args, options) => {
-			const turns = scriptBySpawn[spawnIndex++] ?? [];
-			let resolveClose!: () => void;
-			const closePromise = new Promise<void>((r) => { resolveClose = r; });
-			const rec = { cwd: options.cwd, closed: false, closePromise, kill: () => {} };
-			spawns.push(rec);
-			const script = `
-				const turns = ${JSON.stringify(turns)};
-				let i = 0, buf = "";
-				process.stdin.setEncoding("utf8");
-				process.stdin.on("data", (chunk) => {
-					buf += chunk;
-					let nl;
-					while ((nl = buf.indexOf("\\n")) !== -1) {
-						const line = buf.slice(0, nl).trim();
-						buf = buf.slice(nl + 1);
-						if (!line) continue;
-						const t = turns[i++];
-						if (!t) { process.exit(1); return; }
-						process.stdout.write(JSON.stringify({ event: "init", conversation_id: t.conv }) + "\\n");
-						if (t.thought) process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: t.thought } }) + "\\n");
-						process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: t.response } }) + "\\n");
-						process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: t.response, conversation_id: t.conv, usage: { input_tokens: 100 * i, output_tokens: 10 * i, cache_read_tokens: i > 1 ? 90 : 0 } } }) + "\\n");
-					}
-				});
-				process.stdin.on("end", () => process.exit(0));
-			`;
-			const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
-			rec.kill = () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } };
-			child.once("close", () => { rec.closed = true; resolveClose(); });
-			return child;
-		}, () => "/fake/agy");
-
-		const agySeen: (string | undefined)[] = [];
-		const agyEngine: PiEngine = {
-			model: { ...agyModel, provider: ANTIGRAVITY_PROVIDER },
-			level: "low",
-			streamFn: (m, ctx, opts) => { agySeen.push(opts?.sessionId); return agyStream(m, ctx, opts); },
+	it("sends the segment image only on fresh ACP sessions and isolates continuation by thread", { timeout: 15_000 }, async () => {
+		const { spawn } = await import("node:child_process");
+		const { modelFromAntigravityOffer } = await import("../src/agent/antigravity/catalog.ts");
+		const engine: PiEngine = {
+			model: modelFromAntigravityOffer({ id: "side-fixture", name: "Side fixture" }),
+			streamFn: () => { throw new Error("Side questions must use ACP"); },
 		};
-		const agyService = createSideChatService({ chatStore, engineFor: async () => agyEngine, instructions: () => "SIDE-INSTRUCTIONS" });
-		try {
-			const chat1 = chatStore.createChat("agy side 1");
-			const p1 = assistant([text("Antigravity passage one.")]);
-			chatStore.saveMessages(chat1.id, [newUserMessage("teach"), p1]);
-			const a1: SideChatAnchor = { messageId: p1.id, partId: `${p1.id}-t0`, blockIndex: 0, blockText: "Antigravity passage one." };
-
-			const l1 = await readAll(await agyService.ask(chat1.id, { anchor: a1, text: "First Q?", quotes: [] }));
-			const t1 = l1.at(-1)!.thread!;
-			assert.equal(agySeen[0], `side:${chat1.id}:${t1.id}`);
-			assert.equal(spawns.length, 1);
-
-			// Q2 on same thread -> Tier-1 Hot reuse
-			const l2 = await readAll(await agyService.ask(chat1.id, { threadId: t1.id, text: "Second Q?", quotes: [] }));
-			assert.equal(l2.at(-1)!.type, "done");
-			assert.equal(agySeen[1], `side:${chat1.id}:${t1.id}`);
-			assert.equal(spawns.length, 1, "Antigravity side-chat Q2 must reuse live Hot process");
-
-			// Second chat side thread stays independent
-			const chat2 = chatStore.createChat("agy side 2");
-			const p2 = assistant([text("Antigravity passage two.")]);
-			chatStore.saveMessages(chat2.id, [newUserMessage("teach 2"), p2]);
-			const lOther = await readAll(await agyService.ask(chat2.id, {
-				anchor: { messageId: p2.id, partId: `${p2.id}-t0`, blockIndex: 0, blockText: "Antigravity passage two." },
-				text: "Other Q?",
-				quotes: [],
-			}));
-			assert.equal(lOther.at(-1)!.type, "done");
-			assert.equal(spawns.length, 2);
-
-			// stopAll(chat1.id) disposes parked chat1 side session, leaving chat2 alive
-			agyService.stopAll(chat1.id);
-			await spawns[0]!.closePromise;
-			assert.equal(spawns[0]!.closed, true, "stopAll(chat1) must dispose parked Antigravity side session");
-			assert.equal(spawns[1]!.closed, false, "stopAll(chat1) must not affect chat2 side session");
-		} finally {
-			await disposeAllAntigravitySessions();
-			for (const s of spawns) s.kill();
-		}
+		const log = path.join(TMP_DATA, "side-acp.ndjson");
+		const service = createSideChatService({
+			chatStore, engineFor: async () => engine, cachedEngineFor: () => engine, instructions: () => "SIDE-INSTRUCTIONS",
+			runAcp: (_args, options) => spawn(process.execPath, ["-e", `
+				const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+				let sessionId;
+				require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+					const { id, method, params } = JSON.parse(line);
+					const reply = result => send({ jsonrpc: "2.0", id, result });
+					if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" }, agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } } });
+					else if (method === "session/new" || method === "session/resume") {
+						sessionId = params.sessionId ?? require("node:crypto").randomUUID();
+						reply({ sessionId, configOptions: [{ id: "model", type: "select", currentValue: "side-fixture", options: [{ value: "side-fixture", name: "Side fixture" }] }] });
+					} else if (method === "session/prompt") {
+						require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(params) + "\\n");
+						send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Side answer" } } } });
+						reply({ stopReason: "end_turn" });
+					} else if (method === "session/close") reply({});
+				});
+			`], { cwd: options.cwd, env: options.env, stdio: "pipe", windowsHide: true }),
+		});
+		const chat = chatStore.createChat("ACP figure");
+		const prose = assistant([text("Inspect the figure.")]);
+		const anchor = { messageId: prose.id, partId: `${prose.id}-t0`, blockIndex: 0, blockText: "Inspect the figure." };
+		chatStore.saveMessages(chat.id, [newUserMessage("Teach"), prose, result("i_acp", "show_image", { path: "figure.png", snapshotId: VALID_PNG_ID })]);
+		chatStore.saveImageSnapshot(chat.id, VALID_PNG_ID, VALID_PNG_SNAPSHOT);
+		const ask = async (id: string, input: Parameters<typeof service.ask>[1]) => {
+			const events = await readAll(await service.ask(id, input));
+			const thread = events.at(-1)?.thread;
+			assert.equal(events.at(-1)?.type, "done");
+			assert.equal(thread?.messages.at(-1)?.error, undefined);
+			assert.equal(thread?.messages.at(-1)?.text, "Side answer");
+			return thread!;
+		};
+		const first = await ask(chat.id, { anchor, text: "First question?", quotes: [] });
+		await ask(chat.id, { threadId: first.id, text: "Second question?", quotes: [] });
+		const other = chatStore.createChat("Different lesson");
+		chatStore.saveMessages(other.id, [newUserMessage("Teach"), prose]);
+		await ask(other.id, { anchor, text: "Other question?", quotes: [] });
+		const requests = fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+		assert.equal(requests.length, 3);
+		assert.equal(requests[0].sessionId, requests[1].sessionId);
+		assert.notEqual(requests[0].sessionId, requests[2].sessionId);
+		assert.deepEqual(requests.map(r => r.prompt.filter((b: ImageContent) => b.type === "image").length), [1, 0, 0]);
+		assert.doesNotMatch(JSON.stringify(requests.slice(1)), /First question/);
+		assert.doesNotMatch(JSON.stringify(chatStore.getChat(chat.id)?.sideChats), /image\/png/);
 	});
 });
 

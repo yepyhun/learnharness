@@ -6,9 +6,10 @@
  * /api/settings/* — the per-chat settings PUT is retired from the UI;
  * legacy records' per-chat overrides still resolve server-side).
  *
- * pi-ai owns the capabilities and model registry. The ChatGPT account
- * catalog additionally supplies its own default and maximum context window;
- * an explicit local choice is capped at that account's current maximum.
+ * pi-ai owns ALL the data: the catalog (id/name/cost/context/modality/
+ * thinkingLevelMap) and the per-model thinking truth
+ * (getSupportedThinkingLevels / clampThinkingLevel). This module only
+ * projects and validates — no second registry to drift out of sync.
  *
  * Federation: `getModels()` is called per keyed provider (federated, the
  * model-slots wave), so a provider appears in the picker exactly when its
@@ -24,56 +25,23 @@ import { customProviderAvailable } from "./custom-provider.ts";
 import { chatGPTCatalogScope, chatGPTConnected, chatGPTModel, chatGPTModels, chatGPTStatus, refreshChatGPTModels } from "../agent/chatgpt-bridge.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionModel, nativeSubscriptionModels, refreshSubscriptionModels } from "../agent/subscription-bridge.ts";
-import { refreshAntigravityModels } from "../agent/antigravity/models-discovery.ts";
 
-/**
- * GPT-6.2 Responses metadata for the ChatGPT subscription lookup (#891).
- * Pi 1.5.2's bundled catalog has no GPT-6.2 entries; upstream pi-ai 1.6.0
- * (earendil-works/pi@e56d35c) gives them the same OpenAI family rules as
- * GPT-6.1 Sol (272k context, no "none"/"minimal" effort, tool search,
- * additional tools, mid-conversation effort). So each entry is derived
- * from the bundled GPT-6.1 Sol record rather than hand-copied, with
- * upstream's list prices (the bridge zeroes cost for subscription use).
- * A bundled entry with the same id wins, so a Pi upgrade replaces these.
- * The account's live offer still decides eligibility and display name.
- */
-const GPT_6_2_BACKPORTS = [
-	{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 } },
-	{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } },
-] as const;
-
-/** The bundled OpenAI Responses catalog plus the GPT-6.2 backports. */
-export function chatGPTSupportedModels(): Model<"openai-responses">[] {
-	const bundled = getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses");
-	const base = bundled.find((m) => m.id === "gpt-6.1-sol");
-	if (!base) return bundled;
-	const backports = GPT_6_2_BACKPORTS.filter((b) => !bundled.some((m) => m.id === b.id)).map(
-		(b): Model<"openai-responses"> => ({ ...base, id: b.id, name: b.name, cost: { ...b.cost } }),
-	);
-	return [...bundled, ...backports];
-}
-
-export async function refreshConnectionCatalog(
-	provider?: string,
-	{ notifyCatalogReaders = true, backgroundAntigravity = false } = {},
-): Promise<void> {
-	const shouldRefreshAntigravity = (!provider || provider === ANTIGRAVITY_PROVIDER) && antigravityAvailable();
-	if (shouldRefreshAntigravity && backgroundAntigravity) {
-		void refreshAntigravityModels().catch(() => {});
-	}
+export async function refreshConnectionCatalog(provider?: string, { notifyCatalogReaders = true } = {}): Promise<void> {
 	await Promise.all([
-		// The subscription bridge trusts only known OpenAI Responses metadata.
-		!provider || provider === "chatgpt" ? refreshChatGPTModels(chatGPTSupportedModels(), notifyCatalogReaders) : Promise.resolve(),
+		// The subscription bridge still trusts only the bundled OpenAI catalog.
+		!provider || provider === "chatgpt" ? refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses"), notifyCatalogReaders) : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
-		shouldRefreshAntigravity && !backgroundAntigravity ? refreshAntigravityModels() : Promise.resolve(),
+		// AGY discovery can cold-start slowly. Only an explicit native admission
+		// or its dedicated status route waits for it, never the shared picker.
+		provider === ANTIGRAVITY_PROVIDER ? refreshAntigravityCatalog() : Promise.resolve(),
 	]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
 	if (provider === CLAUDE_CODE_PROVIDER && !claudeCodeAvailable()) return undefined;
-	if (provider === ANTIGRAVITY_PROVIDER && !antigravityAvailable()) return undefined;
+	if (provider === ANTIGRAVITY_PROVIDER) return antigravityAvailable() ? antigravityModel(id) : undefined;
 	return provider === "chatgpt" ? chatGPTModel(id) : nativeSubscriptionId(provider) ? nativeSubscriptionModel(provider, id) : piModels().getModel(provider, id);
 }
-function connectionProviderIds(): string[] { return [...piModels().getProviders().map((p) => p.id), "chatgpt", ...NATIVE_SUBSCRIPTIONS.map((p) => p.logicalId)]; }
+function connectionProviderIds(): string[] { return [...piModels().getProviders().map((p) => p.id), ANTIGRAVITY_PROVIDER, "chatgpt", ...NATIVE_SUBSCRIPTIONS.map((p) => p.logicalId)]; }
 import { settingsStore } from "../store/settings.ts";
 import { effectiveSettings } from "./stores.ts";
 import { providerKeyPresent } from "./keys.ts";
@@ -89,10 +57,11 @@ import type {
 import type { ModelCatalogHttpResponse } from "../core/contracts/model-catalog-http.ts";
 import type { EffectiveModelSpec, EffectiveSlot } from "../core/settings-resolution.ts";
 import { AUTH_PROVIDER_KEYS, CUSTOM_PROVIDER } from "../core/auth-keys.ts";
-import { antigravityAvailable } from "./antigravity.ts";
-import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
 import { claudeCodeAvailable } from "./claude-code-config.ts";
 import { CLAUDE_CODE_PROVIDER } from "../agent/claude-code/constants.ts";
+import { antigravityAvailable, antigravityCatalogError, antigravityDiscoveryNeeded, refreshAntigravityCatalog } from "./antigravity-config.ts";
+import { antigravityModel, antigravityModels } from "../agent/antigravity/catalog.ts";
+import { ANTIGRAVITY_PROVIDER } from "../agent/antigravity/constants.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
 	COMPACTION_THRESHOLD_FLOOR,
@@ -290,6 +259,7 @@ export function modelCatalog(): ModelCatalogResponse {
 		.getProviders()
 		.filter((p) => keyed.has(p.id))
 		.flatMap((p) => piModels().getModels(p.id))
+		.concat(keyed.has(ANTIGRAVITY_PROVIDER) ? antigravityModels() : [])
 		.map((model) => toModelDto(model, windows))
 		.sort((a, b) => (a.provider === b.provider ? a.id.localeCompare(b.id) : a.provider.localeCompare(b.provider)))
 		.concat([...chatGPTModels(), ...nativeSubscriptionModels()].map((model) => toModelDto(model, windows)));
@@ -308,9 +278,11 @@ export function modelCatalogHttp(): ModelCatalogHttpResponse {
 	const catalogError = chatGPTStatus().catalogError;
 	return {
 		...catalog,
-		providers: catalog.providers.map((provider) => provider.id === "chatgpt" && catalogError
-			? { ...provider, catalogError }
-			: provider),
+		...(antigravityDiscoveryNeeded() ? { antigravityDiscoveryNeeded: true } : {}),
+		providers: catalog.providers.map((provider) => {
+			const error = provider.id === "chatgpt" ? catalogError : provider.id === ANTIGRAVITY_PROVIDER ? antigravityCatalogError() : undefined;
+			return error ? { ...provider, catalogError: error } : provider;
+		}),
 	};
 }
 

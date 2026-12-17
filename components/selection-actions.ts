@@ -20,6 +20,8 @@ export interface SelectionActionObserverOptions {
 	restoreAfterScroll: boolean;
 	onSelection: (pointer: SelectionActionPoint | null) => boolean;
 	onDismiss: (reason: SelectionDismissReason) => void;
+	/** When mounted in a native page, its interaction controller owns Escape. */
+	onKeyDown?: (event: KeyboardEvent) => void;
 }
 
 const EDGE = 8;
@@ -84,7 +86,7 @@ export function isSelectionRectVisible(rect: RectLike, clips: readonly RectLike[
 	return right > left && bottom > top;
 }
 
-export function observeSelectionActions({ element, getActionElement, restoreAfterScroll, onSelection, onDismiss }: SelectionActionObserverOptions): { selectionChanged: () => void; cancel: () => void; dispose: () => void } {
+export function observeSelectionActions({ element, getActionElement, restoreAfterScroll, onSelection, onDismiss, onKeyDown }: SelectionActionObserverOptions): { selectionChanged: () => void; cancel: () => void; dispose: () => void } {
 	const view = element.ownerDocument.defaultView!;
 	const document = element.ownerDocument;
 	let pointerDown = false;
@@ -181,7 +183,7 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 		finishGesture(event.detail === 2 ? DOUBLE_CLICK_SETTLE_MS : 0, { x: event.clientX, y: event.clientY });
 	};
 	const keyDown = (event: KeyboardEvent) => {
-		if (event.key === "Escape") {
+		if (event.key === "Escape" && !onKeyDown) {
 			if (event.isComposing || event.defaultPrevented) return;
 			if (shown) {
 				event.preventDefault();
@@ -194,6 +196,7 @@ export function observeSelectionActions({ element, getActionElement, restoreAfte
 		}
 		pointerDown = false;
 		activePointerId = undefined;
+		onKeyDown?.(event);
 	};
 	const cancel = () => { if (isActive()) dismiss("cancel"); };
 	const cancelPointer = (event: Event) => {

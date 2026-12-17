@@ -126,6 +126,7 @@ function memoryTaskStore(): PluginTaskRecordStore {
 function memoryAgentStore(): PluginAgentRecordStore {
 	const records = new Map<string, PluginAgentRecord>();
 	return {
+		resumeNamespace: "language-test",
 		list: () => [...records.values()],
 		get: (id) => records.get(id) ?? null,
 		save: (record) => { records.set(record.id, structuredClone(record)); },

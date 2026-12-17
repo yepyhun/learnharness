@@ -4,8 +4,101 @@
 
 [API index](README.md) · [Data access and host boundaries](../plugin-authoring.md#backend-and-data)
 
+- [ConcludeAmendment](#concludeamendment) — supporting declaration
 - [LhMarkerMessage](#lhmarkermessage) — supporting declaration
 - [LhMessage](#lhmessage) — supporting declaration
+
+## ConcludeAmendment
+
+Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
+
+```ts
+export interface ConcludeAmendment {
+    outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+    verdict: string;
+    rung: "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
+    missClass: "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
+    retest: boolean;
+    reason: string;
+    amendCallId: string;
+    targetConcludeCallId: string;
+    timestamp: number;
+    amendmentCount: number;
+}
+```
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [outcome](#concludeamendment-outcome)
+- [verdict](#concludeamendment-verdict)
+- [rung](#concludeamendment-rung)
+- [missClass](#concludeamendment-missclass)
+- [retest](#concludeamendment-retest)
+- [reason](#concludeamendment-reason)
+- [amendCallId](#concludeamendment-amendcallid)
+- [targetConcludeCallId](#concludeamendment-targetconcludecallid)
+- [timestamp](#concludeamendment-timestamp)
+- [amendmentCount](#concludeamendment-amendmentcount)
+
+### ConcludeAmendment outcome
+
+```ts
+outcome: "solved" | "solvedWithHints" | "movedOn" | "surrendered";
+```
+
+### ConcludeAmendment verdict
+
+```ts
+verdict: string;
+```
+
+### ConcludeAmendment rung
+
+```ts
+rung: "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | null;
+```
+
+### ConcludeAmendment missClass
+
+```ts
+missClass: "cue" | "discrimination" | "execution" | "careless" | "structural" | null;
+```
+
+### ConcludeAmendment retest
+
+```ts
+retest: boolean;
+```
+
+### ConcludeAmendment reason
+
+```ts
+reason: string;
+```
+
+### ConcludeAmendment amendCallId
+
+```ts
+amendCallId: string;
+```
+
+### ConcludeAmendment targetConcludeCallId
+
+```ts
+targetConcludeCallId: string;
+```
+
+### ConcludeAmendment timestamp
+
+```ts
+timestamp: number;
+```
+
+### ConcludeAmendment amendmentCount
+
+```ts
+amendmentCount: number;
+```
 
 ## LhMarkerMessage
 
@@ -99,6 +192,7 @@ A record message: a native pi message (or our marker) plus the record id.
 export type LhMessage = (UserMessage | AssistantMessage | ToolResultMessage | LhMarkerMessage) & {
     id: string;
     cliContextWindow?: number;
+    cliContextUsed?: number;
     lhQuestions?: PluginQuestionOccurrenceMap;
     lhQuestionOccurrence?: PluginQuestionOccurrence;
 };
@@ -110,6 +204,7 @@ export type LhMessage = (UserMessage | AssistantMessage | ToolResultMessage | Lh
 
 - [id](#lhmessage-id)
 - [cliContextWindow](#lhmessage-clicontextwindow)
+- [cliContextUsed](#lhmessage-clicontextused)
 - [lhQuestions](#lhmessage-lhquestions)
 - [lhQuestionOccurrence](#lhmessage-lhquestionoccurrence)
 
@@ -126,6 +221,15 @@ App-only metadata: never transmitted as provider/model message content.
 
 ```ts
 cliContextWindow?: number;
+```
+
+### LhMessage cliContextUsed
+
+Antigravity ACP usage_update.used: actual context occupancy, separate
+from cumulative prompt usage. App-only metadata; not model input.
+
+```ts
+cliContextUsed?: number;
 ```
 
 ### LhMessage lhQuestions

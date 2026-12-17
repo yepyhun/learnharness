@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -20,7 +19,6 @@ import {
 } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { RunAntigravity } from "../src/agent/antigravity/stream.ts";
 import type { PiEngine } from "../src/agent/models.ts";
 import type { AdmissionScope } from "../src/agent/subscription-request-cycle.ts";
 import type { QuestionData } from "../src/core/question-core.ts";
@@ -43,16 +41,12 @@ const {
 	isThinkingOnlyEmptyStop,
 	mergeUsageInPlace,
 } = await import("../src/agent/empty-response-guard.ts");
-const { ANTIGRAVITY_MODELS } = await import("../src/agent/antigravity/provider.ts");
-const { createAntigravityStream } = await import("../src/agent/antigravity/stream.ts");
-const { disposeAllAntigravitySessions } = await import("../src/agent/antigravity/live-processes.ts");
 const { streamSideAnswer } = await import("../src/agent/side-chat.ts");
 const {
 	markUnadmittedUsage,
 	SubscriptionRequestCycle,
 	usageWasAdmitted,
 } = await import("../src/agent/subscription-request-cycle.ts");
-const { createWorkerRequestScope } = await import("../src/agent/worker-request-admission.ts");
 
 const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
 const { handleChatRequest } = await import("../src/server/chat-handler.ts");
@@ -628,7 +622,7 @@ test("E4: SubscriptionRequestCycle recovers cleanly via real turn_start without 
 	assert.equal(directRes.usage.input, 77);
 });
 
-test("E5: abort & !terminal hang guard + LiveAgyProcess Hot reuse + WorkerRequestStream zero-leak retirement", async (t) => {
+test("E5: abort & !terminal hang guard", async () => {
 	// 1) Abort before Attempt 2 -> returns aborted, 0 retry dispatch
 	const abort1 = new AbortController();
 	let abortCalls = 0;
@@ -662,139 +656,6 @@ test("E5: abort & !terminal hang guard + LiveAgyProcess Hot reuse + WorkerReques
 	const resHang = await hangGuarded(testModel, normalizeContext({ systemPrompt: "S", tools: [], messages: [{ role: "user", content: "Hi", timestamp: 1 }] }), { signal: abort2.signal }).result();
 	assert.equal(resHang.stopReason, "aborted");
 
-	// 3) Real createAntigravityStream + guardThinkingOnlyEmptyStream + createWorkerRequestScope
-	const agyModel = ANTIGRAVITY_MODELS[0]!;
-	const makeMockPersistentAgy = (spawnsSpec: Array<Array<{ conversationId?: string; events: Record<string, unknown>[] }>>) => {
-		const spawns: Array<{ cwd: string; prompts: string[]; closed: boolean; closePromise: Promise<void>; kill: () => void }> = [];
-		let spawnIdx = 0;
-		const run: RunAntigravity = (_binary, _args, options) => {
-			const turns = spawnsSpec[spawnIdx++] ?? [];
-			let resolveClose!: () => void;
-			const closePromise = new Promise<void>((r) => { resolveClose = r; });
-			const rec = { cwd: options.cwd, prompts: [] as string[], closed: false, closePromise, kill: () => {} };
-			spawns.push(rec);
-			const script = `
-				const turns = ${JSON.stringify(turns)};
-				let turnIdx = 0;
-				let buf = "";
-				process.stdin.setEncoding("utf8");
-				const runTurn = () => {
-					const turn = turns[turnIdx++];
-					if (!turn) { process.exit(1); return; }
-					if (turn.conversationId) process.stdout.write(JSON.stringify({ event: "init", conversation_id: turn.conversationId }) + "\\n");
-					for (const ev of turn.events) process.stdout.write(JSON.stringify(ev) + "\\n");
-				};
-				process.stdin.on("data", (chunk) => {
-					buf += chunk;
-					let nl;
-					while ((nl = buf.indexOf("\\n")) !== -1) {
-						const line = buf.slice(0, nl).trim();
-						buf = buf.slice(nl + 1);
-						if (line) runTurn();
-					}
-				});
-				process.stdin.on("end", () => process.exit(0));
-			`;
-			const child = spawn(process.execPath, ["-e", script], { stdio: "pipe", windowsHide: true });
-			rec.kill = () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } };
-			child.once("close", () => { rec.closed = true; resolveClose(); });
-			const origWrite = child.stdin.write.bind(child.stdin);
-			child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
-				if (typeof chunk === "string") {
-					try { rec.prompts.push((JSON.parse(chunk.trim()) as { message?: { content?: string } }).message?.content ?? chunk); }
-					catch { rec.prompts.push(chunk); }
-				}
-				return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
-			}) as typeof child.stdin.write;
-			return child;
-		};
-		return { run, spawns };
-	};
-
-	const thinkingOnlyTurn = (convId: string, thinking: string, usage: Record<string, number>) => ({
-		conversationId: convId,
-		events: [
-			{ event: "step_update", step_update: { step_index: 0, state: "ACTIVE", step_type: "agent_response", thought_delta: thinking } },
-			{ event: "result", result: { status: "SUCCESS", response: "", conversation_id: convId, usage } },
-		],
-	});
-	const visibleTurn = (convId: string, text: string, usage: Record<string, number>) => ({
-		conversationId: convId,
-		events: [
-			{ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: text } },
-			{ event: "result", result: { status: "SUCCESS", response: text, conversation_id: convId, usage } },
-		],
-	});
-
-	// 3a) Single thinking-only under WorkerRequestScope: Hot reuse (1 spawn, nudge delta only), clean scope.close(), Turn 2 resets Cold
-	const hotCase = makeMockPersistentAgy([
-		[
-			thinkingOnlyTurn("conv-hot-1", "Silent thought", { input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, thinking_tokens: 30 }),
-			visibleTurn("conv-hot-1", "Recovered via hot delta", { input_tokens: 120, output_tokens: 20, cache_read_tokens: 90, thinking_tokens: 40 }),
-		],
-		[
-			visibleTurn("conv-cold-2", "Clean cold turn 2", { input_tokens: 150, output_tokens: 15, cache_read_tokens: 0 }),
-		],
-	]);
-	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of hotCase.spawns) s.kill(); });
-	const rawHotAgy = createAntigravityStream(hotCase.run, () => "/fake/agy");
-	const scopeHot = createWorkerRequestScope(guardThinkingOnlyEmptyStream(rawHotAgy));
-	const agyCtx1 = normalizeContext({ systemPrompt: "System rule", tools: [], messages: [{ role: "user", content: "First question", timestamp: 1 }] });
-	const mHot1 = await scopeHot.streamFn(agyModel, agyCtx1, { sessionId: "sess-e5-hot" }).result();
-	assert.equal(mHot1.stopReason, "stop");
-	assert.equal(mHot1.content[0]?.type === "text" ? mHot1.content[0].text : "", "Recovered via hot delta");
-	assert.equal(hotCase.spawns.length, 1, "Attempt 2 must reuse SAME LiveAgyProcess (Tier-1 Hot)");
-	assert.equal(hotCase.spawns[0]!.prompts.length, 2);
-	assert.ok(!hotCase.spawns[0]!.prompts[1]!.includes("System rule"), "Hot retry must send only the nudge delta");
-	assert.ok(hotCase.spawns[0]!.prompts[1]!.includes(EMPTY_THINKING_RETRY_NUDGE));
-	assert.equal(hotCase.spawns[0]!.closed, false, "parked live process stays alive until scope.close()");
-
-	const waitForRemoved = async (targetPath: string, timeoutMs = 2000): Promise<void> => {
-		const deadline = Date.now() + timeoutMs;
-		while (existsSync(targetPath) && Date.now() < deadline) {
-			await new Promise((r) => setTimeout(r, 25));
-		}
-	};
-
-	// Verify offer?.message === message identity held so scope.close() disposes it!
-	scopeHot.close();
-	await hotCase.spawns[0]!.closePromise;
-	await waitForRemoved(hotCase.spawns[0]!.cwd);
-	assert.equal(existsSync(hotCase.spawns[0]!.cwd), false, "scope.close() must dispose parked process & remove cwd");
-
-	// Turn 2 with persisted history (no nudge) resets cleanly to Cold
-	const agyCtx2 = normalizeContext({
-		systemPrompt: "System rule",
-		tools: [],
-		messages: [{ role: "user", content: "First question", timestamp: 1 }, mHot1, { role: "user", content: "Follow-up", timestamp: 2 }],
-	});
-	const scopeHot2 = createWorkerRequestScope(guardThinkingOnlyEmptyStream(rawHotAgy));
-	const mHot2 = await scopeHot2.streamFn(agyModel, agyCtx2, { sessionId: "sess-e5-hot" }).result();
-	assert.equal(mHot2.stopReason, "stop");
-	assert.equal(hotCase.spawns.length, 2, "Turn 2 starts clean Cold session");
-	assert.ok(!hotCase.spawns[1]!.prompts[0]!.includes(EMPTY_THINKING_RETRY_NUDGE), "nudge must not leak to Turn 2");
-	scopeHot2.close();
-	await hotCase.spawns[1]!.closePromise;
-
-	// 3b) Double thinking-only under WorkerRequestScope: retireWorkerContinuation disposes parked LiveAgyProcess IMMEDIATELY!
-	const leakCase = makeMockPersistentAgy([
-		[
-			thinkingOnlyTurn("conv-leak-1", "Thought 1", { input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, thinking_tokens: 20 }),
-			thinkingOnlyTurn("conv-leak-1", "Thought 2", { input_tokens: 120, output_tokens: 0, cache_read_tokens: 90, thinking_tokens: 45 }),
-		],
-	]);
-	t.after(async () => { await disposeAllAntigravitySessions(); for (const s of leakCase.spawns) s.kill(); });
-	const scopeLeak = createWorkerRequestScope(guardThinkingOnlyEmptyStream(createAntigravityStream(leakCase.run, () => "/fake/agy")));
-	const leakRes = await scopeLeak.streamFn(agyModel, agyCtx1, { sessionId: "sess-e5-leak" }).result();
-	assert.equal(leakRes.stopReason, "error");
-	assert.equal(leakRes.errorMessage, EMPTY_THINKING_TWICE_ERROR);
-	assert.equal(leakCase.spawns.length, 1);
-	// Must be retired and closed IMMEDIATELY — BEFORE scopeLeak.close()!
-	await leakCase.spawns[0]!.closePromise;
-	await waitForRemoved(leakCase.spawns[0]!.cwd);
-	assert.equal(leakCase.spawns[0]!.closed, true, "retireWorkerContinuation must kill parked LiveAgyProcess immediately on double thinking-only");
-	assert.equal(existsSync(leakCase.spawns[0]!.cwd), false, "parked session cwd must be removed immediately");
-	scopeLeak.close();
 });
 
 test("zero-thinking empty stop retries with empty-response nudge and fails with distinct message on repeat", async () => {

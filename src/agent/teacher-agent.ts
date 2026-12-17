@@ -1,5 +1,7 @@
-import { Agent } from "@earendil-works/pi-agent-core";
 import type { AfterToolCallContext, AgentEvent, AgentMessage, AgentTool, AgentTurnContext, AgentTurnDecision, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { createAppAgent } from "./app-agent.ts";
+import { ANTIGRAVITY_PROVIDER } from "./antigravity/constants.ts";
+import type { AcpFrontendOptions } from "./antigravity/acp-agent.ts";
 import { invalidInputResult, questionResult } from "./tool-execute.ts";
 import { providerEventObserver } from "./provider-events.ts";
 import {
@@ -13,7 +15,7 @@ import {
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { PATHS } from "../../config.ts";
 import { APP_IDENTITY, piEngineFor, type PiEngine } from "./models.ts";
-import { effectivePromptSegments } from "./prompt-segments.ts";
+import { effectivePromptSegments, SAVED_SESSION_EVIDENCE_SEGMENT } from "./prompt-segments.ts";
 import {
 	askUserQuestionTool,
 	createProberTools,
@@ -27,15 +29,18 @@ import { practiceTools, createPracticeGate, type PracticeGate, type PracticeTool
 import { pluginProblemTools, isPluginProblemPoseAcknowledgment, type NativePluginProblemContribution } from "./plugin-problem-tools.ts";
 import { healToolRecord, withArgumentHeal } from "./tools/heal.ts";
 import { sendToUserApplies, sendToUserTool } from "./tools/send-to-user.ts";
+import { createQuerySessionsTool } from "./tools/query-sessions.ts";
+import { createGrepSessionsTool, GREP_SESSIONS_TOOL } from "./tools/grep-sessions.ts";
+import type { SessionMemory } from "../core/session-evidence.ts";
 import { deliveryRule, makeNarrationGuard, narrationGuardApplies } from "./narration-guard.ts";
 import { makeSingleQuestionGuard } from "./single-question-guard.ts";
 import type { TeacherQuestionMode } from "../core/settings.ts";
 import { createReadTool, readTool } from "./tools/read.ts";
 import { quizInputObject, quizInputProblems } from "../core/question-core.ts";
-import { QUESTION_TOOLS, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
+import { QUESTION_TOOLS, QUERY_SESSIONS_TOOL, TOGGLEABLE_TOOLS, type EnabledTools } from "../core/pending.ts";
 import { appendLanguageDirective } from "../core/language.ts";
 import type { PluginToolContext } from "../core/plugins.ts";
-import { toLlmMessages, nativeInputCause, needsContinuation, answeredQuestionType, tailIgnoringSideQuestions, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL, sendToUserText, isFinalSendToUser, type LhMessage } from "../core/native-messages.ts";
+import { toLlmMessages, nativeInputCause, needsContinuation, answeredQuestionType, tailIgnoringNeutralMarkers, PRACTICE_PROBLEM_TOOL, SEND_TO_USER_TOOL, sendToUserText, isFinalSendToUser, type LhMessage } from "../core/native-messages.ts";
 import { derivePlanStatusesLh, derivedNodeStatus, type PlanTree } from "../core/contracts/plan.ts";
 import { readPluginQuestionMessageAnnotation } from "../core/plugin-questions.ts";
 import { CLAUDE_CODE_PROVIDER } from "./claude-code/constants.ts";
@@ -83,7 +88,7 @@ export type AgentKind = "prober" | "teacher" | "practice";
 /** Reserve conversation builtins even when role/mechanics/settings gates hide them.
  * New builtin names must join this catalog; actual turn tools are reserved too. */
 export const CONVERSATION_TOOL_NAMES = Object.freeze([
-	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, "probe_done", "read", "ls", "find", "grep", "show_image",
+	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, QUERY_SESSIONS_TOOL, GREP_SESSIONS_TOOL, "probe_done", "read", "ls", "find", "grep", "show_image",
 	"plan_init", "list_sessions", "list_propositions", "problem", "conclude", "amend_conclude", sendToUserTool.name,
 ] as const);
 
@@ -92,35 +97,20 @@ export const CONVERSATION_TOOL_NAMES = Object.freeze([
 // mirrors this loader's rules, shared/ included). The agent imports it for
 // the static-file seam; the local fragment discovery helpers are retired.
 
-/** Exported for tests: assert what composes into the model's prompt.
- *  Composition order: shared base → shared/ fragments (both agents, the
- *  sources-v1 seam for cross-agent doctrine) → the agent's own fragments.
- *
- *  P2 reconciliation (2026-09-19): composition is DELEGATED to the store
- *  module's effectivePromptSegments — one canonical segment-discovery
- *  rule (its listSourceSegments mirrors this loader's, now including
- *  shared/) — so per-segment OVERRIDES ride the same path: a segment
- *  whose switch is ON and whose override file exists composes the
- *  override text instead of the source. `switches` is the settings
- *  record's agent.prompts map (absent key = off), threaded per turn via
- *  AgentBuildOptions.promptSwitches; a switches-less call composes pure
- *  source (byte-identical to the pre-refactor loader — pinned in
- *  tests/prompt-overrides.test.ts). Overrides are a static-file read
- *  through config paths, not request state — the store import carries no
- *  chat/job machinery. */
-export function composeInstructions(kind: AgentKind, switches?: Record<string, boolean>): string {
+/** Compose source/override segments in discovery order. Tool-gated doctrine
+ * follows actual registration, including any override at that segment key. */
+export function composeInstructions(kind: AgentKind, switches?: Record<string, boolean>, hasSessionMemory = false): string {
 	const segments = effectivePromptSegments(kind, switches ?? {});
 	return segments
+		.filter(segment => hasSessionMemory || segment.path !== SAVED_SESSION_EVIDENCE_SEGMENT)
 		.map((s) => (s.enabled ? s.overrideText! : s.sourceText))
 		.map((t) => t.trim())
 		.filter(Boolean)
 		.join("\n\n---\n\n");
 }
 
-// The switch-free source composition, cached per kind (module-load once).
-// With promptSwitches provided, baseAgentOptions composes FRESH per turn —
-// an override file written while its switch is ON must flip the next
-// turn's composition; the cache serves only the switches-less path.
+// Cache bare source composition per kind. Live turns re-read override files;
+// any agent with the session memory tools also composes the gated fragment.
 const composedInstructions: Record<AgentKind, string> = {
 	prober: composeInstructions("prober"),
 	teacher: composeInstructions("teacher"),
@@ -138,6 +128,12 @@ export interface AgentBuildOptions {
 	engine?: PiEngine;
 	callPurpose?: { background: boolean };
 	requestCycle?: ChatGPTRequestCycle;
+	/** Native session cache authority remains with the server-owned record. */
+	acpResume?: Pick<AcpFrontendOptions, "resume" | "invalidateResume" | "historyHandoff">;
+	/** Tentative context is consumed only when the native prompt was sent. */
+	onNativePromptDispatched?: (messages: readonly AgentMessage[]) => void;
+	/** Offline ACP transport fixture, analogous to an injected Pi stream. */
+	runAcp?: AcpFrontendOptions["runAcp"];
 	/** The initial transcript, as pi messages (the record IS agent state). */
 	messages?: AgentMessage[];
 	/** Money channel: one call per model request. */
@@ -160,15 +156,14 @@ export interface AgentBuildOptions {
 		questionTypes?: readonly NativePluginQuestionContribution[];
 		problemTypes?: readonly NativePluginProblemContribution[];
 	};
-	/** The resolved per-user tool toggles (core/pending EnabledTools — the
-	 *  2026-09-19 P2 bridge: Platform's chat-handler passes
-	 *  effective.agent.tools; the factories drop any tool explicitly false.
-	 *  THE DEFINITIVE toggleable set is TOGGLEABLE_TOOLS (job tools only);
-	 *  the filtering is generic, but writes validate against the list). */
+	/** Per-user tool settings from chat-handler. An explicit false hides
+	 *  the affected builtin; the main-session memory tools share one switch. */
 	toolToggles?: EnabledTools;
 	/** Optional Teacher quizzing mode ("choice" | "free" | "adaptive").
 	 *  Absent falls back to toolToggles.explain. Ignored by Prober/Practice. */
 	teachQuestionMode?: TeacherQuestionMode;
+	/** Host read ports supplied together, only for main session turns. */
+	sessionMemory?: SessionMemory;
 	/** Per-segment system-prompt override SWITCHES (the settings record's
 	 *  agent.prompts map, absent key = off — same keys the settings routes
 	 *  and effectivePromptSegments use). Provided → the prompt composes
@@ -373,7 +368,7 @@ export function isCleanPlanInitResult(message: AgentMessage): boolean {
 }
 
 export function isAwaitingFirstTeachingCheck(messages: readonly AgentMessage[]): boolean {
-	const tail = tailIgnoringSideQuestions(messages);
+	const tail = tailIgnoringNeutralMarkers(messages);
 	const last = tail.at(-1);
 	if (last?.role !== "user") return false;
 	let planInitIndex = -1;
@@ -550,7 +545,7 @@ function createTurnCompletionRecovery(
 	fallbackTree?: PlanTree,
 ) {
 	if (kind === "practice" || provider === CLAUDE_CODE_PROVIDER) return undefined;
-	const tail = tailIgnoringSideQuestions(messages);
+	const tail = tailIgnoringNeutralMarkers(messages);
 	const last = tail.at(-1);
 	const pauseRequested = isExplicitPauseRequest(last);
 	const isAnswerMode =
@@ -828,13 +823,11 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 	const stopper = makeQuestionStopper(kind);
 	const narrationGuard = narrationGuardApplies(kind, engine.model, opts.tools !== undefined);
 	const narrationHooks = narrationGuard ? makeNarrationGuard() : undefined;
-	const composedPrompt = opts.promptSwitches
-		? composeInstructions(kind, opts.promptSwitches)
-		: composedInstructions[kind]!;
 	const offersOutput = sendToUserApplies(kind, engine.model, opts.tools !== undefined);
-	const builtinPrompt = offersOutput ? `${composedPrompt}\n\n---\n\n${deliveryRule(narrationGuard)}` : composedPrompt;
 	// Bind native read and preserve the kind/model-aware Claude output gate
 	// before resolving additive plugins. Explicit registries remain caller-owned.
+	const memory = opts.tools === undefined && opts.chatId && opts.toolToggles?.[QUERY_SESSIONS_TOOL] !== false
+		? opts.sessionMemory : undefined;
 	const builtinTools = [
 		...tools.map((tool) => tool.name === "read" && tool.execute === readTool.execute
 			? { ...tool, execute: createReadTool(engine.model).execute as AgentTool<any>["execute"] }
@@ -842,7 +835,12 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		...(offersOutput
 			? [withArgumentHeal(sendToUserTool)]
 			: []),
+		...(memory ? [createQuerySessionsTool(memory.query), createGrepSessionsTool(memory.grep)] : []),
 	];
+	const composedPrompt = opts.promptSwitches || memory
+		? composeInstructions(kind, opts.promptSwitches, !!memory)
+		: composedInstructions[kind]!;
+	const builtinPrompt = offersOutput ? `${composedPrompt}\n\n---\n\n${deliveryRule(narrationGuard)}` : composedPrompt;
 	const builtinToolNames = new Set<string>([...CONVERSATION_TOOL_NAMES, ...builtinTools.map((t) => t.name)]);
 	const contributions = opts.tools === undefined && opts.chatId && opts.pluginContributions
 		? opts.pluginContributions({ chatId: opts.chatId, agent: kind }, [...CONVERSATION_TOOL_NAMES, ...builtinTools.map(tool => tool.name)])
@@ -883,7 +881,8 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		opts.planTree ?? fallbackTree,
 	);
 	const thinkingRecovery = opts.requestCycle ? createThinkingOnlyTurnRecovery() : undefined;
-	const agent = new Agent({
+	const nativeAcp = engine.model.provider === ANTIGRAVITY_PROVIDER;
+	const agent = createAppAgent({
 		identity: APP_IDENTITY,
 		sessionId: opts.chatId,
 		initialState: {
@@ -970,6 +969,17 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 				throw error;
 			}
 		},
+	}, {
+		chatId: opts.chatId, onUsage: opts.onUsage, runAcp: opts.runAcp, ...opts.acpResume,
+		// Main tutoring/practice turns must actually reply or call a LearnHarness
+		// tool. Background and worker adapters have independent completion rules.
+		requireVisibleReply: nativeAcp && !!opts.chatId,
+		onPromptDispatched: opts.onNativePromptDispatched,
+		...(questionLedger ? {
+			annotatedQuestionToolNames: questionLedger.tools.map(tool => tool.name),
+			attestAnnotatedQuestionAck: (assistant, call, result) => questionLedger.attestNativeAck(assistant, call, result),
+		} : {}),
+		normalizeAssistant: (message) => normalizeEmptyLengthResponse(message, engine.model),
 	});
 	questionLedger?.bind(agent);
 	if (recovery || thinkingRecovery) {
@@ -980,7 +990,9 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			if (!ownedByAnswerRecovery) thinkingRecovery?.observe(event.message);
 		});
 	}
-	if (opts.onUsage) {
+		// ACP reports aggregate prompt usage after streamed tool-call snapshots
+	// have settled; its dedicated callback, not each snapshot, owns billing.
+	if (opts.onUsage && !nativeAcp) {
 		agent.subscribe((event: AgentEvent) => {
 			if (event.type === "message_end" && event.message.role === "assistant" && "usage" in event.message) {
 				// A cancelled call is not a billed step (partial/estimated

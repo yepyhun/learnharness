@@ -55,6 +55,13 @@ async function chromeExecutable(supplied) {
 		: "Plugin browser smoke: Chrome stable is unavailable. Supply options.executablePath pointing to an installed browser; this smoke never downloads Chromium.");
 }
 
+// These two switches cancel their settings reads on unmount. Wait for
+// both to be ready before leaving the default tab.
+async function waitForProviderSettings(page) {
+	await Promise.all(["antigravity", "claude-code"].map(id =>
+		page.waitForSelector(`[data-testid="${id}-installation"] [role="switch"]:not(:disabled)`)));
+}
+
 /** Page-origin pickers own the main pane, never the sidebar or a modal. */
 export async function assertPaneKnowledgePicker(page) {
 	const geometry = await page.$eval(KNOWLEDGE_OVERLAY, overlay => {
@@ -259,8 +266,15 @@ export async function verifyPluginBrowser(url, options = {}) {
 	const openPlugins = async (waitForPlugin = true) => {
 		await page.waitForSelector('aside[aria-hidden="false"]', { visible: true });
 		await page.locator('[data-testid="settings-entry"]').click();
+		await waitForProviderSettings(page);
 		await page.locator('[data-testid="settings-nav-plugins"]').click();
 		if (waitForPlugin) await page.waitForSelector(`${TOGGLE}:not(:disabled)`, { visible: true });
+	};
+	const openProofSettings = async () => {
+		const update = page.waitForResponse(response => new URL(response.url()).pathname === "/api/plugin-catalog/native-smoke/update" && response.ok());
+		await page.locator('main button[aria-label="Plugin settings"]').click();
+		await page.waitForSelector('[data-testid="section-plugin-native-smoke"]', { visible: true });
+		await (await update).buffer();
 	};
 	const closeSettings = async () => {
 		await page.locator('[data-testid="settings-close"]').click();
@@ -481,14 +495,14 @@ export async function verifyPluginBrowser(url, options = {}) {
 		const sentinel = await page.$(`${markdownOutput(scope)} [data-smoke-markdown-sentinel]`);
 		const customBaseline = await page.$eval(markdownRoot(scope), root => Number(root.dataset.customMounts));
 		const observation = await page.evaluateHandle(selector => {
-			const output = document.querySelector(selector), state = { pendingObserved: false, svgObserved: false };
-			const observer = new MutationObserver(() => { state.pendingObserved ||= !!output.querySelector('[aria-busy="true"]'); state.svgObserved ||= !!output.querySelector("svg"); });
+			const output = document.querySelector(selector), state = { svgObserved: false };
+			const observer = new MutationObserver(() => { state.svgObserved ||= !!output.querySelector('[data-testid="md-mermaid"] svg')?.textContent.includes("Updated finish"); });
 			observer.observe(output, { subtree: true, childList: true, attributes: true }); return { state, observer };
 		}, markdownOutput(scope));
 		await markdownAction(scope, "race"); await waitMarkdownPlain(scope);
 		const raced = await observation.evaluate(({ state, observer }) => { observer.disconnect(); return state; }); await observation.dispose();
 		evidence.markdown.push({ scope, label: "diagram update superseded by latest plain snapshot", ...raced, latestPlainRetained: true });
-		assert.equal(raced.pendingObserved, true, "The race proof must observe real async Mermaid work before accepting the latest plain snapshot; an unrendered batched update is not evidence");
+		assert.equal(raced.svgObserved, true, "The updated Mermaid diagram must mount before the plain snapshot replaces it");
 		await markdownAction(scope, "formatted"); await assertStaticFormatted(scope, customBaseline);
 		await screenshot(`markdown-${scope}-formatted`);
 		await markdownAction(scope, "invalid");
@@ -640,8 +654,7 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await page.waitForSelector('[data-testid="plugin-model-menu"]', { visible: true });
 		await page.keyboard.press("Escape");
 		await page.waitForSelector('[data-testid="plugin-model-menu"]', { hidden: true });
-		await page.locator('main button[aria-label="Plugin settings"]').click();
-		await page.waitForSelector('[data-testid="section-plugin-native-smoke"]', { visible: true });
+		await openProofSettings();
 		await page.locator('[data-testid="section-plugin-native-smoke"] [role="switch"]').click();
 		await page.waitForSelector('[data-testid="section-plugin-native-smoke"] [role="switch"][aria-checked="true"]');
 		await closeSettings();
@@ -803,8 +816,12 @@ export async function verifyPluginBrowser(url, options = {}) {
 		assert.deepEqual(rail, { width: 36, height: 36, left: 8, top: 8, pointerEvents: "none", buttonPointerEvents: "auto", gapIntercepted: false });
 		evidence.assertions.push("Graph rail matches native 36px controls/8px padding and transparent gaps pass through to the graph");
 		const railButton = await page.$('[data-testid="plugin-graph-actions"] button');
-		const railBounds = await railButton.boundingBox();
-		await page.mouse.move(railBounds.x + railBounds.width / 2, railBounds.y + railBounds.height / 2);
+		await page.waitForFunction(button => {
+			const rail = button.closest('[data-testid="plugin-graph-actions"]');
+			const { x, y, width, height } = button.getBoundingClientRect();
+			return rail.scrollHeight > rail.clientHeight && button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+		}, { timeout: timeoutMs }, railButton);
+		await railButton.hover();
 		await page.mouse.wheel({ deltaY: 500 });
 		await page.waitForFunction(() => document.querySelector('[data-testid="plugin-graph-actions"]').scrollTop > 0);
 		await page.$eval('[data-testid="plugin-graph-actions"]', element => { element.scrollTop = 0; });
@@ -885,17 +902,25 @@ export async function verifyPluginBrowser(url, options = {}) {
 		const retainedPicker = await page.$(KNOWLEDGE_OVERLAY);
 		const retainedSelection = await page.$(selectedPremise);
 		const pickerFocus = await page.evaluateHandle(() => document.activeElement);
-		// The sidebar is isolated by the picker. Use the existing global command,
-		// not a synthetic click into the inactive background.
+		// Use the global command so focus starts in the main-pane picker.
 		await chord(",");
 		await page.waitForSelector('[data-testid="settings-dialog"]', { visible: true });
+		await waitForProviderSettings(page);
 		assert.equal(await page.$$eval('[data-testid="settings-dialog"]', nodes => nodes.length), 1);
-		assert.equal(await retainedPicker.evaluate(overlay => overlay.isConnected && !!overlay.closest("[inert]") && getComputedStyle(overlay).display !== "none"), true, "Fresh Settings must cover the same painted picker, not close/remount it");
+		// A main-pane picker is part of the background page. The modal
+		// hides that page from assistive technology and traps focus.
+		await page.waitForFunction(overlay => overlay.isConnected && !!overlay.closest('[inert], [aria-hidden="true"]'), { timeout: timeoutMs }, retainedPicker);
+		assert.equal(await retainedPicker.evaluate(overlay => overlay.isConnected && !!overlay.closest('[inert], [aria-hidden="true"]') && getComputedStyle(overlay).display !== "none"), true, "Fresh Settings must cover the same painted picker, not close/remount it");
 		assert.equal(await retainedSelection.evaluate(input => input.isConnected && input.checked), true);
 		assert.equal(await page.$eval('[data-testid="settings-dialog"]', dialog => {
 			const bounds = dialog.getBoundingClientRect();
 			return dialog.contains(document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2));
 		}), true, "Fresh Settings opens above the retained picker");
+		assert.equal(await pickerFocus.evaluate(input => {
+			if (!input?.isConnected || !input.closest('[data-testid="chain-table-overlay"]')) return false;
+			input.focus({ preventScroll: true });
+			return document.querySelector('[data-testid="settings-dialog"]').closest('[role="dialog"]').contains(document.activeElement);
+		}), true, "Settings must trap focus when the covered picker tries to take it");
 		await assertKnowledge("Settings covers the picker without clearing controlled IDs", [KNOWLEDGE.premiseId], 1);
 		await screenshot("foreground-newer-settings");
 		// Passive help must paint above its owning modal without becoming an
@@ -918,9 +943,9 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await page.waitForSelector('[data-testid="settings-dialog"]', { hidden: true });
 		await page.mouse.move(0, 0);
 		await page.waitForFunction(input => document.activeElement === input, { timeout: timeoutMs }, pickerFocus);
-		assert.equal(await retainedPicker.evaluate((overlay, selector) => overlay.isConnected && document.querySelector(selector) === overlay && !overlay.closest("[inert]"), KNOWLEDGE_OVERLAY), true);
+		assert.equal(await retainedPicker.evaluate((overlay, selector) => overlay.isConnected && document.querySelector(selector) === overlay && !overlay.closest('[inert], [aria-hidden="true"]'), KNOWLEDGE_OVERLAY), true);
 		assert.equal(await retainedSelection.evaluate(input => input.isConnected && input.checked), true, "Resuming the same picker retains the actual selection control");
-		await assertFullWindowPicker();
+		await assertPaneKnowledgePicker(page);
 		await assertKnowledge("closing fresh Settings resumes the mounted picker and its controlled selection", [KNOWLEDGE.premiseId], 1);
 		await screenshot("foreground-settings-picker-resumed");
 		evidence.foreground.push({ label: "Fresh Settings nests above the same picker and returns focus on close", pickerRetained: true, selectionRetained: true, focusRestored: true, ids: [KNOWLEDGE.premiseId] });
@@ -930,7 +955,7 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await page.locator(`${MOUNT} [data-testid="practice-props-clear"]`).click();
 		await assertKnowledge("main selection cleared explicitly after Settings dismissal proof", [], 2);
 		await health();
-		evidence.assertions.push("Global Mod+, opens absent Settings above the same painted/inert picker; its passive tooltip paints in the owned portal and does not intercept the single Escape closing Settings; the mounted picker selection and eligible focus resume, and the next Escape closes only picker");
+		evidence.assertions.push("Global Mod+, opens Settings over the retained picker and keeps focus inside Settings; its passive tooltip paints in the owned portal and does not intercept the single Escape closing Settings; the mounted picker selection and eligible focus resume, and the next Escape closes only picker");
 
 		evidence.stage = "custom Settings-origin picker foreground";
 		await openPlugins();
@@ -1028,7 +1053,12 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await screenshot("lesson-renderers");
 		evidence.assertions.push("External ESM renders lesson fences/metadata, persisted native tool results and separate worker-result markers without a model request");
 		await openProof();
-		assert.equal(await page.$eval(markdownRoot("view"), root => Number(root.dataset.customMounts)), 1, "Ordinary stored teaching Markdown still invokes its registered code-block renderer exactly once");
+		// Virtual transcript rows can remount. There must be exactly one live
+		// renderer while visible, and every registration must clean up on exit.
+		const fenceMounts = await page.$eval(markdownRoot("view"), root => Number(root.dataset.customMounts));
+		const fences = await page.$eval('[data-peak-fences]', node => ({ peak: Number(node.dataset.peakFences), cleanups: Number(node.dataset.fenceCleanups) }));
+		assert.ok(fenceMounts >= 1);
+		assert.deepEqual(fences, { peak: 1, cleanups: fenceMounts });
 
 		// This stage uses only the public backend context and real same-origin
 		// settings/provider/activity routes. The fixture provider is SERVER-side
@@ -1057,9 +1087,14 @@ export async function verifyPluginBrowser(url, options = {}) {
 		};
 		const setConcurrency = async value => {
 			// Exercise the main-header gear deep-link, then the real Agent tab.
-			await page.locator('main button[aria-label="Plugin settings"]').click();
-			await page.waitForSelector('[data-testid="section-plugin-native-smoke"]', { visible: true });
+			await openProofSettings();
+			// The Agent tab loads prompt switches on mount and after saving.
+			// Await each read before replacing it or closing its owner.
+			const promptRead = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/settings/prompts" && response.request().method() === "GET" && response.ok()).then(response => response.buffer());
+			const initialPrompts = promptRead();
 			await page.locator('[data-testid="settings-nav-agent"]').click();
+			await initialPrompts;
+			const refreshedPrompts = promptRead();
 			await page.waitForSelector(CONCURRENCY_INPUT, { visible: true });
 			const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/settings/agent" && response.request().method() === "PUT");
 			await page.locator(CONCURRENCY_INPUT).fill(String(value));
@@ -1074,6 +1109,7 @@ export async function verifyPluginBrowser(url, options = {}) {
 			assert.equal(record.settings?.agent?.workerRequestConcurrency, value, "GET must confirm the UI's stored numeric override");
 			assert.equal(await page.$eval(CONCURRENCY_INPUT, input => input.value), String(value));
 			evidence.settingsWrites.push({ value, record });
+			await refreshedPrompts;
 			await closeSettings();
 			await health();
 		};
@@ -1108,6 +1144,7 @@ export async function verifyPluginBrowser(url, options = {}) {
 		evidence.stage = "Settings native number Escape retention and canonical acknowledgment";
 		await chord(",");
 		await page.waitForSelector('[data-testid="settings-dialog"]', { visible: true });
+		await waitForProviderSettings(page);
 		const settingsRecord = () => page.evaluate(async () => {
 			const response = await fetch("/api/settings");
 			if (!response.ok) throw new Error("Native-number verification Settings GET failed: " + response.status);
@@ -1367,7 +1404,11 @@ export async function verifyPluginBrowser(url, options = {}) {
 		assert.ok(await page.$('[data-testid="stats-thinking"]'), "Host model-thinking control remains present");
 		assert.ok(await page.$('[data-testid="dictation-toggle"]'), "Host microphone remains present");
 		const draftText = "  exact offline answer\n\tsecond line  \n";
-		await page.locator(questionEditor).fill(draftText);
+		// Insert the multiline draft as a paste. Synthetic Enter keystrokes
+		// would test submit shortcuts instead of exact draft retention.
+		await page.focus(questionEditor);
+		await page.keyboard.sendCharacter(draftText);
+		assert.equal(await page.$eval(questionEditor, node => node.value), draftText);
 		await page.$eval(questionEditor, node => node.setSelectionRange(3, 8));
 		const editor = await page.$(questionEditor);
 		const beforeFold = await editor.evaluate(node => ({ mount: node.dataset.mount, value: node.value, start: node.selectionStart, end: node.selectionEnd, publishes: node.dataset.publishes }));
@@ -1417,9 +1458,10 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await editor.evaluate(node => node.setSelectionRange(node.value.length, node.value.length));
 		await page.keyboard.press("Tab");
 		assert.equal(await editor.evaluate(node => document.activeElement === node && node.dataset.tabs === "1"), true, "Plain Tab must invoke the current plugin editor once rather than native/global focus traversal");
-		await page.keyboard.press("Enter");
+		await page.keyboard.down("Shift");
+		try { await page.keyboard.press("Enter"); } finally { await page.keyboard.up("Shift"); }
 		const expectedAnswer = draftText + "\t\n";
-		assert.equal(await editor.evaluate(node => node.value), expectedAnswer, "Unclaimed Enter edits the textarea instead of submitting");
+		assert.equal(await editor.evaluate(node => node.value), expectedAnswer, "Shift+Enter edits the textarea instead of submitting");
 		const hostThinking = "Host thinking stays separate from the exact answer.";
 		await page.locator(`${questionDock} [contenteditable="true"][aria-label="Your thinking"]`).fill(hostThinking);
 		await editor.focus();
@@ -1451,7 +1493,8 @@ export async function verifyPluginBrowser(url, options = {}) {
 		assert.equal(await page.$eval(`[data-smoke-question-answered=${JSON.stringify(predict.questionId)}]`, node => node.textContent), expectedAnswer);
 		const reviewed = await admissionCall("question-status");
 		evidence.questionProvider = reviewed;
-		assert.deepEqual(reviewed.counts, { requests: 2, poses: 1, reviews: 1, completed: 2 });
+		assert.deepEqual(reviewed.counts, { requests: 3, poses: 1, reviews: 1, completed: 3 });
+		assert.deepEqual(reviewed.requests.map(request => request.phase), ["predict", "review", "prediction-recovery"]);
 		assert.ok(reviewed.requests.every(request => request.stream && request.model === QUESTION.model && (!request.authenticated || request.keylessPlaceholder) && !request.modelHistoryHasQuestionMetadata), "Native keyless adapter may send only its public not-needed placeholder, never an account credential or app question metadata: " + JSON.stringify(reviewed));
 		assert.ok(reviewed.requests[0].tools.includes(QUESTION.predictTool) && reviewed.requests[0].tools.includes(QUESTION.checkTool), "Teach-only question types must be contributed to the real native teacher");
 		assert.match(reviewed.requests[1].reviewContent, /plugin-question/);
@@ -1490,7 +1533,7 @@ export async function verifyPluginBrowser(url, options = {}) {
 		assert.notEqual(check.questionId, predict.questionId);
 		assert.equal(checkRecord.messages.filter(message => message.details?.kind === "plugin-question").length, 1, "Unanswered check must not create a learner result");
 		const beforeDisableQuestion = await admissionCall("question-status");
-		assert.deepEqual(beforeDisableQuestion.counts, { requests: 3, poses: 2, reviews: 1, completed: 3 });
+		assert.deepEqual(beforeDisableQuestion.counts, { requests: 4, poses: 2, reviews: 1, completed: 4 });
 		await assertPrivateQuestionBoundary();
 		await screenshot("question-check-revealed");
 		await Promise.all(questionWireReads);
@@ -1522,15 +1565,16 @@ export async function verifyPluginBrowser(url, options = {}) {
 		await verifySessionExtensions({ page, evidence, admissionCall, openProof, health, screenshot, chord, timeoutMs });
 
 		evidence.stage = "UI disable and package unavailability";
-		await markdownAction("view", "formatted"); await assertStaticFormatted("view", 1);
+		await markdownAction("view", "formatted"); await assertStaticFormatted("view", fenceMounts);
 		const disabledMarkdownView = await page.$(markdownRoot("view"));
 		await page.locator(`${MOUNT} button[title="Open static Markdown dialog"]`).click();
 		await page.waitForSelector('[role="dialog"][aria-label="Static Markdown dialog proof"]', { visible: true });
-		await markdownAction("dialog", "formatted"); await assertStaticFormatted("dialog", 1);
+		await markdownAction("dialog", "formatted"); await assertStaticFormatted("dialog", fenceMounts);
 		const disabledMarkdownDialog = await page.$(markdownRoot("dialog"));
 		// Global Settings is independent of the plugin dialog being unloaded.
 		await chord(",");
 		await page.waitForSelector('[data-testid="settings-dialog"]', { visible: true });
+		await waitForProviderSettings(page);
 		await page.locator('[data-testid="settings-nav-plugins"]').click();
 		await page.waitForSelector(`${TOGGLE}:not(:disabled)`, { visible: true });
 		await toggle(false);
@@ -1822,7 +1866,8 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 			semanticDisplay: getComputedStyle(node.querySelector('[data-plugin-session-surface]')).display,
 			semanticBounds: box(node.querySelector('[data-plugin-session-surface]')),
 			topbar: box(document.querySelector("main header")), sidebar: box(document.querySelector("aside")),
-			visibleTitle: node.querySelector("h2")?.textContent, closeVisible: !!node.querySelector('button[aria-label="Close"]'),
+			regionTitle: node.querySelector('[data-plugin-session-surface][role="region"]')?.getAttribute("aria-label"),
+			frameTitle: node.querySelector('[data-plugin-session-surface-frame]')?.getAttribute("aria-label"), closeVisible: !!node.querySelector('button[aria-label="Close"]'),
 			composerCovered: !!document.querySelector('[data-testid="composer"]')?.closest("[inert]") };
 	});
 	evidence.sessionExtensions.push({ label: "surface body geometry", ...regionBounds });
@@ -1832,12 +1877,15 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 		`Surface must fill the actual native session body boundary (${dimension}): ${JSON.stringify(regionBounds)}`);
 	assert.ok(regionBounds.region.y >= regionBounds.topbar.bottom - 1, "Surface must not cover native topbar");
 	assert.ok(regionBounds.region.x >= regionBounds.sidebar.right - 1, "Surface must not cover sidebar");
-	assert.equal(regionBounds.visibleTitle, "Session extension proof"); assert.equal(regionBounds.closeVisible, true);
+	assert.equal(regionBounds.regionTitle, "Session extension proof");
+	assert.equal(regionBounds.frameTitle, regionBounds.regionTitle);
+	assert.equal(regionBounds.closeVisible, true);
 	assert.equal(regionBounds.composerCovered, true, "Covered native input must not remain interactive");
 	await action("nested");
 	await page.waitForSelector('[data-smoke-session-surface="1"]', { visible: true });
 	assert.equal(await parent.evaluate(input => input.isConnected && input.value === "Parent DOM draft survives nested coverage" && !!input.closest("[inert]")), true);
 	await chord(","); await page.waitForSelector('[data-testid="settings-dialog"]', { visible: true });
+	await waitForProviderSettings(page);
 	assert.equal(await page.$eval('[data-testid="settings-dialog"]', dialog => { const b = dialog.getBoundingClientRect(); return dialog.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)); }), true, "Global Settings must paint above surfaces");
 	await page.keyboard.press("Escape"); await page.waitForSelector('[data-testid="settings-dialog"]', { hidden: true });
 	assert.equal(await page.$$eval(nativeSurface, nodes => nodes.length), 2, "Settings Escape must not close either surface");
@@ -1882,7 +1930,7 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	const sent = post("text"); await page.locator(send).click(); const delivered = await sent;
 	assert.equal(delivered.status(), 200); const deliveredInput = JSON.parse(delivered.request().postData()).input;
 	assert.equal(deliveredInput.text, ""); assert.deepEqual(deliveredInput.images, [failedArm.answer]);
-	state = await waitStatus(state => accepted(state).length === 1);
+	state = await waitStatus(state => state.pending === 1 && accepted(state).length === 1);
 	assert.equal(hooks(state).length, 2); assert.equal(accepted(state)[0].pending, false);
 	assertProviderImages(state.requests.at(-1), [failedArm.answer], "Image-only native user submission");
 	await release(SESSION.chatId);
@@ -1893,7 +1941,7 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	assert.equal(await page.$$eval('main img[alt="Submitted image"]', nodes => nodes.length), 1, ".png attached-looking path must remain text/path, not inferred image");
 	const pathRecord = await read(SESSION.chatId);
 	assert.ok(pathRecord.messages.some(message => message.role === "user" && JSON.stringify(message.content).includes(SESSION.pathText)), "Path stays native text authority");
-	evidence.sessionExtensions.push({ label: "body bounds, title/X, mounted stack, Settings/one Escape, fail-closed retained native draft then fresh image-only Submit", regionBounds, deliveredInput, events: state.events });
+	evidence.sessionExtensions.push({ label: "body bounds, accessible title/X, mounted stack, Settings/one Escape, fail-closed retained native draft then fresh image-only Submit", regionBounds, deliveredInput, events: state.events });
 	await screenshot("session-image-only-and-surfaces");
 
 	evidence.stage = "session extensions: transformed native answer channels";
@@ -1903,7 +1951,8 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	await page.locator('[data-testid="teach-check-reveal"]').click();
 	await page.waitForSelector('[data-smoke-question-editor]:not(:disabled)', { visible: true });
 	const original = '  function canvasAnswer() {\n\treturn "<svg> & PNG";\n}  \n';
-	await page.locator('[data-smoke-question-editor]').fill(original);
+	await page.focus('[data-smoke-question-editor]');
+	await page.keyboard.sendCharacter(original);
 	await page.locator('[data-testid="plugin-question-dock"] [aria-label="Your thinking"]').fill("Separate answer thinking.");
 	const answerArm = await arm(false);
 	const countBefore = hooks(await status()).length;
@@ -1924,10 +1973,16 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	assert.ok(modelContent.includes("reading") && modelContent.includes("thinking"), "Provider projection labels separate thinking channels");
 	await release(SESSION.chatId);
 	await page.waitForFunction(() => [...document.querySelectorAll('main img[alt="Submitted image"]')].length === 4);
-	const channelPlacement = await page.$$eval('main img[alt="Submitted image"]', images => images.map(image => ({ src: image.src,
-		thinkingLabel: (() => { let node = image.parentElement; while (node && node.tagName !== "MAIN") { const button = node.querySelector(':scope > button[aria-expanded]'); if (button) return button.textContent.trim(); node = node.parentElement; } return null; })() })));
-	assert.ok(channelPlacement.some(entry => entry.thinkingLabel?.includes("THINKING WHILE READING")), "Reading image has separate visible host container");
-	assert.ok(channelPlacement.some(entry => entry.thinkingLabel?.includes("YOUR THINKING")), "Question-thinking image has visible host thinking container");
+	const channelPlacement = await page.$$eval('main img[alt="Submitted image"]', images => images.map(image => {
+		const block = image.closest('[data-testid="reading-thinking-block"], [data-testid="your-thinking"]');
+		return { src: image.src, channel: block?.dataset.testid, label: block?.querySelector('button[aria-expanded]')?.textContent.trim() };
+	}));
+	for (const [channel, image] of [["reading-thinking-block", answerArm.reading], ["your-thinking", answerArm.thinking]]) {
+		const placed = channelPlacement.filter(entry => entry.channel === channel);
+		assert.equal(placed.length, 1, channel + " must contain its own image");
+		assert.equal(placed[0].src, `data:${image.mimeType};base64,${image.data}`);
+		assert.ok(placed[0].label.includes("YOUR THINKING"));
+	}
 	assert.equal(await page.$eval('[data-smoke-question-answered]', node => node.textContent), original + SESSION.codeSuffix, "Ordinary external renderer preserves transformed code verbatim while host owns images outside it");
 	evidence.sessionExtensions.push({ label: "genuine plugin JSON-string answer transform, code verbatim, three native image channels and actual adapter payload", answerInput, answerResult, channelPlacement, provider: state.requests.at(-1) });
 	await screenshot("session-native-answer-images");
@@ -1938,7 +1993,7 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	const failedPost = post("text"); await page.locator(send).click();
 	assert.equal((await failedPost).status(), 200, "Provider failure follows acknowledged native acceptance, not preparation refusal");
 	await page.waitForSelector('[data-testid="retry-failed-turn"]', { visible: true });
-	const failedState = await waitStatus(state => accepted(state).length === 3);
+	const failedState = await waitStatus(state => state.requests.length > beforeRetry.requests.length && accepted(state).length === 3);
 	assert.equal(hooks(failedState).length, hooks(beforeRetry).length + 1);
 	assert.equal(failedState.requests.length, beforeRetry.requests.length + 1, "Deliberate loopback 400 must produce one model failure without mock auto-retry");
 	assertProviderImages(failedState.requests.at(-1), [retryArm.answer], "Failed model request still receives accepted image bytes");
@@ -1993,5 +2048,5 @@ async function verifySessionExtensions({ page, evidence, admissionCall: call, op
 	await screenshot("session-practice-image-only-thinking");
 	await openProof();
 	await health();
-	evidence.assertions.push("PUBLIC external interceptor and session topbar opaque target: genuine canvas PNG, pending readiness refresh, fail-closed draft retention then fresh empty native Submit, accepted consumption, .png path stays text, verbatim JSON-string/code answer transform with distinct thinking/reading images in native result and decoded OpenAI image_url bytes; body-only titled/X surface stack retains parent DOM, Global Settings and natural one-Escape ordering, navigation expires target");
+	evidence.assertions.push("PUBLIC external interceptor and session topbar opaque target: genuine canvas PNG, pending readiness refresh, fail-closed draft retention then fresh empty native Submit, accepted consumption, .png path stays text, verbatim JSON-string/code answer transform with distinct thinking/reading images in native result and decoded OpenAI image_url bytes; body-only labelled/X surface stack retains parent DOM, Global Settings and natural one-Escape ordering, navigation expires target");
 }

@@ -100,6 +100,8 @@ it("preserves the visual frame and selects first editable text rather than a but
 	assert.ok(visualRef.current === frame, "original visual ref retained");
 	assert.equal(boundary.getAttribute("aria-label"), "Fixture");
 	assert.ok(document.activeElement === frame.querySelector("[data-testid='editable']"), `expected editable focus; got ${document.activeElement?.outerHTML}`);
+	document.querySelector<HTMLElement>("#launcher")!.focus();
+	assert.ok(document.activeElement === frame.querySelector("[data-testid='editable']"), "trap focus even before the first interaction inside the dialog");
 	const popupHost = f.controller().getPortalContainer(frame);
 	assert.ok(popupHost);
 	assert.equal(boundary.contains(popupHost), true);

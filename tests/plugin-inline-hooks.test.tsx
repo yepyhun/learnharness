@@ -15,7 +15,8 @@ import {
 import { rehypeTranscriptMath } from "../components/transcript-math.ts";
 import { Reasoning, ReasoningContent } from "../components/ai-elements/reasoning.tsx";
 import { HostMarkdown } from "../components/host-markdown.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { registerSurfaceBoundary } from "../components/plugin-surface-targets.ts";
+import { createInteractionLayers, InteractionLayersProvider } from "../components/interaction-layers.tsx";
 import { attachInlineDecoratorEvents } from "../components/inline-decorator-events.ts";
 import { getActiveInlineDecoratorSource, setActiveInlineDecoratorSource } from "../components/md-inline-decorators.ts";
 import { CatalogReadmeMarkdown, PassiveMarkdown } from "../components/passive-markdown.tsx";
@@ -643,6 +644,7 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 		];
 
 		let ctxRef!: PluginFrontendContext;
+		let capturedMessage: string | undefined;
 		const { manager } = makeManager({
 			activate(ctx) {
 				ctxRef = ctx;
@@ -651,7 +653,7 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 					label: "Glossary",
 					icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16"/></svg>',
 					when: (sel) => sel.text.length > 0,
-					run: () => true,
+					run: sel => { capturedMessage = sel.sourceMessageId; return false; },
 				});
 				ctx.registerSelectionAction({
 					id: "bad-when",
@@ -687,25 +689,25 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 			);
 		}
 
-		const built = manager.buildSelectionActions({ sessionId: "chat-1", sessionKind: "teaching" });
-		assert.equal(built.length, 3);
-		const capture = {
-			messageId: "m1",
-			range: {} as Range,
-			selector: { text: "ATP", start: 0, end: 3, prefix: "", suffix: "" },
-		};
+		const { info, selectionActions } = manager.getSnapshot().plugins[0]!;
+		assert.equal(selectionActions.length, 3);
+		const selection = {
+			sessionId: "chat-1", kind: "teaching", text: "ATP",
+			source: { kind: "message", messageId: "m1" },
+			selector: { start: 0, end: 3, prefix: "", suffix: "" },
+			surfaceTarget: {} as PluginSurfaceTarget, signal: new AbortController().signal,
+		} as const;
 
-		// Good action visible and carries validated iconSvg
-		assert.equal(built[0]!.visible(capture), true);
-		assert.ok(built[0]!.iconSvg?.startsWith("<svg"));
+		assert.ok(manager.selectionActionAvailability(info.id, selectionActions[0]!, selection));
+		assert.ok(selectionActions[0]!.action.icon?.startsWith("<svg"));
+		assert.equal(manager.tryRunSelectionAction(info.id, selectionActions[0]!, selection), false);
+		assert.equal(capturedMessage, "m1");
 
-		// Throwing when fails closed and reports via manager
-		assert.equal(built[1]!.visible(capture), false);
+		assert.equal(manager.selectionActionAvailability(info.id, selectionActions[1]!, selection), null);
 		await tick();
 		assert.match(manager.getSnapshot().plugins[0]!.error ?? "", /when exploded/);
 
-		// Throwing run fails closed and reports via manager
-		assert.equal(built[2]!.onSelect(capture), false);
+		assert.equal(manager.tryRunSelectionAction(info.id, selectionActions[2]!, selection), false);
 		assert.match(manager.getSnapshot().plugins[0]!.error ?? "", /run exploded/);
 
 		await manager.dispose();
@@ -983,30 +985,32 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 			});
 
 			const reported: unknown[] = [];
+			const controller = new AbortController();
+			const boundary = registerSurfaceBoundary(viewport, controller.signal, createInteractionLayers());
 			const toolbarRoot = createRoot(dom.document.getElementById("root")!);
 			try {
 				await act(async () => {
 					toolbarRoot.render(
 						<SelectionToolbar
-							viewport={viewport}
+							viewport={viewport} pageTarget={boundary.target}
 							actions={[
 								{
-									id: "throwing",
-									label: "Throw",
+									key: "throwing",
+									name: "Throw",
 									ariaLabel: "Throw",
-									visible: () => {
+									availability: () => {
 										throw new Error("visible crash");
 									},
-									onSelect: () => true,
+									invoke: () => true,
 									onError: (err) => reported.push(err),
 								},
 								{
-									id: "safe-plugin",
-									label: "Save term",
+									key: "safe-plugin",
+									name: "Save term",
 									ariaLabel: "Save term",
-									iconSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
-									visible: () => true,
-									onSelect: () => true,
+									icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
+									availability: () => ({ disabledLabel: null, busy: false }),
+									invoke: () => true,
 								},
 							]}
 						/>,
@@ -1025,10 +1029,11 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 					"SelectionToolbar must stack at z-index 70",
 				);
 				assert.deepEqual([...toolbar.querySelectorAll("button")].map((b) => b.textContent), ["Save term"]);
-				assert.ok(toolbar.querySelector('[data-slot="selection-action-icon"] svg'), "Validated plugin SVG icon must render");
+				assert.ok(toolbar.querySelector('[data-slot="button-icon"] svg'), "Validated plugin SVG icon must render");
 				assert.ok(reported.length >= 1, "Throwing visible() must report through onError");
 			} finally {
 				await act(async () => toolbarRoot.unmount());
+				controller.abort();
 			}
 		});
 	});
