@@ -7,6 +7,7 @@ import {
 	emptySourceOrganization,
 	folderIsEmpty,
 	folderPathOf,
+	matchesFolderFilter,
 	parseChatFolderTarget,
 	parseOrganizationAction,
 	parseSourceOrganization,
@@ -14,6 +15,7 @@ import {
 	placeImportedSource,
 	readSourceOrganizationSafe,
 	rootFolderIdOf,
+	sourceFolderOf,
 	type SourceOrganization,
 } from "../src/core/source-organization.ts";
 import { sourceFileLabel } from "../src/core/source-label.ts";
@@ -229,4 +231,59 @@ it("placeImportedSource with targetFolderId scopes importPath and manual folder 
 
 	// 5. Missing targetFolderId throws
 	assert.throws(() => placeImportedSource(state, "s_bad", "a.md", fresh, "missing"), /no longer exists/);
+});
+
+it("sourceFolderOf and matchesFolderFilter enforce exact folder_id and NFC case-insensitive segment-boundary path prefixes", () => {
+	const org: SourceOrganization = {
+		version: 1,
+		folders: [
+			{ id: "f_bio", name: "Biophysics", parentId: null, createdAt: "2026-10-01T00:00:00Z" },
+			{ id: "f_aco", name: "Acoustics", parentId: "f_bio", createdAt: "2026-10-02T00:00:00Z" },
+			{ id: "f_bio2", name: "Biophysics II", parentId: null, createdAt: "2026-10-03T00:00:00Z" },
+			{ id: "f_biol", name: "Biology", parentId: null, createdAt: "2026-10-04T00:00:00Z" },
+			{ id: "f_cafe", name: "Caf\u00e9", parentId: null, createdAt: "2026-10-05T00:00:00Z" },
+			{ id: "f_notes", name: "Notes", parentId: "f_cafe", createdAt: "2026-10-06T00:00:00Z" },
+			{ id: "f_cyc", name: "Loop", parentId: "f_cyc", createdAt: "2026-10-07T00:00:00Z" },
+		],
+		placements: {
+			sBio: { folderId: "f_bio" },
+			sAco: { folderId: "f_aco" },
+			sBio2: { folderId: "f_bio2" },
+			sBiol: { folderId: "f_biol" },
+			sCafe: { folderId: "f_notes" },
+			sUnfiled: { folderId: null },
+			sDangling: { folderId: "f_missing" },
+			sCycle: { folderId: "f_cyc" },
+		},
+	};
+	assert.deepEqual(sourceFolderOf(org, "sBio"), { folderId: "f_bio", folderPath: "Biophysics" });
+	assert.deepEqual(sourceFolderOf(org, "sAco"), { folderId: "f_aco", folderPath: "Biophysics/Acoustics" });
+	assert.deepEqual(sourceFolderOf(org, "sUnfiled"), { folderId: null, folderPath: null });
+	assert.deepEqual(sourceFolderOf(org, "sDangling"), { folderId: null, folderPath: null });
+	assert.deepEqual(sourceFolderOf(org, "sCycle"), { folderId: null, folderPath: null });
+
+	const match = (id: string, filter: string) => {
+		const { folderId, folderPath } = sourceFolderOf(org, id);
+		return matchesFolderFilter(folderId, folderPath, filter);
+	};
+	// Exact folder_id match
+	assert.equal(match("sAco", "f_aco"), true);
+	assert.equal(match("sBio", "f_aco"), false);
+	assert.equal(match("sBio", "f_bio"), true);
+	assert.equal(match("sAco", "f_bio"), false);
+	// Prefix match with segment boundaries
+	assert.equal(match("sBio", "Biophysics"), true);
+	assert.equal(match("sAco", "Biophysics"), true);
+	assert.equal(match("sAco", "BIOPHYSICS/"), true);
+	assert.equal(match("sAco", "biophysics/acoustics"), true);
+	assert.equal(match("sBio2", "Biophysics"), false);
+	assert.equal(match("sBiol", "Bio"), false);
+	assert.equal(match("sBio", "Bio"), false);
+	// NFC + case-insensitive
+	assert.equal(match("sCafe", "cafe\u0301"), true);
+	assert.equal(match("sCafe", "CAFE\u0301/notes"), true);
+	// Unfiled / blank / slash-only filters never match
+	assert.equal(match("sUnfiled", "Biophysics"), false);
+	assert.equal(match("sBio", "   "), false);
+	assert.equal(match("sBio", "///"), false);
 });

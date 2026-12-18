@@ -100,6 +100,26 @@ export function folderPathOf(org: SourceOrganization, sourceId: string): string 
 	return names.length > 0 ? names.reverse().join("/") : null;
 }
 
+/** Cycle-guarded direct folder ID and slash-separated path for a source, or nulls when unfiled/invalid. */
+export function sourceFolderOf(org: SourceOrganization, sourceId: string): { folderId: string | null; folderPath: string | null } {
+	const folderPath = folderPathOf(org, sourceId);
+	if (folderPath === null) return { folderId: null, folderPath: null };
+	return { folderId: placementOf(org, sourceId)?.folderId ?? null, folderPath };
+}
+
+/** Match a source's folder against an exact folder_id or an NFC case-insensitive
+ *  folder_path prefix at slash segment boundaries. */
+export function matchesFolderFilter(folderId: string | null, folderPath: string | null, filter: string): boolean {
+	const trimmed = filter.trim();
+	if (!trimmed) return false;
+	if (folderId !== null && folderId === trimmed) return true;
+	if (folderPath === null) return false;
+	const target = trimmed.replace(/^\/+|\/+$/g, "").normalize("NFC").toLowerCase();
+	if (!target) return false;
+	const actual = folderPath.normalize("NFC").toLowerCase();
+	return actual === target || actual.startsWith(`${target}/`);
+}
+
 /** Non-throwing read helper for read-only projections: logs a warning and returns empty on failure. */
 export function readSourceOrganizationSafe(store: Pick<SourceOrganizationStore, "read">): SourceOrganization {
 	try {
