@@ -2202,3 +2202,344 @@ describe("P2.1 recovery surgical fixes — integration", () => {
 		assert.equal(endsInFailedTurn(saved.messages), false);
 	});
 });
+
+const CLOSING_SYNTHESIS_650 =
+	"Let us pull together the two equilibrium and resting potential laws we just derived into one compact mental skeleton. " +
+	"First, the Nernst equation gives the equilibrium potential for a single permeable ion by balancing its chemical concentration gradient against the electrical potential across the membrane, so potassium drives the membrane toward roughly minus ninety millivolts while sodium pulls toward plus sixty millivolts. " +
+	"Second, the Goldman-Hodgkin-Katz equation weights every permeable ion by its relative membrane permeability, which is why resting cells sit close to the potassium equilibrium potential yet slightly less negative due to small resting sodium leakage. " +
+	"Whenever permeability shifts, the membrane potential moves immediately toward the equilibrium potential of the dominant ion.";
+assert.ok(CLOSING_SYNTHESIS_650.length >= 650, "closing synthesis fixture must be >= 650 chars");
+
+const DOMAIN_STEP_PROSE_500 =
+	"Before we check this concept, trace the physiological and mechanical sequence step by step so every link in the chain stays explicit. " +
+	"First identify the driving input signal or gradient that initiates the transition, then follow the transducer or molecular coupling mechanism that converts that input into a measurable output state. " +
+	"Notice how changing a single upstream rate constant shifts both the steady-state operating point and the recovery time constant of the downstream response, which is the exact relationship tested in the next step.";
+assert.ok(DOMAIN_STEP_PROSE_500.length >= 500, "domain step prose fixture must be >= 500 chars");
+
+const LOCALIZED_CLOSING_LABEL = "\u6700\u7d42\u307e\u3068\u3081";
+
+const REQUIRED_DOMAIN_NODES = [
+	{ id: "atp-synthesis", title: "ATP Synthesis" },
+	{ id: "protein-synthesis", title: "Protein Synthesis" },
+	{ id: "summary-statistics", title: "Summary Statistics" },
+	{ id: "optional-chaining", title: "Optional Chaining" },
+	{ id: "closing-pressure", title: "Closing pressure of the aortic valve" },
+	{ id: "stretch-reflex", title: "Stretch Reflex" },
+	{ id: "stretch-receptors", title: "Muscle Stretch Receptors" },
+	{ id: "muscle-stretch", title: "Muscle Stretch" },
+	{ id: "atrial-stretch", title: "Atrial Stretch" },
+	{ id: "lung-stretch", title: "Lung Stretch" },
+	{ id: "stretch", title: "Stretch" },
+	{ id: "final-velocity", title: "Final Velocity" },
+] as const;
+
+describe("hasRequiredUnvisitedPlanNodes & closing/optional exemption — unit", () => {
+	function makePlanInitMsg(
+		nodes: Array<{ id: string; title: string }>,
+		id = "tr-plan-c3",
+	): LhMessage {
+		const edges = nodes.slice(0, -1).map((n, idx) => ({ from: n.id, to: nodes[idx + 1]!.id }));
+		return {
+			id,
+			role: "toolResult",
+			toolCallId: `call-${id}`,
+			toolName: "plan_init",
+			content: [{ type: "text", text: "{}" }],
+			details: { ok: true, tree: { nodes, edges, version: 1 } },
+			isError: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	function makeCheckCall(nodeId: string, callId: string): LhMessage {
+		return {
+			...fauxAssistantMessage(
+				[fauxToolCall("quiz", { ...QUIZ_INPUT, nodeId }, { id: callId })],
+				{ stopReason: "toolUse" },
+			),
+			id: `a-${callId}`,
+		};
+	}
+
+	it("1. exempts closing and optional upcoming nodes once at least one node is checked, including localized non-English titles and opaque-id titles", () => {
+		const hasRequiredUnvisitedPlanNodes = (teacherAgentMod as Record<string, unknown>).hasRequiredUnvisitedPlanNodes as (
+			messages: readonly unknown[],
+			fallbackTree?: { nodes: Array<{ id: string; title: string }>; edges: Array<{ from: string; to: string }>; version: number },
+		) => boolean;
+		assert.equal(typeof hasRequiredUnvisitedPlanNodes, "function", "hasRequiredUnvisitedPlanNodes must be exported");
+
+		const fourNodePlan = [
+			{ id: "nernst", title: "Nernst equation" },
+			{ id: "goldman", title: "Goldman-Hodgkin-Katz equation" },
+			{ id: "closing-review", title: "Final Recap" },
+			{ id: "deepening-optional", title: "Deepening (Optional)" },
+		];
+		const planMsg = makePlanInitMsg(fourNodePlan);
+		const qNernst = makeCheckCall("nernst", "q-nernst");
+		const qGoldman = makeCheckCall("goldman", "q-goldman");
+
+		assert.equal(hasRequiredUnvisitedPlanNodes(asAgentMessages([newUserMessage("hi")])), false, "no tree -> false");
+		assert.equal(hasRequiredUnvisitedPlanNodes(asAgentMessages([planMsg, qNernst])), true, "goldman is still required");
+		assert.equal(
+			hasRequiredUnvisitedPlanNodes(asAgentMessages([planMsg, qNernst, qGoldman])),
+			false,
+			"only closing-review and deepening-optional remain upcoming",
+		);
+
+		// Non-English localized title with English closing slug
+		const localizedTree = {
+			nodes: [
+				{ id: "nernst", title: "Nernst equation" },
+				{ id: "closing-review", title: LOCALIZED_CLOSING_LABEL },
+			],
+			edges: [{ from: "nernst", to: "closing-review" }],
+			version: 1,
+		};
+		assert.equal(
+			hasRequiredUnvisitedPlanNodes(asAgentMessages([makePlanInitMsg(localizedTree.nodes, "tr-loc"), qNernst])),
+			false,
+			"closing-review slug stays exempt regardless of localized non-English title",
+		);
+		assert.equal(
+			hasRequiredUnvisitedPlanNodes(asAgentMessages([qNernst]), localizedTree),
+			false,
+			"fallbackTree resolves closing exemption when transcript has no plan_init",
+		);
+
+		// Title-based and slug-based closing/optional exemptions on opaque or semantic ids
+		const exemptCases = [
+			{ id: "n4", title: "Closing Review" },
+			{ id: "n4", title: "Final Recap" },
+			{ id: "n4", title: "Wrap Up" },
+			{ id: "n4", title: "Summary" },
+			{ id: "n4", title: "Recap" },
+			{ id: "n4", title: "Deepening (Optional)" },
+			{ id: "n4", title: "Further Reading [Deferred]" },
+			{ id: "n4", title: "Optional: Clinical Case" },
+			{ id: "n4", title: "Optional Deepening" },
+			{ id: "stretch-practice", title: "Extra Problems" },
+			{ id: "n4", title: "Stretch: Clinical Case" },
+			{ id: "n4", title: "Deepening (Stretch)" },
+			{ id: "n4", title: "Extra Problem [Stretch]" },
+			{ id: "closing_skeleton", title: LOCALIZED_CLOSING_LABEL },
+			{ id: "extra_bonus", title: "Extra Topic" },
+		];
+		for (const node of exemptCases) {
+			const msg = makePlanInitMsg([{ id: "nernst", title: "Nernst equation" }, node], `tr-ex-${node.id}`);
+			assert.equal(
+				hasRequiredUnvisitedPlanNodes(asAgentMessages([msg, qNernst])),
+				false,
+				`expected exempt node ${node.id}[${node.title}]`,
+			);
+		}
+	});
+
+	it("2. never exempts biological or technical domain nodes whose ids or titles overlap closing/optional keywords", () => {
+		const hasRequiredUnvisitedPlanNodes = (teacherAgentMod as Record<string, unknown>).hasRequiredUnvisitedPlanNodes as (
+			messages: readonly unknown[],
+		) => boolean;
+		assert.equal(typeof hasRequiredUnvisitedPlanNodes, "function");
+
+		const qIntro = makeCheckCall("intro", "q-intro");
+		for (const domainNode of REQUIRED_DOMAIN_NODES) {
+			const planMsg = makePlanInitMsg(
+				[{ id: "intro", title: "Foundations" }, domainNode],
+				`tr-dom-${domainNode.id}`,
+			);
+			assert.equal(
+				hasRequiredUnvisitedPlanNodes(asAgentMessages([planMsg, qIntro])),
+				true,
+				`domain node ${domainNode.id}[${domainNode.title}] must remain required`,
+			);
+		}
+	});
+
+	it("3. treats all upcoming nodes as required when zero nodes have been checked yet (current === null && visited.size === 0)", () => {
+		const hasRequiredUnvisitedPlanNodes = (teacherAgentMod as Record<string, unknown>).hasRequiredUnvisitedPlanNodes as (
+			messages: readonly unknown[],
+		) => boolean;
+		assert.equal(typeof hasRequiredUnvisitedPlanNodes, "function");
+
+		const closingOnlyPlan = makePlanInitMsg([
+			{ id: "closing-review", title: "Closing Review" },
+			{ id: "deepening-optional", title: "Deepening (Optional)" },
+		]);
+		assert.equal(
+			hasRequiredUnvisitedPlanNodes(asAgentMessages([closingOnlyPlan])),
+			true,
+			"before any check is posed, even closing/optional nodes stay required",
+		);
+	});
+
+	it("4. preserves unchanged contracts for hasUnvisitedPlanNodes, CLARIFYING_QUESTION_MAX_CHARS = 400, and isExplicitPauseRequest", () => {
+		const hasUnvisitedPlanNodes = (teacherAgentMod as Record<string, unknown>).hasUnvisitedPlanNodes as (
+			messages: readonly unknown[],
+		) => boolean;
+		const isSubstantialTeachingProse = (teacherAgentMod as Record<string, unknown>).isSubstantialTeachingProse as (
+			text: string,
+		) => boolean;
+		const isExplicitPauseRequest = (teacherAgentMod as Record<string, unknown>).isExplicitPauseRequest as (
+			message: unknown,
+		) => boolean;
+
+		const planMsg = makePlanInitMsg([
+			{ id: "nernst", title: "Nernst equation" },
+			{ id: "closing-review", title: "Closing Review" },
+		]);
+		assert.equal(
+			hasUnvisitedPlanNodes(asAgentMessages([planMsg, makeCheckCall("nernst", "q-keep")])),
+			true,
+			"exported hasUnvisitedPlanNodes contract remains untouched for closing-review",
+		);
+		assert.equal(isSubstantialTeachingProse(`${"a".repeat(398)}?`), false, "399-char trailing '?' remains exempt (<400)");
+		assert.equal(isSubstantialTeachingProse(`${"a".repeat(399)}?`), true, "400-char trailing '?' remains substantial");
+		assert.equal(isExplicitPauseRequest(newUserMessage("Let's pause here")), true);
+		assert.equal(isExplicitPauseRequest(newUserMessage("Let's pause on step 1, I don't get sodium influx.")), false);
+	});
+});
+
+describe("hasRequiredUnvisitedPlanNodes & closing/optional exemption — integration", () => {
+	it("1. stops with 0 extra LLM calls on 650+ char closing synthesis when only closing-review and deepening-optional remain (English and localized Unicode labels)", async () => {
+		const nernstCheck = {
+			question: "What does the Nernst equation calculate?",
+			options: [{ label: "Single-ion equilibrium potential" }, { label: "Action potential duration" }],
+			correctAnswer: "Single-ion equilibrium potential",
+			explanation: "The Nernst equation computes equilibrium potential for one ion species.",
+			type: "check",
+			nodeId: "nernst",
+		};
+		const goldmanCheck = {
+			question: "What additional factor does the Goldman-Hodgkin-Katz equation weight?",
+			options: [{ label: "Relative ion permeabilities" }, { label: "Axon diameter" }],
+			correctAnswer: "Relative ion permeabilities",
+			explanation: "GHK weights each ion by its relative membrane permeability.",
+			type: "check",
+			nodeId: "goldman",
+		};
+
+		const closingMermaids = [
+			[
+				"graph TD",
+				"  nernst[Nernst equation] --> goldman[Goldman-Hodgkin-Katz equation] --> closing-review[Final Recap] --> deepening-optional[Deepening (Optional)]",
+			].join("\n"),
+			[
+				"graph TD",
+				`  nernst[Nernst equation] --> goldman[Goldman-Hodgkin-Katz equation] --> closing-review[${LOCALIZED_CLOSING_LABEL}] --> deepening-optional[Deepening (Optional)]`,
+			].join("\n"),
+		];
+
+		for (const [idx, mermaid] of closingMermaids.entries()) {
+			const run = scripted([
+				...planInitSteps(mermaid, `plan-close-${idx}`),
+				() => fauxAssistantMessage([fauxToolCall("quiz", nernstCheck, { id: `c-nernst-${idx}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage([fauxToolCall("quiz", goldmanCheck, { id: `c-goldman-${idx}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(CLOSING_SYNTHESIS_650),
+			]);
+			const chat = createConfiguredChat(`Test: closing review exemption #${idx}`);
+			const factory = teacherFactory(run.engine, chat.id);
+
+			await turn(run.engine, chat.id, { type: "text", text: "Teach me membrane potentials." }, factory);
+			await turn(run.engine, chat.id, { type: "text", text: "Let's start." }, factory);
+			await turn(
+				run.engine,
+				chat.id,
+				{ type: "answer", toolCallId: `c-nernst-${idx}`, answer: gradedQuizAnswer(`c-nernst-${idx}`, nernstCheck, "Single-ion equilibrium potential") },
+				factory,
+			);
+			await turn(
+				run.engine,
+				chat.id,
+				{ type: "answer", toolCallId: `c-goldman-${idx}`, answer: gradedQuizAnswer(`c-goldman-${idx}`, goldmanCheck, "Relative ion permeabilities") },
+				factory,
+			);
+
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(run.dispatchCount, 5, "plan_init, present, nernst check, goldman check, closing synthesis — 0 extra LLM turns");
+			assert.ok(run.histories.every((h) => !/taught the next step after the learner's check answer/.test(h)));
+			assert.equal(hasUnresolvedQuestion(saved.messages), false);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+			const last = saved.messages.at(-1);
+			assert.equal(last?.role === "assistant" && last.stopReason, "stop");
+		}
+	});
+
+	it("2. triggers MID_PLAN_CHECK_REMINDER on 500+ char prose without check for every protected biological/technical domain node", async () => {
+		const introCheck = {
+			question: "Ready to connect the foundation to the core mechanism?",
+			options: [{ label: "Yes, gradient drives flux" }, { label: "No, zero gradient needed" }],
+			correctAnswer: "Yes, gradient drives flux",
+			explanation: "A driving gradient powers the downstream mechanism.",
+			type: "check",
+			nodeId: "intro",
+		};
+
+		for (const domainNode of REQUIRED_DOMAIN_NODES) {
+			const domainCheck = {
+				question: `Identify the key mechanism for ${domainNode.title}.`,
+				options: [{ label: "Correct mechanism" }, { label: "Unrelated mechanism" }],
+				correctAnswer: "Correct mechanism",
+				explanation: `${domainNode.title} is a required core node.`,
+				type: "check",
+				nodeId: domainNode.id,
+			};
+			const mermaid = ["graph TD", `  intro[Foundations] --> ${domainNode.id}[${domainNode.title}]`].join("\n");
+			const run = scripted([
+				...planInitSteps(mermaid, `plan-dom-${domainNode.id}`),
+				() => fauxAssistantMessage([fauxToolCall("quiz", introCheck, { id: `c-intro-${domainNode.id}` })], { stopReason: "toolUse" }),
+				() => fauxAssistantMessage(DOMAIN_STEP_PROSE_500),
+				() => fauxAssistantMessage([fauxToolCall("quiz", domainCheck, { id: `c-dom-${domainNode.id}` })], { stopReason: "toolUse" }),
+			]);
+			const chat = createConfiguredChat(`Test: protected domain node ${domainNode.id}`);
+			const factory = teacherFactory(run.engine, chat.id);
+
+			await turn(run.engine, chat.id, { type: "text", text: `Teach me ${domainNode.title}.` }, factory);
+			await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+			await turn(
+				run.engine,
+				chat.id,
+				{
+					type: "answer",
+					toolCallId: `c-intro-${domainNode.id}`,
+					answer: gradedQuizAnswer(`c-intro-${domainNode.id}`, introCheck, "Yes, gradient drives flux"),
+				},
+				factory,
+			);
+
+			const saved = chatStore.getChat(chat.id)!;
+			assert.equal(run.dispatchCount, 5, `${domainNode.id}[${domainNode.title}] must trigger MID_PLAN_CHECK_REMINDER`);
+			assert.match(run.histories[4]!, /taught the next step after the learner's check answer/);
+			assert.match(JSON.stringify(saved.messages.at(-1)), new RegExp(`c-dom-${domainNode.id}`));
+			assert.equal(hasUnresolvedQuestion(saved.messages), true);
+			assert.equal(endsInFailedTurn(saved.messages), false);
+		}
+	});
+
+	it("3. keeps firstTeachingCheck mandatory when zero nodes are checked, even if the only plan node is closing-review", async () => {
+		const closingOnlyMermaid = ["graph TD", "  closing-review[Closing Review]"].join("\n");
+		const openingClosingCheck = {
+			question: "Which law sets the single-ion equilibrium potential?",
+			options: [{ label: "Nernst" }, { label: "Ohm" }],
+			correctAnswer: "Nernst",
+			explanation: "The Nernst equation gives single-ion equilibrium potential.",
+			type: "check",
+			nodeId: "closing-review",
+		};
+		const run = scripted([
+			...planInitSteps(closingOnlyMermaid, "plan-first-closing"),
+			() => fauxAssistantMessage(DOMAIN_STEP_PROSE_500),
+			() => fauxAssistantMessage([fauxToolCall("quiz", openingClosingCheck, { id: "c-first-closing" })], { stopReason: "toolUse" }),
+		]);
+		const chat = createConfiguredChat("Test: firstTeachingCheck guard on closing-review plan");
+		const factory = teacherFactory(run.engine, chat.id);
+
+		await turn(run.engine, chat.id, { type: "text", text: "Let's do a closing review." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Sounds good, start." }, factory);
+
+		const saved = chatStore.getChat(chat.id)!;
+		assert.equal(run.dispatchCount, 4, "firstTeachingCheck must still fire when 0 nodes have been checked");
+		assert.match(run.histories[3]!, /delivered the opening teaching step after the plan, but your turn ended without a check/);
+		assert.match(JSON.stringify(saved.messages.at(-1)), /c-first-closing/);
+		assert.equal(hasUnresolvedQuestion(saved.messages), true);
+		assert.equal(endsInFailedTurn(saved.messages), false);
+	});
+});
