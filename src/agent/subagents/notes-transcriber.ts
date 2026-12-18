@@ -113,7 +113,7 @@ function seesImages(engine: PiEngine): boolean {
 /** The pages the text layer can't carry, ascending: every picture-only or
  *  empty page, plus the text pages the signals flag. Empty = no vision. */
 export async function visionPages(pdfPath: string, pages: readonly PdfPage[]): Promise<number[]> {
-	const signals = new Map((await pdfInfo(pdfPath)).pages.map((page) => [page.page, page]));
+	const signals = new Map((await pdfInfo(pdfPath, { cacheDir: null })).pages.map((page) => [page.page, page]));
 	return pages
 		.filter((page) => {
 			const info = signals.get(page.number);
