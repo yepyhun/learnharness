@@ -428,6 +428,34 @@ export function hasUnvisitedPlanNodes(messages: readonly AgentMessage[], fallbac
 	return tree.nodes.some((n) => derivedNodeStatus(statuses, n.id) === "upcoming");
 }
 
+const CLOSING_PLAN_NODE_RE =
+	/^(?:closing|wrap[\s_-]?up|recap|summary|final[\s_-]?(?:review|recap|summary|synthesis)|closing[\s_-]?(?:review|recap|summary|synthesis|skeleton))$/i;
+const OPTIONAL_PLAN_NODE_RE =
+	/^(?:optional|deferred|bonus)(?:\s*:|(?:[\s_-]+(?:deepening|extension|practice|review|recap|summary|reading|notes?))?$)|^stretch(?:\s*:|[\s_-]+(?:deepening|extension|practice|review|recap|summary|reading|notes?)$)|[-_](?:optional|deferred|bonus)$|(?:\((?:optional|deferred|bonus|stretch)\)|\[(?:optional|deferred|bonus|stretch)\])$/i;
+
+function isExemptClosingOrOptionalPlanNode(node: { id: string; title: string }): boolean {
+	const id = node.id.trim();
+	const title = node.title.trim();
+	return (
+		CLOSING_PLAN_NODE_RE.test(id) ||
+		OPTIONAL_PLAN_NODE_RE.test(id) ||
+		CLOSING_PLAN_NODE_RE.test(title) ||
+		OPTIONAL_PLAN_NODE_RE.test(title)
+	);
+}
+
+export function hasRequiredUnvisitedPlanNodes(messages: readonly AgentMessage[], fallbackTree?: PlanTree): boolean {
+	const tree = latestPlanTree(messages) ?? fallbackTree;
+	if (!tree || tree.nodes.length === 0) return false;
+	const statuses = derivePlanStatusesLh(tree, messages as readonly LhMessage[]);
+	if (statuses.current === null && statuses.visited.size === 0) {
+		return tree.nodes.some((n) => derivedNodeStatus(statuses, n.id) === "upcoming");
+	}
+	return tree.nodes.some(
+		(n) => derivedNodeStatus(statuses, n.id) === "upcoming" && !isExemptClosingOrOptionalPlanNode(n),
+	);
+}
+
 const DEFAULT_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set(CONVERSATION_TOOL_NAMES);
 export const CLOSING_PLUGIN_TOOL_RE =
 	/(?:^|_)(?:propose_progress|update_progress|suggest_pivot|complete_lesson|finish_lesson|close_lesson|end_session)(?:$|_)/i;
@@ -520,11 +548,11 @@ function isDispatchedJobResult(message: AgentMessage): boolean {
  *      continuation; a second empty reaction becomes a failed turn with Retry.
  *   2. Missing check after a Teacher prediction answer — one continuation
  *      (deferred while async jobs are in-flight).
- *   3. Missing check after a Teacher mid-plan check answer when unvisited plan
- *      nodes remain and substantial prose was delivered (suppressed by plan
- *      rewrites, clean closing/handoff plugin tools, explicit pause requests,
- *      in-flight jobs, or short / clarifying prose) — one continuation with an
- *      empty escape hatch.
+ *   3. Missing check after a Teacher mid-plan check answer when required
+ *      unvisited plan nodes remain and substantial prose was delivered
+ *      (suppressed by plan rewrites, clean closing/handoff plugin tools,
+ *      explicit pause requests, in-flight jobs, or short / clarifying prose)
+ *      — one continuation with an empty escape hatch.
  *   4. Missing check on the Teacher's opening teaching step right after plan
  *      presentation/approval (suppressed by plan rewrites, clean closing/handoff
  *      plugin tools, explicit pause requests, in-flight jobs, or short /
@@ -564,7 +592,7 @@ function createTurnCompletionRecovery(
 			!pauseRequested &&
 			answeredType === "check" &&
 			hasCheckTool &&
-			hasUnvisitedPlanNodes(messages, fallbackTree);
+			hasRequiredUnvisitedPlanNodes(messages, fallbackTree);
 	} else if (kind === "teacher" && hasCheckTool && !pauseRequested && isAwaitingFirstTeachingCheck(messages)) {
 		mode = "firstTeachingCheck";
 	} else {
