@@ -143,4 +143,10 @@
 .fc-root .fc-freeze-card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .fc-root .fc-freeze-evidence { font-size: 11px; color: var(--muted-foreground, #888); padding: 2px 6px; border: 1px solid var(--border, #8885); border-radius: 999px; }
 .fc-root .fc-freeze-card textarea.fc-input { min-height: 54px; }
+.fc-root .fc-import-summary { margin: 0 0 12px; }
+.fc-root .fc-import-preview-list { list-style: none; margin: 10px 0 0; padding: 8px 10px; max-height: 40vh; overflow-y: auto; border: 1px solid var(--border, #8885); border-radius: 8px; display: grid; gap: 6px; font-size: 13px; }
+.fc-root .fc-import-preview-item { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.fc-root .fc-import-preview-name { font-weight: 500; overflow-wrap: anywhere; }
+.fc-root .fc-import-preview-count { color: var(--muted-foreground, #888); white-space: nowrap; }
+.fc-root .fc-import-limit-error { margin-top: 8px; }
 @media (max-width: 600px) { .fc-library { padding: 10px; } .fc-root.fc-review-surface { padding: 40px 12px 24px; } .fc-root .fc-review-card { padding: 20px; } }
