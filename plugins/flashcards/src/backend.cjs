@@ -8,6 +8,7 @@ const fileGeneration = require('./file-generation.cjs');
 const { buildAnkiTsv, sanitizeAnkiSlug } = require('./anki-export.cjs');
 const freeze = require('./freeze.cjs');
 const prompts = require('./generation-prompts.cjs');
+const { normalizeFolder, folderKey, resolveCanonicalFolder } = require('./folders.cjs');
 
 const { graphInstructions: instructions, graphPromptFor: promptFor } = prompts;
 const resultSchema = {
@@ -304,11 +305,23 @@ function activate(ctx) {
   register('get-state', view);
   register('get-catalog', () => ctx.inference.catalog());
   register('save-settings', patch => { change(s => { s.settings = validateSettings(patch, s.settings); }); return view(); });
-  register('create-deck', ({ name, sourceId, meta }) => {
+  register('create-deck', ({ name, sourceId, meta, folder }) => {
     const cleanName = requiredText(name, 'Deck name').trim();
     const cleanSourceId = sourceId === undefined || sourceId === null ? undefined : requiredText(sourceId, 'Source ID').trim();
     const cleanMeta = normalizeOptionalStringMap(meta, ['courseId', 'topicId'], 'Deck metadata');
-    change(s => s.decks.push({ id: randomUUID(), name: cleanName, ...(cleanSourceId ? { sourceId: cleanSourceId } : {}), ...(cleanMeta ? { meta: cleanMeta } : {}), newLimit: 20, propositionIds: [] }));
+    const cleanFolder = normalizeFolder(folder);
+    change(s => {
+      const canonicalFolder = cleanFolder ? resolveCanonicalFolder(s.decks, cleanFolder) : undefined;
+      s.decks.push({
+        id: randomUUID(),
+        name: cleanName,
+        ...(cleanSourceId ? { sourceId: cleanSourceId } : {}),
+        ...(cleanMeta ? { meta: cleanMeta } : {}),
+        ...(canonicalFolder ? { folder: canonicalFolder } : {}),
+        newLimit: 20,
+        propositionIds: [],
+      });
+    });
     return view();
   });
   function createManualCard(input, newTarget) {
@@ -345,6 +358,8 @@ function activate(ctx) {
   register('create-cue', input => createManualCard(input, false));
   function saveDeckHandler(patch) {
     const cleanMeta = Object.hasOwn(patch, 'meta') ? normalizeOptionalStringMap(patch.meta, ['courseId', 'topicId'], 'Deck metadata') : undefined;
+    const hasFolder = Object.hasOwn(patch, 'folder');
+    if (hasFolder) normalizeFolder(patch.folder);
     change(s => {
       const d = deck(s, patch.id);
       if (Object.hasOwn(patch, 'name')) d.name = requiredText(patch.name, 'Deck name').trim();
@@ -353,11 +368,44 @@ function activate(ctx) {
         if (cleanMeta) d.meta = cleanMeta;
         else delete d.meta;
       }
+      if (hasFolder) {
+        const canonicalFolder = resolveCanonicalFolder(s.decks, patch.folder, x => x.id === d.id);
+        if (canonicalFolder) d.folder = canonicalFolder;
+        else delete d.folder;
+      }
       for (const source of Object.values(s.fileSources ?? {})) if (source.deckId === d.id) { source.deckName = d.name; source.newLimit = d.newLimit; }
     }); return view();
   }
   register('save-deck', saveDeckHandler);
   register('update-deck', saveDeckHandler);
+  register('rename-folder', ({ from, to }) => {
+    const normalizedFrom = normalizeFolder(from);
+    if (!normalizedFrom) fail('Folder name must not be blank.');
+    const normalizedTo = normalizeFolder(to);
+    if (!normalizedTo) fail('Folder name must not be blank.');
+    const fromKey = folderKey(normalizedFrom);
+    const toKey = folderKey(normalizedTo);
+    change(s => {
+      const matching = s.decks.filter(d => folderKey(d.folder) === fromKey);
+      if (!matching.length) fail('Folder not found.');
+      const targetName = fromKey === toKey
+        ? normalizedTo
+        : resolveCanonicalFolder(s.decks, normalizedTo, d => folderKey(d.folder) === fromKey);
+      for (const d of matching) d.folder = targetName;
+    });
+    return view();
+  });
+  register('ungroup-folder', ({ folder }) => {
+    const normalized = normalizeFolder(folder);
+    if (!normalized) fail('Folder name must not be blank.');
+    const key = folderKey(normalized);
+    change(s => {
+      const matching = s.decks.filter(d => folderKey(d.folder) === key);
+      if (!matching.length) fail('Folder not found.');
+      for (const d of matching) delete d.folder;
+    });
+    return view();
+  });
   function deleteContent(input) {
     const requestId = requiredText(input.requestId, 'Request ID');
     const ids = key => {
@@ -432,10 +480,48 @@ function activate(ctx) {
   });
   register('reorder', ({ kind, id, deckId, propositionId, direction }) => {
     if (![-1, 1].includes(direction)) fail('Invalid order direction.');
+    if (kind === 'folder') {
+      const normalizedId = normalizeFolder(id);
+      if (!normalizedId) fail('Folder not found.');
+      const targetKey = folderKey(normalizedId);
+      change(s => {
+        const folderOrder = [];
+        const seenFolders = new Set();
+        for (const d of s.decks) {
+          const k = folderKey(d.folder);
+          if (k && !seenFolders.has(k)) { seenFolders.add(k); folderOrder.push(k); }
+        }
+        const index = folderOrder.indexOf(targetKey);
+        if (index < 0) fail('Folder not found.');
+        const other = index + direction;
+        if (other >= 0 && other < folderOrder.length) {
+          [folderOrder[index], folderOrder[other]] = [folderOrder[other], folderOrder[index]];
+          const byFolder = new Map(folderOrder.map(k => [k, []]));
+          const unfoldered = [];
+          for (const d of s.decks) {
+            const k = folderKey(d.folder);
+            if (k) byFolder.get(k).push(d);
+            else unfoldered.push(d);
+          }
+          s.decks = [...folderOrder.flatMap(k => byFolder.get(k)), ...unfoldered];
+        }
+      });
+      return view();
+    }
     const live = kind === 'proposition' ? liveIds(store.get()) : null;
     change(s => {
-      const list = kind === 'deck' ? s.decks : kind === 'proposition' ? deck(s, deckId).propositionIds : kind === 'cue' ? prop(s, propositionId).cues : fail('Invalid order kind.');
-      const positions = list.flatMap((x, i) => (kind === 'cue' ? !x.deleted : kind === 'proposition' ? live.has(x) : true) ? [i] : []);
+      if (kind === 'deck') {
+        const targetDeck = s.decks.find(d => d.id === id);
+        if (!targetDeck) fail('Item not found.');
+        const targetKey = folderKey(targetDeck.folder);
+        const positions = s.decks.flatMap((d, i) => folderKey(d.folder) === targetKey ? [i] : []);
+        const index = positions.findIndex(i => s.decks[i].id === id);
+        const other = index + direction;
+        if (other >= 0 && other < positions.length) { const a = positions[index], b = positions[other]; [s.decks[a], s.decks[b]] = [s.decks[b], s.decks[a]]; }
+        return;
+      }
+      const list = kind === 'proposition' ? deck(s, deckId).propositionIds : kind === 'cue' ? prop(s, propositionId).cues : fail('Invalid order kind.');
+      const positions = list.flatMap((x, i) => (kind === 'cue' ? !x.deleted : live.has(x)) ? [i] : []);
       const index = positions.findIndex(i => (typeof list[i] === 'string' ? list[i] : list[i].id) === id);
       if (index < 0) fail('Item not found.');
       const other = index + direction;
@@ -508,15 +594,30 @@ function activate(ctx) {
     const resolved = await resolveModel(state.settings);
     return rememberFilePlan(file, resolved, state, source, ranges, batch.id, profile, cap);
   });
-  register('start-generation', async ({ preflightId, requestId }) => {
+  register('start-generation', async input => {
+    const { preflightId, requestId } = input;
     requiredText(requestId, 'Request ID');
+    const requestedFolder = Object.hasOwn(input, 'folder') ? normalizeFolder(input.folder) : undefined;
     const previous = store.get().batches.find(b => b.requestId === requestId);
-    if (previous) { if (previous.preflightId !== preflightId) fail('This request ID was already used for different work.'); return view(); }
+    if (previous) {
+      if (previous.preflightId !== preflightId || (previous.requestedFolder ?? null) !== (requestedFolder ?? null)) {
+        fail('This request ID was already used for different work.');
+      }
+      return view();
+    }
     const plan = preflights.get(preflightId) ?? fail('The generation plan expired. Run preflight again.');
+    if (requestedFolder && (plan.kind === 'graph' || plan.retryOf)) {
+      fail('Folder can only be set when generating new file decks.');
+    }
     const resolved = await resolveModel(store.get().settings);
     const expectedModel = applyThinkingCap(resolved, plan.thinkingCap).spec;
     const accepted = store.get().batches.find(b => b.requestId === requestId);
-    if (accepted) { if (accepted.preflightId !== preflightId) fail('This request ID was already used for different work.'); return view(); }
+    if (accepted) {
+      if (accepted.preflightId !== preflightId || (accepted.requestedFolder ?? null) !== (requestedFolder ?? null)) {
+        fail('This request ID was already used for different work.');
+      }
+      return view();
+    }
     if (plan.revision !== store.get().revision || plan.settingsHash !== fingerprint(store.get().settings) || fingerprint(plan.model) !== fingerprint(expectedModel)) fail('The library or model changed. Run preflight again.');
     if (plan.kind === 'file') {
       const checked = fileGeneration.validateFileInput(plan.file);
@@ -536,10 +637,19 @@ function activate(ctx) {
           s.fileSources ??= {};
           s.fileSources[plan.sourceId] ??= { id: plan.sourceId, name: plan.file.name, fingerprint: plan.file.fingerprint, deckId: plan.deckId, deckName: plan.file.name, newLimit: 20 };
           const source = fileSource(s, plan.sourceId);
-          if (newSource) s.decks.push({ id: source.deckId, name: source.deckName, newLimit: source.newLimit, propositionIds: [] });
-          else deck(s, source.deckId);
+          if (newSource) {
+            const deckFolder = requestedFolder ? resolveCanonicalFolder(s.decks, requestedFolder) : undefined;
+            s.decks.push({
+              id: source.deckId,
+              name: source.deckName,
+              ...(deckFolder ? { folder: deckFolder } : {}),
+              newLimit: source.newLimit,
+              propositionIds: [],
+            });
+          } else deck(s, source.deckId);
         }
         s.batches.push({ id: batchId, kind: plan.kind ?? 'graph', requestId, preflightId, status: 'running', cancelRequested: false, createdAt: Date.now(),
+          ...(requestedFolder ? { requestedFolder } : {}),
           ...(plan.kind === 'file' ? { sourceId: plan.sourceId, deckId: plan.deckId, name: plan.file.name } : {}),
           chunks: plan.plans.map(p => ({ id: randomUUID(), requestId: randomUUID(), ...(plan.kind === 'file' ? { start: p.start, end: p.end } : { targetIds: p.input.targets }), status: 'pending', taskId: null, added: 0 })) });
       }, 'batch-changed');
@@ -655,7 +765,8 @@ function activate(ctx) {
       const specName = requiredText(input.deckSpec.name, 'Deck name').trim();
       const specSourceId = input.deckSpec.sourceId === undefined || input.deckSpec.sourceId === null ? undefined : requiredText(input.deckSpec.sourceId, 'Deck sourceId').trim();
       const specMeta = normalizeOptionalStringMap(input.deckSpec.meta, ['courseId', 'topicId'], 'Deck metadata');
-      cleanDeckSpec = { name: specName, ...(specSourceId ? { sourceId: specSourceId } : {}), ...(specMeta ? { meta: specMeta } : {}) };
+      const specFolder = Object.hasOwn(input.deckSpec, 'folder') ? normalizeFolder(input.deckSpec.folder) : undefined;
+      cleanDeckSpec = { name: specName, ...(specSourceId ? { sourceId: specSourceId } : {}), ...(specMeta ? { meta: specMeta } : {}), ...(specFolder ? { folder: specFolder } : {}) };
     }
     const cleanDeckId = input.deckId === undefined || input.deckId === null ? undefined : requiredText(input.deckId, 'Deck ID').trim();
     const cleanDeckName = input.deckName === undefined || input.deckName === null ? undefined : requiredText(input.deckName, 'Deck name').trim();
@@ -700,17 +811,25 @@ function activate(ctx) {
           targetDeck = s.decks.find(d => d.name.trim().toLowerCase() === desiredName.toLowerCase()) ?? null;
         }
         if (!targetDeck) {
+          const resolvedFolder = cleanDeckSpec?.folder ? resolveCanonicalFolder(s.decks, cleanDeckSpec.folder) : undefined;
           targetDeck = {
             id: randomUUID(),
             name: desiredName,
             ...(cleanDeckSpec?.sourceId ? { sourceId: cleanDeckSpec.sourceId } : {}),
             ...(cleanDeckSpec?.meta ? { meta: cleanDeckSpec.meta } : {}),
+            ...(resolvedFolder ? { folder: resolvedFolder } : {}),
             newLimit: 20,
             propositionIds: [],
           };
           s.decks.push(targetDeck);
-        } else if (cleanDeckSpec?.meta && !targetDeck.meta) {
-          targetDeck.meta = { ...cleanDeckSpec.meta };
+        } else {
+          if (cleanDeckSpec?.meta && !targetDeck.meta) {
+            targetDeck.meta = { ...cleanDeckSpec.meta };
+          }
+          if (cleanDeckSpec?.folder && !targetDeck.folder) {
+            const resolvedFolder = resolveCanonicalFolder(s.decks, cleanDeckSpec.folder, x => x.id === targetDeck.id);
+            if (resolvedFolder) targetDeck.folder = resolvedFolder;
+          }
         }
       }
 
@@ -897,11 +1016,14 @@ function activate(ctx) {
       const extraDeckTags = s.decks
         .filter(d => d.id !== primaryDeck.id && d.propositionIds.includes(p.id))
         .map(d => `deck:${sanitizeAnkiSlug(d.name)}`);
+      const tags = primaryDeck.folder
+        ? [...extraDeckTags, `folder:${sanitizeAnkiSlug(primaryDeck.folder)}`]
+        : extraDeckTags;
       exportedDecks.add(primaryDeck.id);
       for (const cue of cues) {
         if (seenCues.has(cue.id)) continue;
         seenCues.add(cue.id);
-        cards.push({ guid: `lh-${cue.id}`, front: cue.question, back: cue.answer, deck: primaryDeck.name, tags: extraDeckTags });
+        cards.push({ guid: `lh-${cue.id}`, front: cue.question, back: cue.answer, deck: primaryDeck.name, tags });
       }
     }
     if (!cards.length) fail('No cards to export.');
