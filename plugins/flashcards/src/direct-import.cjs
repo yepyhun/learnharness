@@ -521,11 +521,29 @@ function asParsedList(parsedFiles) {
   return Array.isArray(parsedFiles) ? parsedFiles : [parsedFiles];
 }
 
+function countFilesWithCards(files) {
+  return files.filter(f => f?.cards?.length > 0).length;
+}
+
+function uniqueDeckName(name, used) {
+  const key = n => n.trim().normalize('NFC').toLowerCase();
+  if (!used.has(key(name))) {
+    used.add(key(name));
+    return name;
+  }
+  let n = 2;
+  while (used.has(key(`${name} (${n})`))) n++;
+  const next = `${name} (${n})`;
+  used.add(key(next));
+  return next;
+}
+
 function defaultSplitMode(parsedFiles) {
   const files = asParsedList(parsedFiles);
   if (files.some(f => f && f.hasExplicitDecks && Array.isArray(f.explicitDecks) && f.explicitDecks.length > 0)) {
     return 'json-decks';
   }
+  if (countFilesWithCards(files) >= 2) return 'files';
   const totalCards = files.reduce((sum, f) => sum + (f?.cards?.length || 0), 0);
   if (totalCards > AUTO_SPLIT_THRESHOLD) return 'size';
   return 'single';
@@ -541,6 +559,10 @@ function planImportDecks(parsedFiles, options = {}) {
   let splitMode = options.splitMode || defaultSplitMode(files);
   if (splitMode === 'json-decks' && !hasExplicitDecks) splitMode = defaultSplitMode(files);
   if (splitMode === 'headings' && !hasHeadingSections) splitMode = 'single';
+  if (splitMode === 'files' && countFilesWithCards(files) < 2) splitMode = 'single';
+  const skippedEmptyFiles = splitMode === 'files'
+    ? files.filter(f => f && !(f.cards?.length > 0)).map(f => f.fileName || f.deckName || 'file')
+    : [];
 
   const maxCardsPerDeck = Number.isInteger(options.maxCardsPerDeck) && options.maxCardsPerDeck > 0
     ? options.maxCardsPerDeck
@@ -568,6 +590,18 @@ function planImportDecks(parsedFiles, options = {}) {
         } else if (file?.cards?.length > 0) {
           decks.push({ name: file.deckName || baseName, cards: file.cards.slice() });
         }
+      }
+    } else if (splitMode === 'files') {
+      // One deck per file; never auto-split by size, even above AUTO_SPLIT_THRESHOLD.
+      const used = new Set();
+      for (const file of files) {
+        if (!(file?.cards?.length > 0)) continue;
+        const name = uniqueDeckName(file.deckName || baseDeckNameFromFilename(file.fileName), used);
+        decks.push({
+          name,
+          ...(file.folder ? { folder: file.folder } : {}),
+          cards: file.cards.slice(),
+        });
       }
     } else if (splitMode === 'headings') {
       for (const file of files) {
@@ -618,6 +652,7 @@ function planImportDecks(parsedFiles, options = {}) {
     hasHeadingSections,
     hasExplicitDecks,
     skippedInvalidCount,
+    skippedEmptyFiles,
     exceedsLimits: limitError !== null,
     limitError,
   };

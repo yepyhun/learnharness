@@ -934,6 +934,7 @@ export function activate(ctx) {
     const initialMode = defaultSplitMode(parsedFiles);
     const hasHeadingSections = parsedFiles.some(f => f.hasHeadingSections);
     const hasExplicitDecks = parsedFiles.some(f => f.hasExplicitDecks);
+    const hasMultiFiles = parsedFiles.filter(f => f.cards.length > 0).length >= 2;
     const initialFolder = parsedFiles.find(f => f.folder)?.folder || '';
     const initialDeckName = parsedFiles.find(f => f.deckName)?.deckName || 'Imported deck';
 
@@ -957,6 +958,9 @@ export function activate(ctx) {
         splitSelect.append(opt);
       };
       addOption('single', 'Single deck');
+      if (hasMultiFiles) {
+        addOption('files', 'One deck per file');
+      }
       for (const size of SPLIT_SIZE_OPTIONS) {
         addOption(`size:${size}`, `Max ${size} cards per deck (balanced)`);
       }
@@ -1049,7 +1053,10 @@ export function activate(ctx) {
         const skippedNote = currentPlan.skippedInvalidCount
           ? ` (${currentPlan.skippedInvalidCount} incomplete skipped)`
           : '';
-        summary.textContent = `${cardLabel} from ${fileLabel} → ${deckLabel}${skippedNote}`;
+        const emptyNote = currentPlan.skippedEmptyFiles?.length
+          ? ` (${currentPlan.skippedEmptyFiles.length} empty ${currentPlan.skippedEmptyFiles.length === 1 ? 'file' : 'files'} skipped)`
+          : '';
+        summary.textContent = `${cardLabel} from ${fileLabel} → ${deckLabel}${skippedNote}${emptyNote}`;
 
         previewList.replaceChildren(...currentPlan.decks.map(d => {
           const item = el('li', 'fc-import-preview-item');
