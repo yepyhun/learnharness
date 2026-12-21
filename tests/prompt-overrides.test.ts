@@ -624,9 +624,9 @@ describe("adaptive teach prompt overrides (8-row composition matrix + token-delt
 		}
 		const charDelta = totalChars - BASELINE_FOUR_FILES_CHARS;
 		const estTokenDelta = charDelta / 4;
-		// Cumulative budget covering adaptive-teach-v1 + lh-a9v (first-turn check rule) + whole-frame-before-parts + stream-a pedagogy prompts.
-		assert.ok(charDelta <= 1250, `factory doctrine char delta ${charDelta} exceeds +1250 char budget`);
-		assert.ok(estTokenDelta <= 315, `factory doctrine est. token delta ${estTokenDelta} exceeds +315 token budget`);
+		// Cumulative budget covering adaptive-teach-v1 + lh-a9v (first-turn check rule) + whole-frame-before-parts + stream-a + agency-first pedagogy prompts (total composed prompts are net shorter).
+		assert.ok(charDelta <= 1370, `factory doctrine char delta ${charDelta} exceeds +1370 char budget`);
+		assert.ok(estTokenDelta <= 345, `factory doctrine est. token delta ${estTokenDelta} exceeds +345 token budget`);
 
 		// Explicitly measure tool-schema overhead of registering explain alongside quiz in adaptive mode
 		const fakeCtx = { chatId: "chat_delta", chatStore: undefined as never, jobStore: undefined as never, spawn: () => {} };

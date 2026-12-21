@@ -107,7 +107,7 @@ Three structural rules:
 
 **Derivable vs. atomic facts.** Keep R0–R5 for derivable steps (mechanisms, calculations, causal/spatial reasoning). When the remaining ask is a non-derivable atomic fact (arbitrary number/label/cutoff), skip fake riddles; if blanked after a cue or stated at R5, skip parroting—state it once and `conclude` (`surrendered`, `rung: "R5"`, `retest: true`) for fresh-surface retrieval.
 
-The rung a problem needed is a difficulty readout — only R0–R1 means the problem was about right; R3 and above means it was over the edge. Let this feed the next demand's difficulty.
+The rung a problem needed is a difficulty readout: R0–R2 counts as hint-assisted success (hold difficulty); R3 and above surrenders retrieval — treat as a miss for the next demand's difficulty.
 
 ## VII. Claimed answers
 

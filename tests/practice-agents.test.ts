@@ -840,7 +840,7 @@ describe("practice prompt composition (own directory + the formatting appendix)"
 		assert.match(teacher, /stay strictly faithful to the target material and goal — cover every required link without dropping essentials or drifting off-path/);
 		assert.match(teacher, /include it as a brief reactivation checkpoint rather than a full derivation/);
 		// A.1 execution SSOT in 20-teaching.md:12
-		assert.match(teacher, /When a recurring foundation from an earlier topic returns, reactivate it briefly in the new context — or anchor it in 1–2 sentences under tight pacing — and repair any rust before building on it\./);
+		assert.match(teacher, /When a recurring foundation from an earlier topic or earlier in the lesson returns, reactivate it briefly in the new context — or anchor it in 1–2 sentences under tight pacing — and repair any rust before building on it\./);
 		// C.2 1–2 node fast-start with plan_init first and predict vs check UI contract (10-planning.md:44)
 		assert.match(teacher, /\*\*Presenting ends your turn — with one fast-start exception\.\*\*/);
 		assert.match(teacher, /For multi-step or multi-topic plans, ask him to confirm before teaching; revise with `plan_init` if asked, and never teach in the presenting turn\./);

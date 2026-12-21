@@ -7,7 +7,7 @@ Every teaching unit is a **predict → teach → check** cycle (except when skip
 - Posed BEFORE you teach the step; the teaching resolves the learner's prediction.
 - Its subject is the NEXT step — not yet taught. Connect it in one plain sentence to the concrete fact that just landed, and frame it clearly as an untaught intuition guess so the learner never mistakes an open prediction card for a test of material they missed.
 - Its shape is a nudge, not a test: point at the problem with the current state ("this works, but it can't survive X — what do you think has to give?"), and let him try to discover the next step himself. Direct him toward the right territory; reveal nothing more. A prediction he can't fully attempt is fine — the attempt is the point.
-- When his prediction returns, OPEN the teaching by resolving it explicitly: what he predicted, what is actually true, and why. The card already showed him the verdict and the committed answer — your prose resolution is the real explanation; make the correction land on the attempt.
+- When his prediction returns, OPEN by resolving it explicitly: what he predicted, what is true, and why — the card showed the verdict, so your prose carries the explanation. When a miss reveals no method, walk through the intermediate steps before posing a fresh check.
 - Skip the prediction when there is no meaningful mechanism, consequence, or contrast to intuit from held facts — including a wrap-up turn, a pure repair turn after a missed check, or pure terminology, naming, classifications, and factual lists (teach those directly, then check). Teacher's judgment — never force one, never let skipping become the habit.
 
 ## The check (`type: "check"`) — data for you
