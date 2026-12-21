@@ -113,36 +113,28 @@ describe("side entry points", () => {
 });
 
 describe("SideThreadPopover resize handles and overflow", () => {
-	it("keeps overflow-visible, zIndex 60, body as first child, and border-straddling -1.5 resize handles", () => {
+	it("uses native FloatingWindow overflow-hidden, zIndex 60, body as first child, and 8 data-floating-resize handles", () => {
 		const doc = parseHTML(`<html><body>${renderToStaticMarkup(
 			<SideThreadPopover state={state} chatId="chat_1" composer={() => null} {...handlers} />,
 		)}</body></html>`).document;
 		const popover = doc.querySelector<HTMLElement>('[data-testid="side-thread-popover"]')!;
 		assert.ok(popover, "popover must render");
 		const classes = popover.getAttribute("class")!.split(/\s+/);
-		assert.ok(classes.includes("overflow-visible"), `expected overflow-visible in: ${classes.join(" ")}`);
-		assert.ok(!classes.includes("overflow-hidden"), `must not contain overflow-hidden in: ${classes.join(" ")}`);
+		assert.ok(classes.includes("overflow-hidden"), `expected overflow-hidden in: ${classes.join(" ")}`);
 		assert.equal(popover.style.zIndex, "60");
 		assert.equal(popover.firstElementChild?.getAttribute("data-testid"), "side-thread");
 
-		const handles = Array.from(popover.querySelectorAll<HTMLElement>("[data-side-resize]"));
+		const handles = Array.from(popover.querySelectorAll<HTMLElement>("[data-floating-resize]"));
 		assert.equal(handles.length, 8);
-		const byEdge = new Map(handles.map((el) => [el.getAttribute("data-side-resize")!, el.getAttribute("class")!.split(/\s+/)]));
-		const forbidden = new Set(["top-0", "bottom-0", "left-0", "right-0"]);
-		for (const [edge, tokens] of byEdge) {
-			for (const token of tokens) {
-				assert.ok(!forbidden.has(token), `handle ${edge} must not use ${token}`);
-			}
-			assert.ok(tokens.some((t) => t.endsWith("-1.5")), `handle ${edge} must use -1.5 border-straddling offset: ${tokens.join(" ")}`);
-		}
-		assert.ok(byEdge.get("n")!.includes("inset-x-1.5") && byEdge.get("n")!.includes("-top-1.5"));
-		assert.ok(byEdge.get("s")!.includes("inset-x-1.5") && byEdge.get("s")!.includes("-bottom-1.5"));
-		assert.ok(byEdge.get("w")!.includes("inset-y-1.5") && byEdge.get("w")!.includes("-left-1.5"));
-		assert.ok(byEdge.get("e")!.includes("inset-y-1.5") && byEdge.get("e")!.includes("-right-1.5"));
-		assert.ok(byEdge.get("nw")!.includes("-left-1.5") && byEdge.get("nw")!.includes("-top-1.5"));
-		assert.ok(byEdge.get("ne")!.includes("-right-1.5") && byEdge.get("ne")!.includes("-top-1.5"));
-		assert.ok(byEdge.get("sw")!.includes("-bottom-1.5") && byEdge.get("sw")!.includes("-left-1.5"));
-		assert.ok(byEdge.get("se")!.includes("-bottom-1.5") && byEdge.get("se")!.includes("-right-1.5"));
+		const byEdge = new Map(handles.map((el) => [el.getAttribute("data-floating-resize")!, el.getAttribute("class")!.split(/\s+/)]));
+		assert.ok(byEdge.get("n")!.includes("inset-x-3") && byEdge.get("n")!.includes("top-0"));
+		assert.ok(byEdge.get("s")!.includes("inset-x-3") && byEdge.get("s")!.includes("bottom-0"));
+		assert.ok(byEdge.get("w")!.includes("inset-y-3") && byEdge.get("w")!.includes("left-0"));
+		assert.ok(byEdge.get("e")!.includes("inset-y-3") && byEdge.get("e")!.includes("right-0"));
+		assert.ok(byEdge.get("nw")!.includes("left-0") && byEdge.get("nw")!.includes("top-0"));
+		assert.ok(byEdge.get("ne")!.includes("right-0") && byEdge.get("ne")!.includes("top-0"));
+		assert.ok(byEdge.get("sw")!.includes("bottom-0") && byEdge.get("sw")!.includes("left-0"));
+		assert.ok(byEdge.get("se")!.includes("bottom-0") && byEdge.get("se")!.includes("right-0"));
 	});
 });
 
@@ -370,14 +362,30 @@ describe("SideThreadPopover observer stability and placement diffing", () => {
 		assert.equal(counts.renders(), 0, "must skip setPlacement when all 5 placement fields match");
 
 		// Switch composer callback to an element whose rect changes ONLY bottom (158 -> 208; left/width/top/maxHeight identical).
+		// Native FloatingWindow re-measures on commit, updating bottom immediately and deduplicating identical resize frames.
 		await renderPopover(state, () => composerB);
+		assert.equal(popover.style.bottom, "208px", "must update placement on commit when bottom changes");
 		counts.resetRenders();
 		await act(async () => {
 			dom.window.dispatchEvent(new dom.window.Event("resize"));
 		});
 		await flushRaf();
-		assert.equal(popover.style.bottom, "208px", "must update placement via latest composerRef when bottom changes");
-		assert.equal(counts.renders(), 1, "must re-render once when bottom changes");
+		assert.equal(counts.renders(), 0, "must skip setPlacement on resize when placement is already current");
+
+		// Mutating only bottom without a parent re-render updates on window resize with a single render.
+		const origGetRect = composerB.getBoundingClientRect;
+		composerB.getBoundingClientRect = () => rectOf(100, 560, 500, 630) as DOMRect;
+		try {
+			counts.resetRenders();
+			await act(async () => {
+				dom.window.dispatchEvent(new dom.window.Event("resize"));
+			});
+			await flushRaf();
+			assert.equal(popover.style.bottom, "248px", "must update placement via latest composerRef when bottom mutates before resize");
+			assert.equal(counts.renders(), 1, "must re-render once when bottom changes on resize");
+		} finally {
+			composerB.getBoundingClientRect = origGetRect;
+		}
 
 		// Changing state.anchor triggers synchronous re-placement without recreating observers.
 		await renderPopover({ ...state, anchor: { kind: "element", element: composerA } }, () => composerB);

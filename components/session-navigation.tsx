@@ -1,26 +1,40 @@
 "use client";
 
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useStickToBottomContext, type StickToBottomContext } from "use-stick-to-bottom";
 import { messageAnchorId, messageIdFromHash } from "@/src/core";
-import type { VirtualTranscriptHandle } from "./virtual-transcript";
 
 export type SessionScrollContext = Pick<StickToBottomContext, "scrollRef" | "stopScroll">;
 
 /** Scroll only the session's own containers (including tall question/code
  * areas), never sidebar/chrome. Inner containers move first, then the main
  * transcript. stopScroll releases the sticky-bottom animation BEFORE jumping. */
-export function scrollSessionTarget(target: Range | HTMLElement, scope: HTMLElement, context: SessionScrollContext | null): void {
-	const node = "startContainer" in target ? target.startContainer : target;
+export function scrollSessionTarget(target: Range | HTMLElement, scope: HTMLElement, context: SessionScrollContext | null, { revealMathX = false }: { revealMathX?: boolean } = {}): void {
+	const isRange = "startContainer" in target;
+	const node = isRange ? target.startContainer : target;
 	const main = context?.scrollRef.current;
 	if (main?.contains(node)) context!.stopScroll();
 	for (let element = node.parentElement; element && scope.contains(element); element = element.parentElement) {
 		const view = element.ownerDocument.defaultView;
 		const style = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(element) : null;
-		if (element !== main && (!style || !/(auto|scroll)/.test(style.overflowY) || element.scrollHeight <= element.clientHeight)) continue;
+		const scrollY = element === main || (!!style && /^(auto|scroll)$/.test(style.overflowY) && element.scrollHeight > element.clientHeight);
+		// Find opts into revealing a highlight within an overwide formula.
+		// Citation ranges and message jumps leave the learner's X position alone.
+		const scrollMathX = revealMathX && isRange && element !== main && !!style && /^(auto|scroll)$/.test(style.overflowX) &&
+			element.scrollWidth > element.clientWidth && element.matches(".katex, .katex-display, .lh-nobreak:has(.katex)");
+		if (!scrollY && !scrollMathX) continue;
 		const rect = target.getBoundingClientRect();
 		const container = element.getBoundingClientRect();
-		element.scrollTo({ top: element.scrollTop + rect.top - container.top - 16, behavior: "instant" });
+		const options: ScrollToOptions = { behavior: "instant" };
+		if (scrollY) options.top = element.scrollTop + rect.top - container.top - 16;
+		if (scrollMathX) {
+			const left = container.left + element.clientLeft;
+			const right = left + element.clientWidth;
+			// If the match itself is wider than the viewport, favor its start.
+			const shift = rect.left < left ? rect.left - left : Math.max(0, Math.min(rect.right - right, rect.left - left));
+			if (shift) options.left = element.scrollLeft + shift;
+		}
+		if (options.top !== undefined || options.left !== undefined) element.scrollTo(options);
 	}
 }
 
@@ -32,7 +46,7 @@ export function scrollSessionTarget(target: Range | HTMLElement, scope: HTMLElem
  * frame-chained rAF proved cancellable mid-flight in dev (the owner's
  * every-link-lands-at-bottom report, 2026-10-13) — a synchronous tick that
  * retries until both elements exist has no cancellation window. */
-export function SessionMessageNavigation({ virtualTranscriptRef }: { virtualTranscriptRef?: RefObject<VirtualTranscriptHandle | null> }) {
+export function SessionMessageNavigation() {
 	const context = useStickToBottomContext();
 	// ABSORB IDENTITY CHURN (the 2026-10-13 heisenbug): use-stick-to-bottom
 	// re-creates stopScroll (and thus this context) while its initial scroll
@@ -44,8 +58,6 @@ export function SessionMessageNavigation({ virtualTranscriptRef }: { virtualTran
 	const contextRef = useRef(context);
 	contextRef.current = context;
 	const lastJump = useRef<{ hash: string; target: HTMLElement } | null>(null);
-	const mounting = useRef<string | null>(null);
-	const jumpRef = useRef<() => boolean>(() => false);
 	const flash = useRef<{ target: HTMLElement; timer: number } | null>(null);
 	const clearFlash = useCallback(() => {
 		if (!flash.current) return;
@@ -59,17 +71,9 @@ export function SessionMessageNavigation({ virtualTranscriptRef }: { virtualTran
 	const jump = useCallback((): boolean => {
 		const { scrollRef, stopScroll } = contextRef.current;
 		const hash = window.location.hash;
-		if (virtualTranscriptRef?.current && lastJump.current?.hash === hash) return true;
 		const messageId = messageIdFromHash(hash);
 		const main = scrollRef.current;
 		const target = messageId ? document.getElementById(messageAnchorId(messageId)) : null;
-		if (!target && messageId && virtualTranscriptRef?.current && mounting.current !== messageId) {
-			mounting.current = messageId;
-			void virtualTranscriptRef.current.revealMessage(messageId).then(element => {
-				mounting.current = null;
-				if (element && document.getElementById(messageAnchorId(messageId)) && window.location.hash === hash) jumpRef.current();
-			});
-		}
 		if (!main || !target || !main.contains(target)) return false;
 		if (lastJump.current?.hash === hash && lastJump.current.target === target) return true;
 		stopScroll();
@@ -79,8 +83,7 @@ export function SessionMessageNavigation({ virtualTranscriptRef }: { virtualTran
 		flash.current = { target, timer: window.setTimeout(clearFlash, 2_000) };
 		lastJump.current = { hash, target };
 		return true;
-	}, [clearFlash, virtualTranscriptRef]);
-	jumpRef.current = jump;
+	}, [clearFlash]);
 
 	// Arrival on mount (a graph link opened this session, or a full load
 	// carried the hash): retry on a short interval until the scroller and the

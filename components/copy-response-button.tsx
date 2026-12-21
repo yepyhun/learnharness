@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { CheckIcon, CopyIcon } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { blurAfterPointerClick } from "./focus-hygiene";
 import { copyText } from "./md-blocks";
+import { TRANSCRIPT_QUIET_ACTION_INK } from "./transcript-entry-actions";
 
 /** Copy the whole response (its text parts, in order). A select-then-copy is
  *  the only other way and it loses the passage boundaries. The icon flips to
@@ -22,7 +24,7 @@ export function CopyResponseButton({ getText }: { getText: () => string }) {
 			data-testid="copy-response-button"
 			aria-label={copied ? "Copied" : "Copy response"}
 			title={copied ? "Copied" : "Copy response"}
-			className={copied ? "text-muted-foreground" : "text-muted-foreground/40 hover:text-muted-foreground"}
+			className={cn("transition-colors duration-120", copied ? "text-muted-foreground" : TRANSCRIPT_QUIET_ACTION_INK)}
 			onClick={(event) => {
 				blurAfterPointerClick(event);
 				void copyText(getText()).then((ok) => {

@@ -72,7 +72,7 @@ export function ProblemCard({ part }: ArtifactPartProps) {
 	const input = (part.input ?? {}) as { statement?: string };
 	const statement = typeof input.statement === "string" ? input.statement : "";
 	return (
-		<div data-testid="problem-card" className="lh-card-enter my-1 rounded-xl border bg-card p-4">
+		<div data-testid="problem-card" className="lh-card-enter rounded-xl border bg-card p-4">
 			<div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Problem</div>
 			<div className="lh-prose text-[15px]">
 				<ToolContentResponse decorationScope="practice:prompt">{statement}</ToolContentResponse>
@@ -104,7 +104,7 @@ export function ConcludeCard({ part }: ArtifactPartProps) {
 	// learner clicked; the record needs only the fact).
 	if (originalPresented.dismissed) {
 		return (
-			<div data-testid="conclude-card" className="my-1 px-1 text-sm text-muted-foreground/70">
+			<div data-testid="conclude-card" className="px-1 text-sm text-muted-foreground/70">
 				Problem dismissed.
 			</div>
 		);
@@ -116,7 +116,7 @@ export function ConcludeCard({ part }: ArtifactPartProps) {
 	const verdict = typeof effective.verdict === "string" ? effective.verdict : "";
 
 	return (
-		<div data-testid="conclude-card" className="lh-card-enter relative my-1 rounded-xl border bg-card p-4">
+		<div data-testid="conclude-card" className="lh-card-enter relative rounded-xl border bg-card p-4">
 			{/* The heading row (owner round 3, 2026-10-05): plain 'Concluded'
 			    eyebrow + the outcome in the quiz cards' EXACT chip register —
 			    no more two same-weight headings stacked. */}
@@ -195,7 +195,7 @@ export function AmendConcludeCard({ part }: ArtifactPartProps) {
 	if (part.state !== "output-available") return null;
 	const presented = presentPracticeConclude((part.input ?? {}) as PracticeConcludeInput);
 	return (
-		<div data-testid="amend-conclude-card" className="my-1 px-1 text-xs text-muted-foreground/75">
+		<div data-testid="amend-conclude-card" className="px-1 text-xs text-muted-foreground/75">
 			Verdict amended{presented.badgeLabel !== null ? ` · ${presented.badgeLabel}` : ""}
 		</div>
 	);

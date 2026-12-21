@@ -12,8 +12,9 @@ import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { PracticeDock } from "../components/practice-dock.tsx";
 import { SessionModel } from "../components/session-core.ts";
+import { readDraft, rememberDraft } from "../components/saved-draft.ts";
 import { PluginSubmissionRunner } from "../components/plugin-submission-runner.ts";
-import { builtinClipboardSubmission, encodeClipboardImages, submissionImages, type BuiltinSubmissionCapture, type CaptureClipboardSubmission } from "../components/plugin-submission-adapters.ts";
+import { builtinClipboardSubmission, encodeClipboardImages, submissionImages, type BuiltinSubmissionCapture, type CaptureClipboardSubmission, type ClearedThinkingHandle } from "../components/plugin-submission-adapters.ts";
 import { buildAnswer, newUserMessage, pendingQuestionOf, toClientQuestion, validatePluginBuiltinSubmissionAnswer, type ChatInput, type LhMessage, type PluginSubmissionTarget, type QuizToolInput, type UserSteerInput } from "../src/core/index.ts";
 
 // A small, ordinary 1x1 GIF; the DOM harness exercises native paste and the
@@ -27,7 +28,8 @@ class FixtureFileReader {
 	readAsDataURL(file: File) {
 		void file.arrayBuffer().then(buffer => {
 			if (this.cancelled) return;
-			this.result = `data:${file.type};base64,${Buffer.from(buffer).toString("base64")}`;
+			const data = file.name === "invalid.gif" ? "%" : Buffer.from(buffer).toString("base64");
+			this.result = `data:${file.type};base64,${data}`;
 			this.onloadend?.();
 		});
 	}
@@ -141,9 +143,9 @@ test("open native answer can send just the image on the answer channel", async (
 	} finally { await f.close(); }
 });
 
-test("native practice captures images after finalization and clears only accepted captured attachments", async () => {
+test("native practice preserves later edits and restores optimistically cleared work on refusal", async () => {
 	const f = fixture();
-	type ThinkingCapture = { text: () => string; files: CaptureClipboardSubmission; clear(captured: string): void };
+	type ThinkingCapture = { text: () => string; files: CaptureClipboardSubmission; clear(captured: string): ClearedThinkingHandle | void };
 	let capture: ThinkingCapture | undefined;
 	try {
 		await act(async () => f.root.render(<PracticeDock problemCallId="problem" input={{ statement: "Work it out" }} expanded onExpand={() => {}} onSubmit={() => assert.fail("prepare")}
@@ -172,6 +174,31 @@ test("native practice captures images after finalization and clears only accepte
 		await act(async () => { next.clear(text); snapshot.accepted(); attempt.accepted(); });
 		assert.deepEqual(thumbLabels(f.host), ["newer.gif"]);
 		assert.equal(editor(f.host).textContent, "new thinking");
+
+		await act(async () => button.click());
+		const retry = capture as ThinkingCapture;
+		const retryClipboard = retry.files();
+		const retryText = retry.text();
+		let cleared: ClearedThinkingHandle | void;
+		await act(async () => { cleared = retry.clear(retryText); retryClipboard.hide(); });
+		assert.equal(editor(f.host).textContent, "");
+		assert.deepEqual(thumbLabels(f.host), []);
+		const field = editor(f.host);
+		await f.paste(field, photo("next.gif"), "another thought ");
+		let settled = false;
+		await act(async () => {
+			field.dispatchEvent(new window.Event("compositionstart"));
+			field.textContent = "another thought 日本語";
+			field.dispatchEvent(new window.Event("input"));
+			cleared?.restore(() => { settled = true; });
+			retryClipboard.restore();
+		});
+		assert.equal(settled, false);
+		assert.equal(field.textContent, "another thought 日本語");
+		await act(async () => { field.dispatchEvent(new window.Event("compositionend")); });
+		assert.equal(settled, true);
+		assert.equal(field.textContent, "new thinking\n\nanother thought 日本語");
+		assert.deepEqual(thumbLabels(f.host), ["newer.gif", "next.gif"]);
 	} finally { await f.close(); }
 });
 
@@ -204,11 +231,79 @@ test("learner composers treat images as sendable content rather than Next or Sto
 	} finally { await f.close(); }
 });
 
+test("PracticeDock defers durable draft clearing until accept() and restores untrimmed draft on refusal without writing customInput drafts", async () => {
+	const f = fixture();
+	const draftKey = `practice-trap5-${Date.now()}`;
+	type ThinkingCapture = { text: () => string; clear(captured: string): ClearedThinkingHandle | void };
+	let capture: ThinkingCapture | undefined;
+	try {
+		await act(async () => f.root.render(<PracticeDock draftKey={draftKey} problemCallId="problem" input={{ statement: "Work it out" }} expanded onExpand={() => {}} onSubmit={() => assert.fail("prepare")}
+			onPrepareSubmission={(text, clear) => { capture = { text, clear }; }} />));
+		const field = editor(f.host);
+		await act(async () => {
+			field.textContent = "first draft — café   ";
+			field.dispatchEvent(new window.Event("input", { bubbles: true }));
+		});
+		assert.equal(readDraft(draftKey), "first draft — café   ");
+
+		await act(async () => f.host.querySelector<HTMLButtonElement>('[data-testid="practice-send"]')!.click());
+		assert.ok(capture);
+		const captured = capture!.text();
+		assert.equal(captured, "first draft — café");
+
+		let handle: ClearedThinkingHandle | void;
+		await act(async () => { handle = capture!.clear(captured); });
+		assert.equal(field.textContent, "", "preview visually clears native thinking field");
+		assert.equal(readDraft(draftKey), "first draft — café   ", "preview must NOT clear durable saved draft before accept()");
+
+		// Learner types newer text before 503 refusal settles.
+		await act(async () => {
+			field.textContent = "second part";
+			field.dispatchEvent(new window.Event("input", { bubbles: true }));
+		});
+		let settled = false;
+		await act(async () => { handle?.restore(() => { settled = true; }); });
+		assert.equal(settled, true);
+		assert.equal(field.textContent, "first draft — café   \n\nsecond part");
+		assert.equal(readDraft(draftKey), "first draft — café   \n\nsecond part", "restore resyncs durable draft");
+
+		// Second attempt succeeds: accept() clears durable draft matching exact untrimmed previous value.
+		await act(async () => f.host.querySelector<HTMLButtonElement>('[data-testid="practice-send"]')!.click());
+		const secondCaptured = capture!.text();
+		await act(async () => { handle = capture!.clear(secondCaptured); });
+		assert.equal(readDraft(draftKey), "first draft — café   \n\nsecond part");
+		await act(async () => { handle?.accept(); });
+		assert.equal(readDraft(draftKey), "", "accept() clears durable draft once server acknowledges");
+
+		// customInput path clears custom thinking via onThinkingChange("") and never touches saved-draft.
+		const customKey = `practice-custom-trap5-${Date.now()}`;
+		rememberDraft(customKey, "untouched native draft");
+		let customThinking = "plugin draft";
+		let customCapture: ThinkingCapture | undefined;
+		await act(async () => f.root.render(<PracticeDock draftKey={customKey} problemCallId="problem" input={{ statement: "Work it out" }} expanded onExpand={() => {}} onSubmit={() => {}}
+			customInput={{
+				editor: <div>Custom</div>,
+				thinking: customThinking,
+				onThinkingChange: (v) => { customThinking = v; },
+				ready: true,
+				prepare: (text, clear) => { customCapture = { text, clear }; },
+			}} />));
+		await act(async () => f.host.querySelector<HTMLButtonElement>('[data-testid="practice-send"]')!.click());
+		let customHandle: ClearedThinkingHandle | void;
+		await act(async () => { customHandle = customCapture!.clear(customCapture!.text()); });
+		assert.equal(customThinking, "");
+		await act(async () => { customHandle?.accept(); });
+		assert.equal(readDraft(customKey), "untouched native draft", "customInput accept() must never overwrite native saved draft");
+	} finally { await f.close(); }
+});
+
 for (const busy of [false, true]) test(`production Chat ${busy ? "steers" : "sends"} clipboard images, retaining refusal and newer edits`, async () => {
 	const chatId = busy ? "clipboard-steer" : "clipboard-send";
 	const messages: LhMessage[] = [{ ...fauxAssistantMessage("A synthetic lesson"), id: "lesson" }];
 	const posts: (ChatInput | UserSteerInput)[] = [];
 	let settle!: (response: Response) => void;
+	let disconnect!: (error: Error) => void;
+	let stopped = 0;
 	let streamWriter!: ReadableStreamDefaultController<Uint8Array>;
 	const stream = new ReadableStream<Uint8Array>({ start(controller) { streamWriter = controller; } });
 	const model = { provider: "fixture", id: "fixture-model", name: "Fixture", input: ["text", "image"], reasoning: false, supportedLevels: ["off"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 };
@@ -236,9 +331,10 @@ for (const busy of [false, true]) test(`production Chat ${busy ? "steers" : "sen
 				if (url === `/api/chats/${chatId}/side-chats`) return Response.json({ threads: [] });
 				if (url === `/api/jobs?chatId=${chatId}`) return Response.json({ jobs: [], turnInFlight: busy });
 				if (url === `/api/chats/${chatId}/stream`) return new Response(stream);
+				if (url === "/api/activity/abort") { stopped++; return Response.json({ ok: true }); }
 				if (url === (busy ? `/api/chats/${chatId}/steer` : "/api/chat") && init?.method === "POST") {
 					posts.push(JSON.parse(String(init.body)).input);
-					return new Promise<Response>(resolve => { settle = resolve; });
+					return new Promise<Response>((resolve, reject) => { settle = resolve; disconnect = reject; });
 				}
 				assert.fail(`Unexpected fixture request: ${url}`);
 			},
@@ -252,6 +348,16 @@ for (const busy of [false, true]) test(`production Chat ${busy ? "steers" : "sen
 			await act(async () => field().dispatchEvent(event));
 		};
 		const submit = async () => act(async () => form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+		const draft = busy ? "" : "A synthetic example";
+		if (!busy) {
+			await paste(photo("invalid.gif"), draft);
+			await submit();
+			assert.equal(posts.length, 0);
+			assert.equal(field().textContent, draft);
+			assert.deepEqual(thumbLabels(host), ["invalid.gif"]);
+			assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /native base64/);
+			await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Remove invalid.gif"]')!.click());
+		}
 		await paste(photo("first.gif"));
 		assert.deepEqual(thumbLabels(host), ["first.gif"]);
 		assert.equal(form().querySelector('button[type="submit"]')?.getAttribute("aria-label"), "Send");
@@ -261,13 +367,38 @@ for (const busy of [false, true]) test(`production Chat ${busy ? "steers" : "sen
 		assert.ok(first);
 		assert.equal(first.type, busy ? "steer" : "text");
 		if (first.type !== "text" && first.type !== "steer") assert.fail("expected native message");
-		assert.equal(first.text, "");
+		assert.equal(first.text, draft);
 		assert.deepEqual(first.images, [{ type: "image", mimeType: "image/gif", data: imageData }]);
+		if (!busy) {
+			// The POST is still held; the optimistic transcript and composer move together.
+			const row = host.querySelector('[data-testid="user-message"]');
+			assert.ok(row);
+			assert.ok(row.textContent?.includes(draft));
+			assert.ok(row.querySelector('[data-testid="submitted-images"] img'));
+			assert.equal(field().textContent, "");
+			assert.deepEqual(thumbLabels(host), []);
+		}
 		await act(async () => settle(new Response("The selected model does not support images. Your input has been kept.", { status: 400 })));
+		assert.equal(field().textContent, draft);
 		assert.deepEqual(thumbLabels(host), ["first.gif"]);
 		await submit(); assert.equal(posts.length, 2);
+		if (!busy) {
+			await paste(photo("second.gif"), "Second draft");
+			// No second turn can overtake an unacknowledged one. The existing
+			// in-flight action is Stop, not another POST of these newer edits.
+			assert.equal(form().querySelector('button[type="submit"]')?.getAttribute("aria-label"), "Stop");
+			await submit();
+			assert.equal(stopped, 1);
+			assert.equal(posts.length, 2);
+			await act(async () => disconnect(new Error("Synthetic network loss")));
+			assert.equal(field().textContent, `${draft}\n\nSecond draft`);
+			assert.deepEqual(thumbLabels(host), ["first.gif", "second.gif"]);
+			assert.equal(posts.length, 2, "recovery never retries the send by itself");
+			await submit();
+			assert.deepEqual(posts[2], { type: "text", text: `${draft}\n\nSecond draft`, images: [...first.images!, ...first.images!] });
+			messages.push(newUserMessage(`${draft}\n\nSecond draft`, [...first.images!, ...first.images!]));
+		}
 		await paste(photo("newer.gif"), "New draft");
-		if (!busy) messages.push(newUserMessage(first.text, first.images));
 		await act(async () => settle(Response.json({ ok: true })));
 		assert.deepEqual(thumbLabels(host), ["newer.gif"]);
 		assert.equal(field().textContent, "New draft");

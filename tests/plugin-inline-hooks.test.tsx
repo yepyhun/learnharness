@@ -23,6 +23,10 @@ import { CatalogReadmeMarkdown, PassiveMarkdown } from "../components/passive-ma
 import { PluginFrontendManager, type PluginHost } from "../components/plugin-manager.ts";
 import { PluginManagerContext, PluginsProvider } from "../components/plugins.tsx";
 import { QuestionDock } from "../components/question-dock.tsx";
+import { AnsweredCard } from "../components/answered-card.tsx";
+import { DismissedQuestionCard } from "../components/dismissed-question-card.tsx";
+import { AppearanceProvider } from "../components/settings/appearance.tsx";
+import { DEFAULT_THEME } from "../src/core/themes.ts";
 import { QuestionPreview } from "../components/question-preview.tsx";
 import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
 import { SurfaceRegion, usePageSurfaceBoundary } from "../components/plugin-surfaces.tsx";
@@ -31,6 +35,7 @@ import { SelectionToolbar } from "../components/selection-toolbar.tsx";
 import { captureSelection, readSourceText, selectorFromBoundaries } from "../components/selection-text.ts";
 import { SideThreadBody } from "../components/side-thread.tsx";
 import { buildPluginSideChatOpenArgs, sideThreadReducer, type SideThreadState } from "../components/use-side-thread.ts";
+import { buildAnswer, normalizeOptions, resolveCorrect, type QuestionData } from "../src/core/question-core.ts";
 import { parseSideAskInput, serializeCitation, SIDE_QUESTION_MAX_CHARS, SIDE_QUOTE_MAX_CHARS, type AskToolInput, type LhMessage, type PluginFrontendContext, type PluginFrontendModule, type PluginInfo, type PluginInlineDecoratorEvent, type PluginInlineDecoratorScope, type PluginSurfaceTarget, type QuizToolInput } from "../src/core/index.ts";
 import { installModalDom } from "./modal-dom.ts";
 
@@ -1760,6 +1765,103 @@ describe("Slice 1A core inline decorator hooks (Streamdown 2.5.0 E2E)", () => {
 					`${tc.name}: body terms must stay decorated`,
 				);
 			}
+		} finally {
+			release();
+		}
+	});
+
+	it("decorates AnsweredCard and DismissedQuestionCard prompt, details, options, Why, and Answer with inline KaTeX under teaching:settled", () => {
+		const release = setActiveInlineDecoratorSource({
+			getDecorators: (scope) =>
+				scope === "teaching:settled"
+					? [
+							{
+								qualifiedId: "glossary/katex-cards",
+								pluginId: "glossary",
+								scopes: ["teaching:settled"],
+								decorator: {
+									id: "katex-cards",
+									match(text) {
+										const out: Array<{ start: number; end: number; key: string }> = [];
+										const re = /\b(?:enzyme|catalyst|Km)\b/gi;
+										let m: RegExpExecArray | null;
+										while ((m = re.exec(text)) !== null) {
+											out.push({ start: m.index, end: m.index + m[0].length, key: m[0].toLowerCase() });
+										}
+										return out;
+									},
+								},
+								reportError: () => {},
+							},
+						]
+					: [],
+		});
+
+		try {
+			const quizInput = {
+				question: "How does an enzyme affect $K_m$ and $\\Delta G^\\circ = \\frac{a}{b}$ (café)?",
+				details: "Check catalyst kinetics and $K_m$.",
+				options: [{ label: "Lowers activation barrier as a catalyst" }],
+				correctAnswer: "Lowers activation barrier as a catalyst",
+				explanation: "An enzyme acts as a catalyst without shifting $\\Delta G^\\circ$.",
+			};
+			const options = normalizeOptions(quizInput.options);
+			const quizQd: QuestionData = {
+				id: "q-dec",
+				kind: "quiz",
+				mode: "single-select",
+				question: quizInput.question,
+				context: quizInput.details,
+				options,
+				correctIndices: resolveCorrect(quizInput.correctAnswer, options).indices,
+				explanation: quizInput.explanation,
+				createdAt: new Date().toISOString(),
+			};
+			const quizAnswer = buildAnswer(quizQd, { values: [options[0]!.value], confidence: 70 });
+			const answeredHtml = renderToStaticMarkup(
+				<AppearanceProvider initialAppearance={{ expandByDefault: { why: true } }} initialTheme={DEFAULT_THEME}>
+					<AnsweredCard answer={quizAnswer} input={quizInput} />
+				</AppearanceProvider>,
+			);
+			const answeredDoc = parseHTML(`<div id="a">${answeredHtml}</div>`).document;
+			const answeredKeys = [...answeredDoc.querySelectorAll(".lh-plugin-inline-decorator")].map((el) => el.getAttribute("data-decorator-key"));
+			assert.ok(answeredKeys.includes("enzyme"), "AnsweredCard prompt/Why must decorate enzyme");
+			assert.ok(answeredKeys.includes("catalyst"), "AnsweredCard details/options/Why must decorate catalyst");
+			assert.ok(answeredDoc.querySelector('[data-testid="tucked-explanation"] .lh-plugin-inline-decorator'), "AnsweredCard Why disclosure must decorate");
+
+			const explainQd: QuestionData = {
+				id: "e-dec",
+				kind: "explain",
+				mode: "text",
+				question: "Describe an enzyme.",
+				options: [],
+				committedAnswer: "An enzyme is a biological catalyst.",
+				createdAt: new Date().toISOString(),
+			};
+			const explainHtml = renderToStaticMarkup(
+				<AppearanceProvider initialAppearance={{ expandByDefault: { why: true } }} initialTheme={DEFAULT_THEME}>
+					<AnsweredCard answer={buildAnswer(explainQd, { text: "A protein" })} />
+				</AppearanceProvider>,
+			);
+			const explainDoc = parseHTML(`<div id="e">${explainHtml}</div>`).document;
+			assert.ok(explainDoc.querySelector('[data-testid="tucked-answer"] .lh-plugin-inline-decorator'), "AnsweredCard Answer disclosure must decorate");
+
+			const dismissedHtml = renderToStaticMarkup(
+				<AppearanceProvider initialAppearance={{ expandByDefault: { why: true } }} initialTheme={DEFAULT_THEME}>
+					<DismissedQuestionCard
+						label="Quiz"
+						question="How does an enzyme change $K_m$ and $\\Delta G^\\circ = \\frac{a}{b}$ (naïve)?"
+						details="Review catalyst rate limits."
+						options={[{ label: "An enzyme is a catalyst", description: "Unchanged equilibrium", letter: "A" }]}
+						explanation="Because a catalyst speeds both directions."
+					/>
+				</AppearanceProvider>,
+			);
+			const dismissedDoc = parseHTML(`<div id="d">${dismissedHtml}</div>`).document;
+			const dismissedKeys = [...dismissedDoc.querySelectorAll(".lh-plugin-inline-decorator")].map((el) => el.getAttribute("data-decorator-key"));
+			assert.ok(dismissedKeys.includes("enzyme"), "DismissedQuestionCard prompt/options must decorate enzyme");
+			assert.ok(dismissedKeys.includes("catalyst"), "DismissedQuestionCard details/options/Why must decorate catalyst");
+			assert.ok(dismissedDoc.querySelector('[data-testid="tucked-explanation"] .lh-plugin-inline-decorator'), "DismissedQuestionCard Why disclosure must decorate");
 		} finally {
 			release();
 		}
