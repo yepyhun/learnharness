@@ -1604,9 +1604,38 @@ test("acpUsage avoids double-counting inclusive thoughtTokens and handles exclus
 	assert.equal(acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: 0, totalTokens: 14 }).output, 4);
 	// Negative raw output fails closed (never adds thought)
 	assert.equal(acpUsage({ inputTokens: 10, outputTokens: -1, thoughtTokens: 5 }).output, -1);
-	// NaN / Infinity fail closed
+	// Equal outputTokens === thoughtTokens stays inclusive when totalTokens is absent, exclusive when totalTokens === baseTotal + thought
+	assert.deepEqual(
+		acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: 4 }),
+		{ input: 10, output: 4, cacheRead: 0, cacheWrite: 0, reasoning: 4, totalTokens: 14, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	);
+	assert.deepEqual(
+		acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: 4, totalTokens: 18 }),
+		{ input: 10, output: 8, cacheRead: 0, cacheWrite: 0, reasoning: 4, totalTokens: 18, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	);
+	// NaN / Infinity / negative thoughtTokens / overflow fail closed
 	assert.equal(acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: Number.NaN, totalTokens: 14 }).output, 4);
+	assert.equal(acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: Number.POSITIVE_INFINITY, totalTokens: 14 }).output, 4);
+	assert.equal(acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: -2, totalTokens: 12 }).output, 4);
 	assert.equal(acpUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: 2, totalTokens: Number.POSITIVE_INFINITY }).output, 4);
+	assert.equal(acpUsage({ inputTokens: Number.POSITIVE_INFINITY, outputTokens: 4, thoughtTokens: 2, totalTokens: Number.POSITIVE_INFINITY }).output, 4);
+	assert.equal(
+		acpUsage({ inputTokens: Number.MAX_VALUE * 0.6, outputTokens: Number.MAX_VALUE * 0.6, thoughtTokens: 2, totalTokens: Number.POSITIVE_INFINITY }).output,
+		Number.MAX_VALUE * 0.6,
+	);
+	assert.equal(
+		acpUsage({ inputTokens: Number.MAX_VALUE * 0.6, outputTokens: 4, cachedReadTokens: Number.MAX_VALUE * 0.6, thoughtTokens: 2, totalTokens: Number.MAX_VALUE }).output,
+		4,
+	);
+	// Exclusive payloads with cachedReadTokens / cachedWriteTokens
+	assert.deepEqual(
+		acpUsage({ inputTokens: 10, outputTokens: 3, cachedReadTokens: 20, thoughtTokens: 2, totalTokens: 35 }),
+		{ input: 10, output: 5, cacheRead: 20, cacheWrite: 0, reasoning: 2, totalTokens: 35, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	);
+	assert.deepEqual(
+		acpUsage({ inputTokens: 10, outputTokens: 3, cachedWriteTokens: 7, thoughtTokens: 2, totalTokens: 22 }),
+		{ input: 10, output: 5, cacheRead: 0, cacheWrite: 7, reasoning: 2, totalTokens: 22, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	);
 	// Inclusive payload with unmapped extra bucket (totalTokens > baseTotal + thought) stays inclusive
 	assert.equal(acpUsage({ inputTokens: 1000, outputTokens: 200, cachedReadTokens: 500, thoughtTokens: 50, totalTokens: 1800 }).output, 200);
 });
