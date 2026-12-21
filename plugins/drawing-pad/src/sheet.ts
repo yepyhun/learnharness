@@ -322,10 +322,14 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const visible = () => viewport.clientWidth > 0 && viewport.clientHeight > 0 && !viewport.closest("[hidden], [inert]");
   // Hiding a panel can retain full-size contents for motion, so a resize
   // alone cannot tell us when to cancel (or resume) initial preparation.
-  const visibility = new MutationObserver(records => {
-    if (records.some(({ target }) => target.contains(viewport))) prepareVisibleSheet();
-  });
-  if (preparing) visibility.observe(root.ownerDocument.documentElement, { subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
+  const visibility = typeof MutationObserver === "function"
+    ? new MutationObserver(records => {
+        if (records.some(({ target }) => target.contains(viewport))) prepareVisibleSheet();
+      })
+    : undefined;
+  if (preparing && visibility && root.ownerDocument?.documentElement) {
+    visibility.observe(root.ownerDocument.documentElement, { subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
+  }
   function prepareVisibleSheet() {
     if (disposed || signal.aborted || !preparing) return;
     if (!visible()) { preparation?.abort(); return; }
@@ -354,11 +358,11 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
           sheet = await captureBackground(reference, slots, width, height, getComputedStyle(root).backgroundColor, captureSignal);
         } while (palette !== appPalette().key);
         if (!visible() || captureSignal.aborted) return;
-        preparing = false; visibility.disconnect();
+        preparing = false; visibility?.disconnect();
         sheets.create(state, { ...sheet, reference: content, palette });
       } catch (error) {
         if (!captureSignal.aborted && visible()) {
-          preparing = false; visibility.disconnect();
+          preparing = false; visibility?.disconnect();
           failure = `Could not prepare the drawing background. ${error instanceof Error ? error.message : ""} Close and reopen Draw to try again.`;
           render();
         }
@@ -373,7 +377,7 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   const dispose = () => {
     if (disposed) return;
     disposed = true; preparation?.abort(); flush(); pointerId = undefined; cancelInk();
-    unsubscribe(); resize.disconnect(); visibility.disconnect();
+    unsubscribe(); resize.disconnect(); visibility?.disconnect();
     for (const button of buttons) button.dispose();
     signal.removeEventListener("abort", dispose); root.remove();
   };
