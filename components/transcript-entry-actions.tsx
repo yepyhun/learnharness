@@ -59,8 +59,8 @@ export function TranscriptEntryActions({ children, atAnchor = false, dockNeighbo
 		let sequence = 0;
 		const measure = (beforePaint: boolean) => {
 			const buttons = Array.from(actions.children).filter((child): child is HTMLButtonElement => child.tagName === "BUTTON" && !child.hasAttribute("hidden"));
-			const available = frame.offsetHeight;
-			const fits = actions.offsetHeight <= available;
+			const available = frame.offsetHeight ?? 0;
+			const fits = (actions.offsetHeight ?? 0) <= available;
 			// A single control or trigger can extend above a smaller entry.
 			// Avoid clipping it at an older, paint-contained message boundary.
 			const first = buttons[0];
