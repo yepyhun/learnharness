@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { renderOpenPdfPage, type PdfCrop } from "../subagents/headless.ts";
 import { openPdfBytes } from "../subagents/pdf-ops.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
+import { isPluginAssetUri, resolvePluginSourcePdfPath } from "./plugin-asset.ts";
 import { learnerImageFromBytes, type LearnerImage } from "./learner-image.ts";
 
 /** Pages and crops render at about this long side; storage caps at 1600 too. */
@@ -81,24 +82,28 @@ async function readPdfFigureFile(absolute: string, signal?: AbortSignal): Promis
 
 async function openFigurePdf(rawPath: string, page: number, signal?: AbortSignal) {
 	signal?.throwIfAborted();
-	// Reuse the shared file-access policy, including canonical/symlink checks.
-	const path = resolveSourcePath(rawPath);
+	const trimmed = rawPath.trim();
+	const isPluginAsset = isPluginAssetUri(trimmed);
+	// Reuse the shared file-access policy for local paths; plugin-asset:// stays strictly isolated here.
+	const absolute = isPluginAsset ? resolvePluginSourcePdfPath(trimmed) : resolveSourcePath(rawPath);
+	const provenancePath = isPluginAsset ? trimmed : absolute;
 	let opened: Awaited<ReturnType<typeof openPdfBytes>>;
 	try {
-		opened = await openPdfBytes(await readPdfFigureFile(path, signal), signal);
+		opened = await openPdfBytes(await readPdfFigureFile(absolute, signal), signal);
 	} catch (error) {
 		signal?.throwIfAborted();
-		const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "no such file" : error instanceof Error ? error.message : String(error);
-		throw new Error(`Cannot open PDF ${path}: ${reason}`);
+		const rawReason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "no such file" : error instanceof Error ? error.message : String(error);
+		const reason = isPluginAsset ? rawReason.replaceAll(absolute, provenancePath) : rawReason;
+		throw new Error(`Cannot open PDF ${provenancePath}: ${reason}`);
 	}
 	const { doc, task } = opened;
 	if (!Number.isInteger(page) || page < 1 || page > doc.numPages) {
 		const pages = doc.numPages;
 		await task.destroy();
 		signal?.throwIfAborted();
-		throw new Error(`PDF ${path} has ${pages} page${pages === 1 ? "" : "s"}; page ${page} does not exist`);
+		throw new Error(`PDF ${provenancePath} has ${pages} page${pages === 1 ? "" : "s"}; page ${page} does not exist`);
 	}
-	return { path, doc, close: task.destroy };
+	return { path: provenancePath, doc, close: task.destroy };
 }
 
 /** Dispatch-time gate: an unusable PDF or page fails the visual call. */

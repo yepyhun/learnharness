@@ -7,6 +7,7 @@ import type { JobStore } from "../../core/ports.ts";
 import { checkLearnerImage } from "./learner-image.ts";
 import { checkPdfPage } from "./pdf-figure.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
+import { isPluginAssetUri, resolvePluginSourcePdfPath } from "./plugin-asset.ts";
 
 /**
  * Async sub-agent job tools (vision §2.5; W2/W6 kinds + the pi-model
@@ -70,7 +71,10 @@ export const visualInputSchema = Type.Object({
 	pdf: Type.Optional(
 		Type.Object(
 			{
-				path: Type.String({ minLength: 1, description: "Path to the learner's PDF (relative or absolute), exactly as they gave it." }),
+				path: Type.String({
+					minLength: 1,
+					description: "Path to the learner's PDF (relative or absolute), exactly as they gave it, or plugin-asset://exam-planner/sources/<courseId>/<sourceId>.pdf.",
+				}),
 				page: Type.Integer({ minimum: 1, description: "The 1-based page that holds the figure." }),
 			},
 			{
@@ -83,7 +87,9 @@ export const visualInputSchema = Type.Object({
 });
 
 export const pdfInputSchema = Type.Object({
-	path: Type.String({ description: "Path to the learner's PDF (relative or absolute), exactly as they gave it." }),
+	path: Type.String({
+		description: "Path to the learner's PDF (relative or absolute), exactly as they gave it, or plugin-asset://exam-planner/sources/<courseId>/<sourceId>.pdf.",
+	}),
 	question: Type.String({
 		description:
 			"What you need from the document — the specific content, explanation, or answer to extract and brief. " +
@@ -139,7 +145,7 @@ const VISUAL_DESCRIPTION =
 	"Pass `image` (a learner image file) to have the maker annotate that picture — arrows, outlines, labels — instead. " +
 	"Pass `pdf` ({ path, page }) to annotate a figure on one page of a learner's PDF: the maker crops it from that page itself; " +
 	"name the exact page and describe the figure in the brief so the maker can find it. " +
-	"Local image and PDF paths follow File access settings; use ls to discover allowed folders. " +
+	"Local image and PDF paths follow File access settings; use ls to discover allowed folders; plugin-asset://exam-planner/sources/<courseId>/<sourceId>.pdf URIs are also supported. " +
 	"The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the verified figure arrives later " +
 	"as a new message.";
 const PDF_DESCRIPTION =
@@ -147,15 +153,16 @@ const PDF_DESCRIPTION =
 	"reading for equations and diagrams) and returns a brief with page citations. Use it when the learner gives you a PDF path " +
 	"and you need its CONTENT for the lesson. The call is ASYNC and fire-and-forget — it resolves immediately and your turn " +
 	"continues; the brief arrives later as a new message. For quick looks at plain text or image files, use the read tool " +
-	"directly instead of dispatching. Local PDF paths follow File access settings; use ls to discover allowed folders.";
+	"directly instead of dispatching. Local PDF paths follow File access settings; use ls to discover allowed folders; plugin-asset://exam-planner/sources/<courseId>/<sourceId>.pdf URIs are also supported.";
 
 /** Admission check for the pdf tool: the resolved path must be a file. */
-async function checkPdfPath(absolute: string): Promise<void> {
+async function checkPdfPath(absolute: string, label = absolute): Promise<void> {
 	try {
 		if (!(await fs.stat(absolute)).isFile()) throw new Error("it is not a regular file");
 	} catch (error) {
-		const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "no such file" : error instanceof Error ? error.message : String(error);
-		throw new Error(`Cannot open PDF ${absolute}: ${reason}`);
+		const rawReason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "no such file" : error instanceof Error ? error.message : String(error);
+		const reason = label !== absolute ? rawReason.replaceAll(absolute, label) : rawReason;
+		throw new Error(`Cannot open PDF ${label}: ${reason}`);
 	}
 }
 
@@ -215,7 +222,12 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 				// A missing file or a folder fails the CALL, like visual's PDF
 				// check, so the teacher corrects the path in the same turn. The
 				// path is trimmed as the job runner trims it.
-				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId)) await checkPdfPath(resolveSourcePath(input.path.trim()));
+				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId)) {
+					const trimmed = input.path.trim();
+					const isPluginAsset = isPluginAssetUri(trimmed);
+					const absolute = isPluginAsset ? resolvePluginSourcePdfPath(trimmed) : resolveSourcePath(trimmed);
+					await checkPdfPath(absolute, isPluginAsset ? trimmed : absolute);
+				}
 				signal?.throwIfAborted();
 				return dispatch(ctx, "pdf", toolCallId, PDF_ACK, input);
 			}),

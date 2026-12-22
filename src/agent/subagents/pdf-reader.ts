@@ -7,6 +7,7 @@ import { normalizeContext } from "@earendil-works/pi-ai";
 import { processImage, type ProcessImageResult } from "../image-processing/index.ts";
 import { Type } from "typebox";
 import { resolveSourcePath } from "../tools/fs-shared.ts";
+import { isPluginAssetUri, resolvePluginSourcePdfPath } from "../tools/plugin-asset.ts";
 import { APP_IDENTITY, piEngineFor, type PiEngine, type ThinkingLevel } from "../models.ts";
 import { ANTIGRAVITY_PROVIDER } from "../antigravity/constants.ts";
 import { closeLiveAcpSession, commitLiveAcpSession, type RunAcpBinary } from "../antigravity/acp-agent.ts";
@@ -139,10 +140,10 @@ export function createPdfTools(_pdfPath: string): Record<string, Tool> {
 }
 
 /** pdf_info's body (the loop's dispatch target): the triage readout. */
-async function pdfInfoText(session: PdfReadSession): Promise<string> {
+async function pdfInfoText(session: PdfReadSession, displayPath?: string): Promise<string> {
 	const info = await session.info();
 	const lines = [
-		`File: ${info.path}`,
+		`File: ${displayPath ?? info.path}`,
 		`Pages: ${info.page_count} (mean text length/page: ${info.mean_text_length})`,
 	];
 	if (info.outline.length > 0) {
@@ -203,13 +204,21 @@ export async function runPdfReaderAgent(
 	opts: PdfReaderOptions = {},
 ): Promise<PdfResult> {
 	const maxIterations = opts.maxIterations;
+	const trimmedPath = input.path.trim();
+	const isPluginAsset = isPluginAssetUri(trimmedPath);
 	let pdfPath = input.path;
+	let provenancePath = isPluginAsset ? trimmedPath : input.path;
 	let opened: PdfReadSession | null = null;
 	let openError: string | null = null;
+	const sanitizeError = (err: unknown): string => {
+		const raw = err instanceof Error ? err.message : String(err);
+		return isPluginAsset && pdfPath ? raw.replaceAll(pdfPath, provenancePath) : raw;
+	};
 	// Source denial is an ordinary upfront PDF failure, before parsing,
 	// rendering or any model request (including direct reader invocations).
 	try {
-		pdfPath = resolveSourcePath(input.path);
+		pdfPath = isPluginAsset ? resolvePluginSourcePdfPath(trimmedPath) : resolveSourcePath(input.path);
+		if (!isPluginAsset) provenancePath = pdfPath;
 		const stat = await fs.stat(pdfPath);
 		if (!stat.isFile()) {
 			openError = "not a regular file";
@@ -220,12 +229,12 @@ export async function runPdfReaderAgent(
 		}
 	} catch (err) {
 		if (opts.abortSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
-			return { path: pdfPath, question: input.question, brief: "PDF failed: the reader crashed — aborted", pagesRead: [], pagesConsulted: [] };
+			return { path: provenancePath, question: input.question, brief: "PDF failed: the reader crashed — aborted", pagesRead: [], pagesConsulted: [] };
 		}
-		openError = err instanceof Error ? err.message : String(err);
+		openError = sanitizeError(err);
 	}
 	if (openError || !opened) {
-		return { path: pdfPath, question: input.question, brief: `PDF failed: ${openError ?? "unable to open PDF"}`, pagesRead: [], pagesConsulted: [] };
+		return { path: provenancePath, question: input.question, brief: `PDF failed: ${openError ?? "unable to open PDF"}`, pagesRead: [], pagesConsulted: [] };
 	}
 
 	const session = opened;
@@ -249,7 +258,7 @@ export async function runPdfReaderAgent(
 		// (pdfjs paints into @napi-rs/canvas in-process) — the whole pdf-reader
 		// runs browser-free; text tools always worked without one.
 
-		const tools = createPdfTools(pdfPath);
+		const tools = createPdfTools(provenancePath);
 		const toolDeclarations = Object.values(tools);
 		const engine = opts.engine ?? piEngineFor("pdfReader");
 		// BYOK (owner, 2026-09-22): the level rides the injected engine — no
@@ -260,7 +269,7 @@ export async function runPdfReaderAgent(
 		requests = createWorkerRequestScope(engine.streamFn, opts.abortSignal);
 		const streamEngine = { ...engine, streamFn: backgroundCaptureStream(requests.streamFn, capture) };
 		const prompt = [
-			`PDF path: ${pdfPath}`,
+			`PDF path: ${provenancePath}`,
 			`Question (what the teacher needs from this document): ${input.question || "(no question — give a structural overview)"}`,
 			"",
 			"Read the document per your doctrine, then produce your final brief in the required format.",
@@ -283,7 +292,7 @@ export async function runPdfReaderAgent(
 			switch (name) {
 				case "pdf_info": {
 					opts.onActivity?.("pdf_info: triaging");
-					return { kind: "text", text: await pdfInfoText(session) };
+					return { kind: "text", text: await pdfInfoText(session, provenancePath) };
 				}
 				case "pdf_extract": {
 					const spec = String(args.pages ?? "all");
@@ -351,15 +360,19 @@ export async function runPdfReaderAgent(
 				const agentTools: AgentTool<any, any>[] = Object.entries(labels).map(([name, label]) => ({
 					...tools[name]!, label,
 					execute: async (_id, args: Record<string, unknown>) => {
-						const outcome = await executeTool(name, args ?? {});
-						if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") };
-						return {
-							content: [
-								{ type: "text", text: `Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI (${outcome.images.map((pg) => `p${pg.page}`).join(", ")}). Read the images carefully (equations, diagrams, layout).` },
-								...pageBlocks(outcome.images),
-							],
-							details: null,
-						};
+						try {
+							const outcome = await executeTool(name, args ?? {});
+							if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") };
+							return {
+								content: [
+									{ type: "text", text: `Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI (${outcome.images.map((pg) => `p${pg.page}`).join(", ")}). Read the images carefully (equations, diagrams, layout).` },
+									...pageBlocks(outcome.images),
+								],
+								details: null,
+							};
+						} catch (err) {
+							return { content: [{ type: "text", text: `ERROR: ${sanitizeError(err)}` }], details: null, isError: true };
+						}
 					},
 				}));
 				let turns = 0;
@@ -438,7 +451,7 @@ export async function runPdfReaderAgent(
 							.trim()
 						: "";
 					return {
-						path: pdfPath,
+						path: provenancePath,
 						question: input.question,
 						brief: completedBrief(last),
 						pagesRead: [...read].sort((a, b) => a - b),
@@ -487,7 +500,7 @@ export async function runPdfReaderAgent(
 						];
 						continue;
 					}
-					return { path: pdfPath, question: input.question, brief: completedBrief(result), pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
+					return { path: provenancePath, question: input.question, brief: completedBrief(result), pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
 				}
 
 				const toolResults: ToolResultMessage[] = [];
@@ -505,7 +518,7 @@ export async function runPdfReaderAgent(
 								`Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI — processed images or explicit omission notes follow below. Read the images carefully (equations, diagrams, layout).`));
 						}
 					} catch (err) {
-						const msg = err instanceof Error ? err.message : String(err);
+						const msg = sanitizeError(err);
 						toolResults.push(toolText(call.id, call.name, `ERROR: ${msg}`));
 					}
 				}
@@ -531,8 +544,8 @@ export async function runPdfReaderAgent(
 			}
 		} catch (err) {
 			captureError = err;
-			const msg = err instanceof Error ? err.message : String(err);
-			return { path: pdfPath, question: input.question, brief: `PDF failed: the reader crashed — ${msg}`, pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
+			const msg = sanitizeError(err);
+			return { path: provenancePath, question: input.question, brief: `PDF failed: the reader crashed — ${msg}`, pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
 		}
 	} catch (err) {
 		captureError = err;
@@ -545,7 +558,7 @@ export async function runPdfReaderAgent(
 
 	// Iteration limit: deliver whatever was honestly consulted (never invention).
 	return {
-		path: pdfPath,
+		path: provenancePath,
 		question: input.question,
 		brief: finalText || `PDF failed: iteration limit (${maxIterations}) reached without a brief.`,
 		pagesRead: [...read].sort((a, b) => a - b),
