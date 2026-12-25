@@ -28,9 +28,10 @@ function workerService() {
     start(workerId, options) {
       assert.ok(definitions.has(workerId));
       assert.equal(options.purpose, 'user');
+      assert.ok([120000, 240000].includes(options.timeoutMs), 'enforce wall-clock worker timeout so PluginWorkerService emits code timeout');
       assert.deepEqual(Object.keys(options.options).sort(), ['maxRetries', 'timeoutMs'], 'use native output handling without a plugin maxTokens override');
       assert.equal(options.options.maxRetries, 0);
-      assert.ok([120000, 240000].includes(options.options.timeoutMs));
+      assert.equal(options.options.timeoutMs, options.timeoutMs);
       assert.equal(Object.hasOwn(options, 'maxTurns'), false, 'official workers omit the optional turn cap');
       assert.ok(options.requestId);
       const prior = [...tasks.values()].find(task => task.requestId === options.requestId);

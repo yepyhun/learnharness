@@ -39,6 +39,8 @@ const effectiveThinkingLevel = (model, entry) => model?.thinkingLevel
 const workerTimeoutMs = (model, entry) => HIGH_THINKING_LEVELS.has(effectiveThinkingLevel(model, entry)) ? 240000 : 120000;
 // At most this many chunk workers run at once; the rest wait as `pending` and start as slots free.
 const MAX_CONCURRENT_CHUNK_WORKERS = 4;
+// Wall-clock deadline per chunk worker attempt; enforced by PluginWorkerService so timeouts emit code 'timeout'.
+const CHUNK_WORKER_TIMEOUT_MS = 120000;
 // A chunk whose worker timed out is requeued automatically this many times (other errors never are).
 const MAX_TIMEOUT_RETRIES = 1;
 const fail = (message) => { throw new Error(message); };
@@ -311,8 +313,12 @@ function activate(ctx) {
         const p = plan.plans[index];
         // Leave output sizing and context fit to native Pi/provider handling.
         const timeoutMs = workerTimeoutMs(plan.model, resolved.entry);
-        const limits = plan.model.provider === 'antigravity' && ctx.inference.managedComplete
-          ? { timeoutMs } : { options: { timeoutMs, maxRetries: 0 } };
+        // Always pass top-level timeoutMs so PluginWorkerService enforces the wall-clock
+        // deadline and classifies expiry as error.code === 'timeout' (enabling timeout
+        // auto-retry). Antigravity ACP rejects raw inference options.
+        const limits = plan.model?.provider === 'antigravity'
+          ? { timeoutMs }
+          : { timeoutMs, options: { timeoutMs, maxRetries: 0 } };
         const filePlan = isFileBatch(plan);
         const chunkSourceId = p.sourceId ?? plan.sourceId;
         task = ctx.workers.start(filePlan ? 'generate-file-facts-v1' : 'generate-cues-v1', { requestId: chunk.requestId, input: filePlan ? { ...p.input, sourceId: chunkSourceId } : p.input, prompt: p.prompt, model: plan.model, purpose: 'user', ...limits });
