@@ -3706,6 +3706,8 @@ describe("submit validation (auditor links & extractor proposition invariants)",
 		const notesStats = await notesPipe.importNotes({ filePath: "blank-fields.txt", text: "Valid fact." });
 		assert.equal(notesCalls, 3, "notes extractor should reject empty id and whitespace statement before accepting");
 		assert.deepEqual(notesStats, { nodes: 1, chains: 0 });
+	});
+});
 
 describe("extraction run-level lifecycle, source-deletion guard, and abort cleanup regressions (BG-2, BG-7)", () => {
 	it("BG-2: importNotes propagates run-level AbortSignal to prepareStages and keeps one continuous controller & registry entry across chunks", async () => {
@@ -3913,5 +3915,97 @@ describe("extraction run-level lifecycle, source-deletion guard, and abort clean
 		assert.equal(ledgers.readNodes().length, 2, "both batches merged before batch 1 usage write failed");
 		assert.ok(extractionError(chatId), "non-abort failure records lastError");
 		clearExtractionError(chatId);
+	});
+
+	it("BG-2 & BG-4: PDF vision transcription honors abort, preserves continuous registry ownership across cleanup, and classifies per-page timeout as failed (not aborted)", async () => {
+		const { readFileSync } = await import("node:fs");
+		const { convertPdf } = await import("../src/agent/subagents/pdf-ops.ts");
+		const pdfFixture = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
+		const pdfBytes = new Uint8Array(readFileSync(pdfFixture));
+		const converted = await convertPdf(new Uint8Array(pdfBytes), 1000);
+		assert.equal(converted.kind, "converted");
+
+		// 1) Aborting during vision transcription fails cleanly with outcome="aborted"
+		//    and leaves no lingering extraction row.
+		{
+			const ledgers = memoryLedgers();
+			let startedVision!: () => void;
+			const visionStarted = new Promise<void>((r) => { startedVision = r; });
+			const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+			const stalledEngine: PiEngine = {
+				model: { ...faux.getModel(), input: ["text", "image"] },
+				streamFn: ((_m: unknown, _c: unknown, options?: { signal?: AbortSignal }) => {
+					startedVision();
+					const waitAbort = () => new Promise<never>((_res, rej) => {
+						if (options?.signal?.aborted) {
+							rej(options.signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }));
+							return;
+						}
+						options?.signal?.addEventListener("abort", () => {
+							rej(options.signal!.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }));
+						}, { once: true });
+					});
+					return {
+						async *[Symbol.asyncIterator]() { await waitAbort(); },
+						result: () => waitAbort(),
+					};
+				}) as unknown as PiEngine["streamFn"],
+			};
+
+			const pipe = createExtractionPipeline({
+				chatStore,
+				graphStore: ledgers,
+				extractor: submitModel("submit_findings", NOTES_FINDINGS),
+				auditor: submitModel("submit_review", NOTES_VERDICT),
+				transcriber: stalledEngine,
+			});
+
+			const run = pipe.importNotes({
+				filePath: "abort-scan.pdf",
+				pdf: pdfBytes,
+				pages: converted.pages,
+			});
+			await visionStarted;
+			const row = extractionStatuses().find((r) => r.label === "abort-scan.pdf");
+			assert.ok(row, "transcription job must be visible in extractionStatuses");
+			assert.equal(abortExtraction(row.chatId), true);
+			await assert.rejects(run, (err) => err instanceof NotesImportError && err.outcome === "aborted");
+			assert.equal(extractionStatuses().some((r) => r.label === "abort-scan.pdf"), false);
+		}
+
+		// 2) A timeout error thrown by the vision transcriber (without user abort)
+		//    must classify as outcome="failed", NOT "aborted".
+		{
+			const ledgers = memoryLedgers();
+			const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+			const timeoutEngine: PiEngine = {
+				model: { ...faux.getModel(), input: ["text", "image"] },
+				streamFn: (() => {
+					const err = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+					return {
+						async *[Symbol.asyncIterator]() { throw err; },
+						result: async () => { throw err; },
+					};
+				}) as unknown as PiEngine["streamFn"],
+			};
+
+			const pipe = createExtractionPipeline({
+				chatStore,
+				graphStore: ledgers,
+				extractor: submitModel("submit_findings", NOTES_FINDINGS),
+				auditor: submitModel("submit_review", NOTES_VERDICT),
+				transcriber: timeoutEngine,
+			});
+
+			await assert.rejects(
+				pipe.importNotes({
+					filePath: "timeout-scan.pdf",
+					pdf: pdfBytes,
+					pages: converted.pages,
+				}),
+				(err) => err instanceof NotesImportError && err.outcome === "failed",
+			);
+			assert.equal(extractionStatuses().some((r) => r.label === "timeout-scan.pdf"), false);
+		}
 	});
 });

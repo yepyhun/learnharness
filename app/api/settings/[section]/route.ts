@@ -69,6 +69,23 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	if (!parsed.ok) {
 		return Response.json({ error: parsed.error }, { status: 400 });
 	}
+	// Run any async catalog discovery BEFORE reading settings.json so the
+	// read-validate-write transaction below executes synchronously with zero
+	// intervening awaits (BG-1: prevents lost updates across sections and
+	// auth.json/customProvider credentialBindingId desync).
+	if (section === "chat") {
+		const chat = parsed.settings as ChatSettings;
+		if (chat.model?.provider === ANTIGRAVITY_PROVIDER) {
+			await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
+		}
+	}
+	if (section === "models") {
+		const models = parsed.settings as ModelsSettings;
+		if (Object.values(models).some((slot) => slot?.model?.provider === ANTIGRAVITY_PROVIDER)) {
+			await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
+		}
+	}
+
 	// Compare against the same record that this whole-section write replaces.
 	const record = readSettingsRecord() ?? { version: 1 };
 	let agentHealed: AgentSettings | undefined;
@@ -77,9 +94,6 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// store) — the parsers only see shapes.
 	if (section === "chat") {
 		const chat = parsed.settings as ChatSettings;
-		if (chat.model?.provider === ANTIGRAVITY_PROVIDER) {
-			await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
-		}
 		const verdict = validateChatSettings(chat);
 		if (!verdict.ok) {
 			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
@@ -90,9 +104,6 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// so each unavailable slot can be repaired independently of the others.
 	if (section === "models") {
 		const models = parsed.settings as ModelsSettings;
-		if (Object.values(models).some((slot) => slot?.model?.provider === ANTIGRAVITY_PROVIDER)) {
-			await refreshConnectionCatalog(ANTIGRAVITY_PROVIDER);
-		}
 		const verdict = validateModelsSettings(models, record.models);
 		if (!verdict.ok) {
 			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });

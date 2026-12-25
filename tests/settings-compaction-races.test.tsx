@@ -186,3 +186,81 @@ it("keeps the upstream reasoning toggle when a window edit is still pending", as
 		assert.deepEqual(saved(), expected);
 	});
 });
+
+it("FE-8: preserves rapid consecutive toggles in AppearanceSection and GraphSection while the first PUT is in flight", async () => {
+	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
+	const previous = new Map<string, PropertyDescriptor | undefined>();
+	const globals = globalThis as Record<string, unknown>;
+	let savedAppearance: Record<string, unknown> = {};
+	let savedGraph: Record<string, unknown> = {};
+	const requests: { section: string; body: Record<string, unknown>; finish: () => void }[] = [];
+	const fetchStub = async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (init?.method === "PUT") {
+			const section = url.replace("/api/settings/", "");
+			const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+			return new Promise<Response>((resolve) => {
+				requests.push({
+					section,
+					body,
+					finish: () => {
+						if (section === "appearance") savedAppearance = body;
+						if (section === "graph") savedGraph = body;
+						resolve(Response.json({ settings: { version: 1, appearance: savedAppearance, graph: savedGraph } }));
+					},
+				});
+			});
+		}
+		if (url === "/api/settings") return Response.json({ settings: { version: 1, appearance: savedAppearance, graph: savedGraph } });
+		if (url === "/api/models") return Response.json({ models, slots: {} });
+		if (url === "/api/search") return Response.json({ available: false, engine: null, reason: "No search engine" });
+		if (url === "/api/keys") return Response.json({ keys: [] });
+		if (url === "/api/settings/prompts") return Response.json({ prober: [], teacher: [], practice: [] });
+		throw new Error(`Unexpected request ${url}`);
+	};
+	for (const [key, value] of Object.entries({ window: dom.window, document: dom.document, HTMLElement: dom.window.HTMLElement, CustomEvent: dom.window.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true, fetch: fetchStub })) {
+		previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+		Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+	}
+	const { createRoot } = await import("react-dom/client");
+	const root = createRoot(document.getElementById("root")!);
+	try {
+		// 1) AppearanceSection rapid toggles
+		await act(async () => root.render(<InteractionLayersProvider><SettingsDialogBody initialSection="appearance" onClose={() => {}} /></InteractionLayersProvider>));
+		const ligatures = document.querySelector<HTMLButtonElement>("[data-testid='row-code-ligatures'] [role='switch']");
+		const serif = document.querySelector<HTMLButtonElement>("[data-testid='row-session-serif'] [role='switch']");
+		assert.ok(ligatures && serif);
+		await act(async () => { ligatures.click(); });
+		await act(async () => { serif.click(); });
+		assert.equal(requests.length, 1, "second appearance PUT waits for first");
+		assert.equal(requests[0]!.section, "appearance");
+		await act(async () => { requests[0]!.finish(); });
+		assert.equal(requests.length, 2);
+		assert.equal(requests[1]!.body.codeLigatures, true, "PUT #2 preserves codeLigatures edit from PUT #1");
+		assert.equal(requests[1]!.body.sessionNameSerif, false, "PUT #2 applies sessionNameSerif edit");
+		await act(async () => { requests[1]!.finish(); });
+
+		// 2) GraphSection rapid toggles
+		const graphNav = document.querySelector<HTMLButtonElement>("[data-testid='settings-nav-graph']");
+		assert.ok(graphNav);
+		await act(async () => { graphNav.click(); });
+		const enabled = document.querySelector<HTMLButtonElement>("[data-testid='graph-row-enabled'] [role='switch']");
+		const rendering = document.querySelector<HTMLButtonElement>("[data-testid='graph-row-rendering'] [role='switch']");
+		assert.ok(enabled && rendering);
+		await act(async () => { enabled.click(); });
+		await act(async () => { rendering.click(); });
+		assert.equal(requests.length, 3, "second graph PUT waits for first");
+		assert.equal(requests[2]!.section, "graph");
+		await act(async () => { requests[2]!.finish(); });
+		assert.equal(requests.length, 4);
+		assert.equal(requests[3]!.body.enabled, false, "PUT #2 preserves enabled edit from PUT #1");
+		assert.equal(requests[3]!.body.rendering, false, "PUT #2 applies rendering edit");
+		await act(async () => { requests[3]!.finish(); });
+	} finally {
+		await act(async () => root.unmount());
+		for (const [key, descriptor] of previous) {
+			if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+			else delete globals[key];
+		}
+	}
+});

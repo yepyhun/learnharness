@@ -249,14 +249,19 @@ function ColorOverrideRow({
 export function AppearanceSection({
 	appearance,
 	onSectionChange,
+	onSectionEdit,
 }: {
 	/** The record's appearance delta (absent = factory). */
 	appearance: AppearanceSettings | undefined;
 	/** PUT the whole appearance section; the page re-applies on success. */
 	onSectionChange: (next: AppearanceSettings) => boolean | Promise<boolean>;
+	/** Optional deferred composer against the latest acknowledged appearance section. */
+	onSectionEdit?: (compose: (current: AppearanceSettings | undefined) => AppearanceSettings) => boolean | Promise<boolean>;
 }) {
 	const { appearance: resolved, activeTheme, colors, themes, refreshThemes } = useAppearance();
 	const md = appearance?.mdRendering;
+	const editAppearance = (compose: (current: AppearanceSettings | undefined) => AppearanceSettings) =>
+		onSectionEdit ? onSectionEdit(compose) : onSectionChange(compose(appearance));
 
 	// The font dropdown's open state + its enumeration cache. undefined =
 	// not enumerated yet (desktop: click-bound queryLocalFonts pending);
@@ -316,7 +321,7 @@ export function AppearanceSection({
 
 	const pickFont = (family: string | null) => {
 		setFontMenuOpen(false);
-		onSectionChange(composeFontFamily(appearance, family));
+		editAppearance((current) => composeFontFamily(current, family));
 	};
 
 	// The dropdown contract (agent-section's, mirrored): any click
@@ -344,13 +349,13 @@ export function AppearanceSection({
 				themes={themes}
 				active={activeTheme}
 				appearance={appearance}
-				onSelect={(id) => onSectionChange({ ...appearance, theme: id })}
+				onSelect={(id) => editAppearance((current) => ({ ...current, theme: id }))}
 				onImported={() => void refreshThemes()}
 				onRemoved={(removed) => {
 					void refreshThemes();
 					// The server already fell back to Default; the write keeps the
 					// dialog's record mirror and the live vars in step with it.
-					if (removed.id === activeTheme.id) onSectionChange({ ...appearance, theme: "default" });
+					if (removed.id === activeTheme.id) editAppearance((current) => ({ ...current, theme: "default" }));
 				}}
 			/>
 			<div data-testid="group-colors" className="mt-5 flex flex-col gap-2">
@@ -364,7 +369,7 @@ export function AppearanceSection({
 					<button
 						type="button"
 						data-testid="colors-reset"
-						onClick={() => onSectionChange(clearColorOverrides(appearance))}
+						onClick={() => editAppearance((current) => clearColorOverrides(current))}
 						className="h-6 shrink-0 rounded-sm px-2 font-ui text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						Reset all
@@ -378,7 +383,7 @@ export function AppearanceSection({
 							value={colorOverride(appearance, key)}
 							themeColor={activeTheme.colors[key]}
 							effective={colors[key]}
-							onCommit={(v) => onSectionChange(composeColorOverride(appearance, key, v))}
+							onCommit={(v) => editAppearance((current) => composeColorOverride(current, key, v))}
 						/>
 					))}
 				</div>
@@ -453,11 +458,12 @@ export function AppearanceSection({
 						// UNSETS and the field stays empty (absence, not null, is the
 						// unset for numbers). Number("") is 0, so the old clamp wrote 12.
 						if (v === "") {
-							return onSectionChange({ ...appearance, proseFontSize: undefined });
+							return editAppearance((current) => ({ ...current, proseFontSize: undefined }));
 						}
 						const n = Number(v);
 						if (!Number.isFinite(n)) return false; // bad input: no write, factory stays
-						return onSectionChange({ ...appearance, proseFontSize: Math.min(24, Math.max(12, Math.round(n))) });
+						const clamped = Math.min(24, Math.max(12, Math.round(n)));
+						return editAppearance((current) => ({ ...current, proseFontSize: clamped }));
 					}}
 				/>
 			</SettingsRow>
@@ -465,21 +471,21 @@ export function AppearanceSection({
 				<Toggle
 					checked={resolved.codeLigatures}
 					label="Code ligatures"
-					onChange={(on) => onSectionChange({ ...appearance, codeLigatures: on })}
+					onChange={(on) => editAppearance((current) => ({ ...current, codeLigatures: on }))}
 				/>
 			</SettingsRow>
 			<SettingsRow label="Session names in serif" testid="row-session-serif">
 				<Toggle
 					checked={appearance?.sessionNameSerif ?? true}
 					label="session names serif"
-					onChange={(on) => onSectionChange({ ...appearance, sessionNameSerif: on })}
+					onChange={(on) => editAppearance((current) => ({ ...current, sessionNameSerif: on }))}
 				/>
 			</SettingsRow>
 			<SettingsRow label="Compact session list" testid="row-compact-session-list">
 				<Toggle
 					checked={resolved.compactSessionList}
 					label="Compact session list"
-					onChange={(on) => onSectionChange({ ...appearance, compactSessionList: on })}
+					onChange={(on) => editAppearance((current) => ({ ...current, compactSessionList: on }))}
 				/>
 			</SettingsRow>
 			<SettingsRow label="Heading weight" hint={`${resolved.mdRendering.headingWeight}`} testid="row-heading-weight">
@@ -493,14 +499,15 @@ export function AppearanceSection({
 						// Empty = factory default (owner, fix wave): Number("") is 0, so
 						// Absence is the unset representation — the old clamp wrote 100.
 						if (v === "") {
-							return onSectionChange({ ...appearance, mdRendering: { ...md, headingWeight: undefined } });
+							return editAppearance((current) => ({ ...current, mdRendering: { ...current?.mdRendering, headingWeight: undefined } }));
 						}
 						const n = Number(v);
 						if (!Number.isFinite(n)) return false;
-						return onSectionChange({
-							...appearance,
-							mdRendering: { ...md, headingWeight: Math.min(900, Math.max(100, Math.round(n))) },
-						});
+						const clamped = Math.min(900, Math.max(100, Math.round(n)));
+						return editAppearance((current) => ({
+							...current,
+							mdRendering: { ...current?.mdRendering, headingWeight: clamped },
+						}));
 					}}
 				/>
 			</SettingsRow>
@@ -508,14 +515,14 @@ export function AppearanceSection({
 				<TranscriptWidthSlider
 					value={resolved.transcriptMaxWidth}
 					// Full = absence (the unset representation for numbers).
-					onCommit={(rem) => { void onSectionChange({ ...appearance, transcriptMaxWidth: rem ?? undefined }); }}
+					onCommit={(rem) => { void editAppearance((current) => ({ ...current, transcriptMaxWidth: rem ?? undefined })); }}
 				/>
 			</SettingsRow>
 			<SettingsRow label="Adapt question layout" testid="row-adaptive-questions">
 				<Toggle
 					checked={resolved.adaptiveQuestions}
 					label="Adapt question layout"
-					onChange={(on) => onSectionChange({ ...appearance, adaptiveQuestions: on })}
+					onChange={(on) => editAppearance((current) => ({ ...current, adaptiveQuestions: on }))}
 				/>
 			</SettingsRow>
 		</>
@@ -543,10 +550,14 @@ export function StartExpandedSwitches({ onToggle }: { onToggle: (kind: Disclosur
 export function GraphSection({
 	graph,
 	onSectionChange,
+	onSectionEdit,
 }: {
 	graph: GraphSettings | undefined;
 	onSectionChange: (next: GraphSettings) => boolean | Promise<boolean>;
+	onSectionEdit?: (compose: (current: GraphSettings | undefined) => GraphSettings) => boolean | Promise<boolean>;
 }) {
+	const editGraph = (compose: (current: GraphSettings | undefined) => GraphSettings) =>
+		onSectionEdit ? onSectionEdit(compose) : onSectionChange(compose(graph));
 	// Wave 7 collapse (owner ruling 2026-09-23): the section is the MASTER
 	// SWITCH — the embedding/clustering/labeling rungs are gone; clustering
 	// is the free birth-session partition derived on read, labels ARE session
@@ -572,10 +583,8 @@ export function GraphSection({
 					checked={graph?.enabled ?? true}
 					label="extraction enabled"
 					onChange={(on) =>
-						// Compose, never replace-whole (the section PUT is, but the
-					// row must not drop its sibling field — fixed with the budget
-					// row's arrival: the old { enabled: on } wiped a stored budget).
-						onSectionChange({ ...graph, enabled: on })
+						// Compose against latest acknowledged state so rapid toggles never clobber sibling fields.
+						editGraph((current) => ({ ...current, enabled: on }))
 					}
 				/>
 			</SettingsRow>
@@ -587,7 +596,7 @@ export function GraphSection({
 				<Toggle
 					checked={graph?.rendering ?? true}
 					label="graph rendering enabled"
-					onChange={(on) => onSectionChange({ ...graph, rendering: on })}
+					onChange={(on) => editGraph((current) => ({ ...current, rendering: on }))}
 				/>
 			</SettingsRow>
 			<SettingsRow
@@ -606,16 +615,17 @@ export function GraphSection({
 						// the unset for numbers — Number("") is 0, so clamping would
 						// write the floor instead of unsetting.
 						if (v === "") {
-							return onSectionChange({ ...graph, extractionChunkTokens: undefined });
+							return editGraph((current) => ({ ...current, extractionChunkTokens: undefined }));
 						}
 						const n = Number(v);
 						if (!Number.isFinite(n) || n <= 0) return false; // bad input: no write
 						// Mirror the server sanitize exactly: floor only (cost
 						// protection), no ceiling — a big budget is the user's call.
-						return onSectionChange({
-							...graph,
-							extractionChunkTokens: Math.max(EXTRACTION_CHUNK_TOKENS_FLOOR, Math.round(n)),
-						});
+						const clamped = Math.max(EXTRACTION_CHUNK_TOKENS_FLOOR, Math.round(n));
+						return editGraph((current) => ({
+							...current,
+							extractionChunkTokens: clamped,
+						}));
 					}}
 				/>
 			</SettingsRow>

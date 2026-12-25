@@ -63,3 +63,35 @@ test("cold desktop draft read yields empty string if the user typed before IPC r
 		else (globalThis as Record<string, unknown>).window = prevWindow;
 	}
 });
+
+test("FE-10: concurrent cold desktop draft reads deduplicate and preserve the saved draft without self-poisoning", async () => {
+	const { readDraft } = await import("../components/saved-draft.ts");
+	const prevWindow = (globalThis as Record<string, unknown>).window;
+	let readCalls = 0;
+	let resolveRead!: (value: string) => void;
+	(globalThis as Record<string, unknown>).window = {
+		lh: {
+			drafts: {
+				read: () => {
+					readCalls++;
+					return new Promise<string>((resolve) => { resolveRead = resolve; });
+				},
+				write: () => {},
+			},
+		},
+	};
+	try {
+		const first = readDraft("strictmode:key:1");
+		const second = readDraft("strictmode:key:1");
+		assert.ok(first instanceof Promise && second instanceof Promise);
+		assert.equal(first, second, "overlapping cold reads share a single in-flight IPC promise");
+		assert.equal(readCalls, 1, "desktop.read is invoked only once for overlapping cold reads");
+		resolveRead("Recovered StrictMode draft");
+		assert.equal(await first, "Recovered StrictMode draft");
+		assert.equal(await second, "Recovered StrictMode draft");
+		assert.equal(readDraft("strictmode:key:1"), "Recovered StrictMode draft");
+	} finally {
+		if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+		else (globalThis as Record<string, unknown>).window = prevWindow;
+	}
+});

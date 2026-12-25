@@ -89,15 +89,25 @@ async function transcribeOne(
 	const timeoutMs = opts.pageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const callSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-	const result: AssistantMessage = await streamOnce(
-		opts.engine,
-		INSTRUCTIONS,
-		messages,
-		[],
-		randomUUID(),
-		opts.engine.level,
-		callSignal,
-	);
+	let result: AssistantMessage;
+	try {
+		result = await streamOnce(
+			opts.engine,
+			INSTRUCTIONS,
+			messages,
+			[],
+			randomUUID(),
+			opts.engine.level,
+			callSignal,
+		);
+	} catch (err) {
+		// BG-4: distinguish per-page provider timeout from explicit user abort
+		// so runTranscription classifies timeouts as "failed", never "aborted".
+		if (timeoutSignal.aborted && !opts.signal?.aborted) {
+			throw new Error(`Vision transcription timed out after ${Math.round(timeoutMs / 1000)}s`, { cause: err });
+		}
+		throw err;
+	}
 	opts.onUsage?.(result.usage, `${result.provider}:${result.model}`);
 	return result.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -175,16 +185,25 @@ export async function transcribePdf(pdfPath: string, pages: readonly PdfPage[], 
 		bodies[i] = await transcribeOne(image, context, pageOpts);
 	};
 	try {
-		await Promise.all(Array.from({ length: Math.min(PAGE_CONCURRENCY, queue.length) }, async () => {
-			for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-				try {
-					await transcribePage(next);
-				} catch (err) {
-					siblings.abort();
-					throw err;
+		// BG-4: await ALL sibling workers via allSettled before closing the
+		// shared PDF render session, flushing usage, deleting the temp dir, or
+		// releasing inFlight exclusion.
+		const workerResults = await Promise.allSettled(
+			Array.from({ length: Math.min(PAGE_CONCURRENCY, queue.length) }, async () => {
+				for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+					try {
+						await transcribePage(next);
+					} catch (err) {
+						siblings.abort();
+						throw err;
+					}
 				}
-			}
-		}));
+			}),
+		);
+		const firstFailure = workerResults.find(
+			(r): r is PromiseRejectedResult => r.status === "rejected",
+		);
+		if (firstFailure) throw firstFailure.reason;
 	} finally {
 		await session?.close();
 	}

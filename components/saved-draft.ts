@@ -5,6 +5,8 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 const STORAGE_PREFIX = "lh:draft:";
 const cache = new Map<string, string>();
 const pending = new Map<string, string>();
+const writeGenerations = new Map<string, number>();
+const inFlightReads = new Map<string, Promise<string>>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 function flushBrowserDrafts() {
@@ -24,6 +26,7 @@ export function rememberDraft(key: string | undefined, value: string, expected?:
 	if (!key) return;
 	const stored = cache.get(key);
 	if (stored === value || (expected !== undefined && stored !== expected)) return;
+	writeGenerations.set(key, (writeGenerations.get(key) ?? 0) + 1);
 	cache.set(key, value);
 	const desktop = window.lh?.drafts;
 	if (desktop) {
@@ -41,11 +44,21 @@ export function readDraft(key: string): string | Promise<string> {
 	if (cached !== undefined) return cached;
 	const desktop = window.lh?.drafts;
 	if (desktop) {
-		return desktop.read(key).then(value => {
-			if (cache.has(key)) return "";
+		// FE-10: deduplicate concurrent cold-open reads and fence stale reads
+		// strictly by per-key write generation (not cache presence populated by
+		// a sibling read), so StrictMode or rapid remounts never drop a draft.
+		const active = inFlightReads.get(key);
+		if (active) return active;
+		const readGen = writeGenerations.get(key) ?? 0;
+		const promise = desktop.read(key).then(value => {
+			if ((writeGenerations.get(key) ?? 0) !== readGen) return "";
 			cache.set(key, value);
 			return value;
+		}).finally(() => {
+			if (inFlightReads.get(key) === promise) inFlightReads.delete(key);
 		});
+		inFlightReads.set(key, promise);
+		return promise;
 	}
 	let value = "";
 	try { value = window.localStorage.getItem(STORAGE_PREFIX + key) ?? ""; } catch { /* storage unavailable */ }

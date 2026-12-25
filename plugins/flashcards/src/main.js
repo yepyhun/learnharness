@@ -470,10 +470,21 @@ export function activate(ctx) {
       let suggestedDeck = { name: 'Frozen cards' };
       let deckSelect = null;
       let loaded = false;
-      const requestId = uuid();
+      let refining = false;
+      let requestId = uuid();
+      const rotateRequestId = () => { requestId = uuid(); };
+
+      const syncControlsDisabled = () => {
+        if (deckSelect) deckSelect.disabled = refining;
+        for (const item of entries) {
+          item.checkbox.disabled = refining;
+          item.question.disabled = refining;
+          item.answer.disabled = refining;
+        }
+      };
 
       const commitButton = button(actions, `${commitVerb} 0 cards`, run(async () => {
-        if (!loaded) return;
+        if (!loaded || refining) return;
         const selected = entries
           .filter(item => item.checkbox.checked)
           .map(item => ({
@@ -504,13 +515,14 @@ export function activate(ctx) {
         const count = entries.filter(item => item.checkbox.checked).length;
         commitButton.update({
           label: `${commitVerb} ${count} ${count === 1 ? 'card' : 'cards'}`,
-          disabled: !loaded || count === 0,
+          disabled: !loaded || refining || count === 0,
         });
       };
 
       const renderLoaded = result => {
         if (ds.aborted) return;
         loaded = true;
+        rotateRequestId();
         body.replaceChildren();
         entries = [];
         suggestedDeck = result.suggestedDeck || suggestedDeck;
@@ -518,7 +530,8 @@ export function activate(ctx) {
         const infoParts = [];
         if (result.modelLabel) infoParts.push(`${result.modelLabel}${result.thinkingLevel ? ` (${result.thinkingLevel})` : ''}`);
         if (result.skippedDuplicateCount > 0) infoParts.push(`${result.skippedDuplicateCount} duplicate ${result.skippedDuplicateCount === 1 ? 'card' : 'cards'} skipped`);
-        status.textContent = infoParts.join(' · ');
+        const loadedStatusText = infoParts.join(' · ');
+        status.textContent = loadedStatusText;
 
         const proposals = Array.isArray(result.proposals) ? result.proposals : [];
         if (!proposals.length) {
@@ -547,6 +560,7 @@ export function activate(ctx) {
           deckSelect.append(opt);
         }
         setSelectValue(deckSelect, hasSuggestedExisting ? suggestedDeck.deckId : '__new__');
+        deckSelect.addEventListener('change', rotateRequestId, { signal: ds });
         deckField.append(deckSelect);
         body.append(deckField);
 
@@ -556,7 +570,7 @@ export function activate(ctx) {
           const header = el('div', 'fc-freeze-card-header');
           const checkLabel = el('label', 'fc-check');
           const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.checked = true;
-          checkbox.addEventListener('change', updateCommitLabel, { signal: ds });
+          checkbox.addEventListener('change', () => { rotateRequestId(); updateCommitLabel(); }, { signal: ds });
           checkLabel.append(checkbox, document.createTextNode(proposal.name || 'Frozen card'));
           header.append(checkLabel);
           if (proposal.evidence) header.append(el('span', 'fc-freeze-evidence', proposal.evidence));
@@ -564,8 +578,10 @@ export function activate(ctx) {
 
           const question = field(cardEl, 'Question', proposal.question || '', 'textarea');
           question.rows = 2;
+          question.addEventListener('input', rotateRequestId, { signal: ds });
           const answer = field(cardEl, 'Answer', proposal.answer || '', 'textarea');
           answer.rows = 2;
+          answer.addEventListener('input', rotateRequestId, { signal: ds });
           list.append(cardEl);
           entries.push({ proposal, checkbox, question, answer });
         }
@@ -574,14 +590,30 @@ export function activate(ctx) {
         if (typeof result.onRefine === 'function') {
           const refineBar = el('div', 'fc-actions');
           button(refineBar, 'Refine with AI', run(async () => {
+            if (refining) return;
+            refining = true;
+            syncControlsDisabled();
+            updateCommitLabel();
             status.textContent = 'Refining cards with AI…';
-            const refined = await result.onRefine();
-            if (ds.aborted) return;
-            renderLoaded(refined);
+            try {
+              const refined = await result.onRefine();
+              if (ds.aborted) return;
+              refining = false;
+              renderLoaded(refined);
+            } catch (err) {
+              refining = false;
+              if (!ds.aborted) {
+                status.textContent = loadedStatusText;
+                syncControlsDisabled();
+                updateCommitLabel();
+              }
+              throw err;
+            }
           }), ds);
           body.append(refineBar);
         }
 
+        syncControlsDisabled();
         updateCommitLabel();
       };
 

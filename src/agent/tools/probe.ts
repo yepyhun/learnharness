@@ -31,9 +31,10 @@ export interface ProbeGate {
 /** Seed the turn's probe gate from durable record state. */
 export function createProbeGate(ctx: Pick<ProbeDoneContext, "chatId"> & { chatStore?: ChatStore }): ProbeGate {
 	const record = ctx.chatStore?.getChat(ctx.chatId);
+	const messages = Array.isArray(record?.messages) ? record.messages : [];
 	return {
-		questionOpen: record ? hasUnresolvedQuestion(record.messages) : false,
-		probeConcluded: record ? hasProbeDone(record.messages) : false,
+		questionOpen: hasUnresolvedQuestion(messages),
+		probeConcluded: hasProbeDone(messages),
 	};
 }
 

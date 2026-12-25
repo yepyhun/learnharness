@@ -2394,3 +2394,99 @@ test('direct import: two files offer One deck per file (default) and Merge into 
     assert.equal(dlg.querySelector('.fc-import-deck-name-field').hidden, false);
   } finally { h.dispose(); }
 });
+
+test('FC-4: renderProposalCommitDialog rotates requestId on edits/refinement and locks controls + restores status on AI refine failure', async () => {
+  const prevFetch = globalThis.fetch;
+  const mistrackerEntries = [
+    {
+      id: 'm-1',
+      status: 'saved',
+      subject: 'Cardiology',
+      concept: 'Class III antiarrhythmics',
+      whyHappened: 'Confused amiodarone and sotalol TdP risk',
+      howToAvoid: 'Sotalol carries high TdP risk; amiodarone rarely causes TdP.',
+      cause: 'confusion',
+    },
+  ];
+  globalThis.fetch = async url => {
+    if (String(url) === '/api/plugins') {
+      return { ok: true, json: async () => ({ plugins: [{ id: 'mistracker', enabled: true, status: 'active' }] }) };
+    }
+    if (String(url) === '/api/plugins/mistracker/call') {
+      return { ok: true, json: async () => ({ entries: mistrackerEntries }) };
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+  const h = await setup();
+  try {
+    await flush();
+    click(h, 'Import from Mistracker');
+    await flush();
+    const dlg = document.querySelector('[role=dialog]');
+    assert.ok(dlg, 'Mistracker proposal dialog opened');
+
+    // 1) Unchanged retry preserves requestId; editing text / deck / checkbox rotates requestId.
+    const seenRequestIds = [];
+    let failCommit = true;
+    h.overrides['commit-freeze'] = input => {
+      seenRequestIds.push(input.requestId);
+      if (failCommit) throw new Error('Transient commit timeout');
+      return { state: structuredClone(h.state), addedCount: input.cards.length };
+    };
+
+    click(h, 'Import 1 card', dlg); await flush();
+    click(h, 'Import 1 card', dlg); await flush();
+    assert.equal(seenRequestIds.length, 2);
+    assert.equal(seenRequestIds[0], seenRequestIds[1], 'unchanged retry preserves requestId');
+
+    const questionArea = dlg.querySelector('textarea');
+    change(questionArea, 'Edited question text?');
+    click(h, 'Import 1 card', dlg); await flush();
+    assert.notEqual(seenRequestIds[2], seenRequestIds[1], 'editing question text rotates requestId');
+
+    const deckSelect = dlg.querySelector('.fc-freeze-deck-select');
+    for (const opt of deckSelect.options) { opt.removeAttribute('selected'); opt.selected = false; }
+    const d1Opt = [...deckSelect.options].find(o => o.value === 'd1');
+    d1Opt.setAttribute('selected', ''); d1Opt.selected = true;
+    deckSelect.dispatchEvent(new document.defaultView.Event('change', { bubbles: true }));
+    click(h, 'Import 1 card', dlg); await flush();
+    assert.notEqual(seenRequestIds[3], seenRequestIds[2], 'changing target deck rotates requestId');
+
+    // 2) Clicking Refine with AI locks commit button & inputs while in flight and restores status on error.
+    const refineGate = deferred();
+    h.overrides['propose-freeze'] = () => refineGate.promise;
+    const statusEl = dlg.querySelector('.fc-muted');
+    const priorStatus = statusEl.textContent;
+    click(h, 'Refine with AI', dlg);
+    await flush();
+    assert.equal(statusEl.textContent, 'Refining cards with AI…');
+    assert.equal(buttonNamed(dlg, 'Import 1 card').disabled, true, 'commit button locked while refining');
+    assert.equal(deckSelect.disabled, true, 'deck select locked while refining');
+    assert.equal(questionArea.disabled, true, 'inputs locked while refining');
+
+    refineGate.reject(new Error('Refine provider down'));
+    await flush();
+    assert.equal(statusEl.textContent, priorStatus, 'failed refine restores prior status text');
+    assert.equal(buttonNamed(dlg, 'Import 1 card').disabled, false, 'commit button unlocks after refine failure');
+    assert.equal(deckSelect.disabled, false, 'deck select unlocks after refine failure');
+    assert.equal(questionArea.disabled, false, 'inputs unlock after refine failure');
+
+    // 3) Successful refinement rotates requestId and commits cleanly.
+    h.overrides['propose-freeze'] = async () => ({
+      proposals: [{ name: 'Refined', question: 'Refined Q?', answer: 'Refined A.', mistakeId: 'm-1' }],
+      suggestedDeck: { name: 'Mistracker' },
+      modelLabel: 'TestModel',
+      thinkingLevel: 'medium',
+    });
+    click(h, 'Refine with AI', dlg);
+    await flush();
+    failCommit = false;
+    click(h, 'Import 1 card', dlg);
+    await flush();
+    assert.equal(seenRequestIds.length, 5);
+    assert.notEqual(seenRequestIds[4], seenRequestIds[3], 'successful refinement rotates requestId');
+  } finally {
+    h.dispose();
+    globalThis.fetch = prevFetch;
+  }
+});

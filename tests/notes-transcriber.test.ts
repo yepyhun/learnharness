@@ -205,7 +205,72 @@ describe("notes transcriber", () => {
 				headless: fakeHeadless(),
 				pageTimeoutMs: 40,
 			}),
-			(err: Error) => err.name === "TimeoutError" || err.name === "AbortError" || /aborted|timed out/i.test(err.message),
+			(err: Error) => err.name === "Error" && /timed out/i.test(err.message),
 		);
+	});
+
+	it("BG-4: waits for all sibling workers to settle before closing the shared render session", async () => {
+		let sessionClosed = false;
+		let siblingActiveAtClose = false;
+		let siblingRenderFinished = false;
+		let resolveSiblingRender!: () => void;
+		const siblingRenderGate = new Promise<void>((r) => { resolveSiblingRender = r; });
+		let resolveSiblingStarted!: () => void;
+		const siblingStarted = new Promise<void>((r) => { resolveSiblingStarted = r; });
+
+		const headless: HeadlessApi = {
+			...fakeHeadless(),
+			openPdfRenderSession: async () => ({
+				renderPage: async (page) => {
+					if (page === 2) {
+						resolveSiblingStarted();
+						// Simulate a sibling render that cannot cancel synchronously and
+						// finishes shortly after worker 1 aborts siblings.
+						await siblingRenderGate;
+						siblingRenderFinished = true;
+					}
+					return { page, png: PNG_1PX };
+				},
+				close: async () => {
+					if (!siblingRenderFinished) siblingActiveAtClose = true;
+					sessionClosed = true;
+				},
+			}),
+		};
+
+		const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+		const engine: PiEngine = {
+			model: { ...faux.getModel(), input: ["text", "image"] },
+			streamFn: (() => ({
+				async *[Symbol.asyncIterator]() {
+					await siblingStarted;
+					throw new Error("worker 1 failed immediately");
+				},
+				result: async () => {
+					await siblingStarted;
+					throw new Error("worker 1 failed immediately");
+				},
+			})) as unknown as PiEngine["streamFn"],
+		};
+
+		const settledError = transcribePdf(FIXTURE, await fixturePages(), [1, 2], {
+			engine,
+			headless,
+		}).then(
+			() => null,
+			(err: unknown) => err,
+		);
+
+		await siblingStarted;
+		// Yield so worker 1 fails and aborts siblings while worker 2 is still inside renderPage.
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(sessionClosed, false, "render session must NOT close while sibling renderPage is still in flight");
+
+		resolveSiblingRender();
+		const err = await settledError;
+		assert.ok(err instanceof Error);
+		assert.match(err.message, /worker 1 failed immediately/);
+		assert.equal(sessionClosed, true, "render session closes once all sibling workers have settled");
+		assert.equal(siblingActiveAtClose, false, "session.close() ran strictly after sibling renderPage settled");
 	});
 });

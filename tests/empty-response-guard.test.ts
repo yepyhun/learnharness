@@ -738,3 +738,129 @@ test("zero-thinking empty stop retries with empty-response nudge and fails with 
 		assert.equal(final.usage.totalTokens, 120);
 	}
 });
+
+test("TURN-5: documented empty close after non-final send_to_user bypasses empty-response guards on claude-code, ordinary Claude, and subscription requestCycle (while mixed tool batches still rescue)", async () => {
+	const makeProviderModel = (provider: string): Model<Api> => ({
+		...testModel,
+		provider,
+		id: "claude-sonnet-4-6",
+	});
+
+	const runScenario = async (opts: {
+		provider: string;
+		withRequestCycle?: boolean;
+	}) => {
+		const model = makeProviderModel(opts.provider);
+		let streamCalls = 0;
+		const streamFn: StreamFunction = () => {
+			streamCalls++;
+			const stream = createAssistantMessageEventStream();
+			if (streamCalls === 1) {
+				const msg: AssistantMessage = {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: [
+						fauxToolCall("send_to_user", { message: "Here is the core explanation for you." }, { id: "stu-1" }),
+					],
+					usage: makeUsage(),
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "toolUse", message: msg });
+					stream.end();
+				});
+			} else {
+				// Documented empty close following SEND_TO_USER_ACK ("If this was your last message, end the turn with an empty response.")
+				const msg: AssistantMessage = {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: [{ type: "thinking", thinking: "Already answered via send_to_user." }],
+					usage: makeUsage(),
+					stopReason: "stop",
+					timestamp: Date.now(),
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "stop", message: msg });
+					stream.end();
+				});
+			}
+			return stream;
+		};
+
+		const engine: PiEngine = { model, level: "medium", streamFn };
+		// History already has an earlier teaching exchange so createTurnCompletionRecovery
+		// returns undefined on ordinary Claude turns (not firstTeachingCheck / not answer).
+		const priorMessages: LhMessage[] = [
+			{ id: "u0", role: "user", content: "Teach me derivatives", timestamp: 1 },
+			{
+				id: "a0",
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "text", text: "Let's start with rates of change." }],
+				usage: makeUsage(),
+				stopReason: "stop",
+				timestamp: 2,
+			},
+		];
+		const requestCycle = opts.withRequestCycle
+			? new SubscriptionRequestCycle({
+				initialMessages: priorMessages,
+				foregroundOwed: true,
+				purpose: { background: false },
+				scopeCurrent: () => true,
+				restoreAutomatic: () => {},
+			})
+			: undefined;
+
+		const agent = createTeacherAgent(undefined, {
+			engine,
+			messages: priorMessages,
+			requestCycle,
+		});
+		await agent.prompt({ id: "u1", role: "user", content: "Can you explain the intuition?", timestamp: 3 } as unknown as string);
+		const lastAssistant = [...agent.state.messages].reverse().find((m) => m.role === "assistant") as AssistantMessage | undefined;
+		assert.ok(lastAssistant);
+		assert.equal(streamCalls, 2, `${opts.provider} (cycle=${Boolean(opts.withRequestCycle)}) must NOT trigger spurious empty-response retry`);
+		assert.equal(lastAssistant.stopReason, "stop", "empty close after send_to_user must settle cleanly with stopReason='stop'");
+	};
+
+	await runScenario({ provider: "claude-code", withRequestCycle: false });
+	await runScenario({ provider: "claude-code", withRequestCycle: true });
+	await runScenario({ provider: "anthropic", withRequestCycle: false });
+	await runScenario({ provider: "anthropic", withRequestCycle: true });
+
+	// Negative check: a genuine empty stop WITHOUT a preceding send_to_user on
+	// claude-code MUST still trigger empty-response recovery (1 retry).
+	{
+		const model = makeProviderModel("claude-code");
+		let streamCalls = 0;
+		const streamFn: StreamFunction = () => {
+			streamCalls++;
+			const stream = createAssistantMessageEventStream();
+			const msg: AssistantMessage = streamCalls === 1
+				? { ...makeThinkingOnlyMsg("silent"), provider: model.provider, model: model.id }
+				: { ...makeTextMsg("Recovered response"), provider: model.provider, model: model.id };
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: "stop", message: msg });
+				stream.end();
+			});
+			return stream;
+		};
+		const agent = createTeacherAgent(undefined, {
+			engine: { model, level: "medium", streamFn },
+			messages: [],
+		});
+		await agent.prompt({ id: "u-empty", role: "user", content: "Hello?", timestamp: 10 } as unknown as string);
+		assert.equal(streamCalls, 2, "genuine empty stop without send_to_user still retries once");
+	}
+});

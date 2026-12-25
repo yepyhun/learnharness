@@ -576,6 +576,14 @@ function isDispatchedJobResult(message: AgentMessage): boolean {
  * escape-hatch stops on continuation turns are protected from empty-response
  * retries.
  */
+function isPlainTerminalStop(message: AgentMessage): message is AssistantMessage {
+	return (
+		message.role === "assistant" &&
+		message.stopReason === "stop" &&
+		!message.content.some((block) => block.type === "toolCall")
+	);
+}
+
 function createTurnCompletionRecovery(
 	kind: AgentKind,
 	messages: readonly AgentMessage[],
@@ -625,10 +633,6 @@ function createTurnCompletionRecovery(
 	let used: "empty" | "prediction" | "check" | undefined;
 	let reminder: string | undefined;
 
-	const isPlainTerminalStop = (message: AgentMessage): message is AssistantMessage =>
-		message.role === "assistant" &&
-		message.stopReason === "stop" &&
-		!message.content.some((block) => block.type === "toolCall");
 	const isFinalSendToUserStop = (message: AgentMessage): boolean => {
 		if (message.role !== "assistant" || message.stopReason !== "toolUse") return false;
 		const toolCalls = message.content.filter((b) => b.type === "toolCall");
@@ -796,12 +800,88 @@ function createTurnCompletionRecovery(
 }
 
 /**
+ * Standalone tracker for documented empty closes after non-final `send_to_user`
+ * calls (TURN-5): `SEND_TO_USER_ACK` explicitly tells Claude "If this was your
+ * last message, end the turn with an empty response." Active whenever
+ * `offersOutput === true` (including `claude-code` and ordinary Claude turns
+ * where `createTurnCompletionRecovery` is absent, and mixed tool batches).
+ */
+function createSendToUserCloseObserver() {
+	const pendingNonFinal = new Set<string>();
+	let lastBatchOnlySendToUser = false;
+	let awaitingClose = false;
+	return {
+		isAwaitingClose(): boolean {
+			return awaitingClose;
+		},
+		reset(): void {
+			awaitingClose = false;
+			lastBatchOnlySendToUser = false;
+			pendingNonFinal.clear();
+		},
+		observe(message: AgentMessage): void {
+			if (message.role === "toolResult") {
+				if (message.toolName === SEND_TO_USER_TOOL) {
+					const matched = pendingNonFinal.delete(message.toolCallId);
+					if (!message.isError && matched && lastBatchOnlySendToUser) awaitingClose = true;
+				} else {
+					// A non-send_to_user tool returned new information (e.g. `read`)
+					// that the model still owes a visible response about.
+					awaitingClose = false;
+				}
+				return;
+			}
+			if (message.role === "user" || message.role === "custom") {
+				awaitingClose = false;
+				lastBatchOnlySendToUser = false;
+				pendingNonFinal.clear();
+				return;
+			}
+			if (message.role === "assistant") {
+				if (message.stopReason === "error" || message.stopReason === "aborted") {
+					awaitingClose = false;
+					lastBatchOnlySendToUser = false;
+					pendingNonFinal.clear();
+					return;
+				}
+				const hasNonEmptyText = message.content.some((b) => b.type === "text" && b.text.trim().length > 0);
+				const toolCalls = message.content.filter((b) => b.type === "toolCall");
+				// Preserve `awaitingClose` across an empty plain stop so finishTurn
+				// (and thinkingRecovery) observe it; clear on any visible text or new
+				// tool batch.
+				if (hasNonEmptyText || toolCalls.length > 0) {
+					awaitingClose = false;
+					lastBatchOnlySendToUser = toolCalls.length > 0 && toolCalls.every((b) => b.name === SEND_TO_USER_TOOL);
+					pendingNonFinal.clear();
+					for (const block of toolCalls) {
+						if (block.name === SEND_TO_USER_TOOL && sendToUserText(block) && !isFinalSendToUser(block)) {
+							pendingNonFinal.add(block.id);
+						}
+					}
+				}
+			}
+		},
+		finish(turn: AgentTurnContext): AgentTurnDecision | undefined {
+			if (!awaitingClose) return undefined;
+			// Tool-call turns finish with toolResults attached; keep awaitingClose
+			// armed for the immediately following assistant response turn.
+			if (turn.toolResults.length > 0) return undefined;
+			awaitingClose = false;
+			if (turn.message.role === "assistant" && isPlainTerminalStop(turn.message) && isEmptyStop(turn.message)) {
+				return { action: "end" };
+			}
+			return undefined;
+		},
+	};
+}
+
+/**
  * Subscription-safe turn recovery for empty `stop` responses (thinking-only or
  * zero-thinking): `SubscriptionRequestCycle` forbids a hidden second dispatch
  * while `committed === true`, so subscription runs recover across a genuine
  * Agent `finishTurn` -> `turn_start` boundary instead of retrying inside the stream.
  */
-function createThinkingOnlyTurnRecovery() {
+function createThinkingOnlyTurnRecovery(shouldBypass?: () => boolean) {
 	let pendingRetry = false;
 	let attempt1HadThinking = false;
 	let usedForTurn = false;
@@ -834,6 +914,7 @@ function createThinkingOnlyTurnRecovery() {
 				signal?.aborted
 				|| pendingRetry
 				|| usedForTurn
+				|| shouldBypass?.()
 				|| turn.message.role !== "assistant"
 				|| !isEmptyStop(turn.message)
 			) {
@@ -1026,7 +1107,10 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		builtinToolNames,
 		opts.planTree ?? fallbackTree,
 	);
-	const thinkingRecovery = opts.requestCycle ? createThinkingOnlyTurnRecovery() : undefined;
+	const sendToUserClose = offersOutput ? createSendToUserCloseObserver() : undefined;
+	const thinkingRecovery = opts.requestCycle
+		? createThinkingOnlyTurnRecovery(() => sendToUserClose?.isAwaitingClose() ?? false)
+		: undefined;
 	const nativeAcp = engine.model.provider === ANTIGRAVITY_PROVIDER;
 	const agent = createAppAgent({
 		identity: APP_IDENTITY,
@@ -1042,7 +1126,10 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			guardThinkingOnlyEmptyStream(
 				opts.usedToolCallIds ? uniquifyToolCallStream(engine.streamFn, opts.usedToolCallIds) : engine.streamFn,
 				{
-					shouldBypass: () => Boolean(opts.requestCycle) || (recovery?.handlesEmptyStop() ?? false),
+					shouldBypass: () =>
+						Boolean(opts.requestCycle)
+						|| (recovery?.handlesEmptyStop() ?? false)
+						|| (sendToUserClose?.isAwaitingClose() ?? false),
 				},
 			),
 		),
@@ -1072,9 +1159,18 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		// An answer reaction or teaching step that ends with nothing for the
 		// learner (or without its expected check) gets one bounded continuation;
 		// see createTurnCompletionRecovery.
-		finishTurn: (turn, signal) => (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn)
-			? { action: "end" }
-			: recovery?.finish(turn, signal, opts.requestCycle) ?? thinkingRecovery?.finish(turn, signal, opts.requestCycle)),
+		finishTurn: (turn, signal) => {
+			if (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn)) {
+				sendToUserClose?.reset();
+				return { action: "end" };
+			}
+			const recoveryDecision = recovery?.finish(turn, signal, opts.requestCycle);
+			if (recoveryDecision) {
+				sendToUserClose?.reset();
+				return recoveryDecision;
+			}
+			return sendToUserClose?.finish(turn) ?? thinkingRecovery?.finish(turn, signal, opts.requestCycle);
+		},
 		// Wave C (2026-09-26, owner correction same day): markers handed to a
 		// live run drain from pi's STEERING queue — the lesson loop is one
 		// continuous teach→quiz→teach run, so delivery must inject at turn
@@ -1131,12 +1227,13 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		normalizeAssistant: (message) => normalizeEmptyLengthResponse(message, engine.model),
 	});
 	questionLedger?.bind(agent);
-	if (recovery || thinkingRecovery) {
+	if (recovery || thinkingRecovery || sendToUserClose) {
 		agent.subscribe((event) => {
 			if (event.type !== "message_end") return;
 			const ownedByAnswerRecovery = recovery?.handlesEmptyStop() ?? false;
 			recovery?.observe(event.message);
 			if (!ownedByAnswerRecovery) thinkingRecovery?.observe(event.message);
+			sendToUserClose?.observe(event.message);
 		});
 	}
 		// ACP reports aggregate prompt usage after streamed tool-call snapshots

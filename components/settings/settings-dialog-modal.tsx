@@ -578,6 +578,9 @@ export function SettingsDialogBody({
 										onSectionChange={(next: AppearanceSettings) =>
 											write("appearance", next)
 										}
+										onSectionEdit={(compose) =>
+											write("appearance", (current) => compose(current?.appearance))
+										}
 									/>
 									<StartExpandedSwitches onToggle={toggleDisclosure} />
 								</SettingsSection>
@@ -591,6 +594,9 @@ export function SettingsDialogBody({
 										graph={record.graph}
 										onSectionChange={(next: GraphSettings) =>
 											write("graph", next)
+										}
+										onSectionEdit={(compose) =>
+											write("graph", (current) => compose(current?.graph))
 										}
 									/>
 								</SettingsSection>

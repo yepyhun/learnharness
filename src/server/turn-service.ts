@@ -26,7 +26,6 @@ import { QUESTION_TOOLS } from "../core/pending.ts";
 import { planBlocksFor } from "../core/plan-blocks.ts";
 import { readPluginQuestionCancellation } from "../core/plugin-questions.ts";
 import { coverageOf } from "../core/coverage.ts";
-import type { PlanTree } from "../core/contracts.ts";
 import type { ChatStore, ChatWriteOptions, GraphStore } from "../core/ports.ts";
 import type { ExtractionPipeline } from "../agent/subagents/extraction.ts";
 import { ModelsNotConfiguredError, ProviderKeyMissingError } from "../core/settings.ts";
