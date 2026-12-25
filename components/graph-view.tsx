@@ -200,23 +200,29 @@ export interface GraphStatusPayload {
 	graphRevision?: number;
 }
 
-/** Pure transition for /api/graph/status polling/resync: refreshes whenever a
- *  run row disappears OR graphRevision moves after initial seeding (catching
- *  fast extractions that started and finished between status reads without
- *  causing an extra fetch on mount). */
+/** Pure transition for /api/graph/status polling/resync: rejects regressive
+ *  out-of-order graphRevision snapshots and refreshes whenever a run row
+ *  disappears OR graphRevision advances after initial seeding. */
 export function nextGraphStatusState(
 	prev: GraphStatusState,
 	payload: GraphStatusPayload,
-): { rowIds: Set<string>; lastRevision: number | null; shouldRefresh: boolean } {
+): { next: GraphStatusState; rowIds: ReadonlySet<string>; lastRevision: number | null; shouldRefresh: boolean; stale: boolean } {
+	const hasRevision = typeof payload.graphRevision === "number" && Number.isFinite(payload.graphRevision);
+	const revision = hasRevision ? payload.graphRevision! : null;
+	if (revision !== null && prev.lastRevision !== null && revision < prev.lastRevision) {
+		return { next: prev, rowIds: prev.rowIds, lastRevision: prev.lastRevision, shouldRefresh: false, stale: true };
+	}
 	const nextRowIds = new Set(payload.runs.map((r) => r.id));
 	const rowDisappeared = [...prev.rowIds].some((id) => !nextRowIds.has(id));
-	const hasRevision = typeof payload.graphRevision === "number" && Number.isFinite(payload.graphRevision);
-	const nextRevision = hasRevision ? payload.graphRevision! : prev.lastRevision;
-	const revisionMoved = hasRevision && prev.lastRevision !== null && payload.graphRevision !== prev.lastRevision;
+	const nextRevision = revision !== null ? revision : prev.lastRevision;
+	const revisionMoved = revision !== null && prev.lastRevision !== null && revision > prev.lastRevision;
+	const next: GraphStatusState = { rowIds: nextRowIds, lastRevision: nextRevision };
 	return {
+		next,
 		rowIds: nextRowIds,
 		lastRevision: nextRevision,
 		shouldRefresh: rowDisappeared || revisionMoved,
+		stale: false,
 	};
 }
 
@@ -262,6 +268,8 @@ export function seedMissingNodePositions(
 	});
 	return positions;
 }
+
+export type GraphPipelineRun = GraphStatusRow;
 
 // ---- Color helpers (canvas wants hex, not oklch) ---------------------------
 
@@ -1175,23 +1183,35 @@ export function GraphView({
 	// into one end-of-import reveal (the exact bug this rule exists to
 	// prevent — a chunk's row leaving IS its merge landing).
 	const [pipelineRuns, setPipelineRuns] = useState<GraphStatusRow[]>([]);
-	const rowIdsRef = useRef<Set<string>>(new Set());
-	const lastRevisionRef = useRef<number | null>(null);
+	const statusStateRef = useRef<GraphStatusState>({ rowIds: new Set(), lastRevision: null });
+	const statusRequestSeqRef = useRef(0);
+	const statusAbortRef = useRef<AbortController | null>(null);
 	const readPipelineStatus = useCallback(() => {
-		fetch("/api/graph/status")
-			.then((res) => res.json() as Promise<GraphStatusPayload>)
-			.then((payload) => {
-				const runs = Array.isArray(payload.runs) ? [...payload.runs] : [];
-				setPipelineRuns(runs);
-				const next = nextGraphStatusState(
-					{ rowIds: rowIdsRef.current, lastRevision: lastRevisionRef.current },
-					{ runs, graphRevision: payload.graphRevision },
-				);
-				rowIdsRef.current = next.rowIds;
-				lastRevisionRef.current = next.lastRevision;
-				if (next.shouldRefresh) setRefreshTick((t) => t + 1);
+		const seq = ++statusRequestSeqRef.current;
+		statusAbortRef.current?.abort();
+		const controller = new AbortController();
+		statusAbortRef.current = controller;
+		fetch("/api/graph/status", { signal: controller.signal })
+			.then((res) => {
+				if (!res.ok) throw new Error(String(res.status));
+				return res.json() as Promise<GraphStatusPayload>;
 			})
-			.catch(() => {}); // status is cosmetic — never surface read errors
+			.then((payload) => {
+				if (seq !== statusRequestSeqRef.current || controller.signal.aborted) return;
+				const runs = Array.isArray(payload.runs) ? payload.runs : [];
+				const { next, shouldRefresh, stale } = nextGraphStatusState(statusStateRef.current, {
+					runs,
+					graphRevision: payload.graphRevision,
+				});
+				if (stale) return;
+				statusStateRef.current = next;
+				setPipelineRuns(runs);
+				if (shouldRefresh) setRefreshTick((t) => t + 1);
+			})
+			.catch(() => {}) // status is cosmetic — never surface read errors
+			.finally(() => {
+				if (statusAbortRef.current === controller) statusAbortRef.current = null;
+			});
 	}, []);
 	// PUSH (S7, 2026-10-02): the standing 2s poll is RETIRED — the
 	// extraction registry announces every phase transition and every
@@ -1212,7 +1232,13 @@ export function GraphView({
 	useEffect(() => {
 		readPipelineStatus();
 		return () => {
-			if (statusDebounceRef.current) clearTimeout(statusDebounceRef.current);
+			statusRequestSeqRef.current++;
+			statusAbortRef.current?.abort();
+			statusAbortRef.current = null;
+			if (statusDebounceRef.current) {
+				clearTimeout(statusDebounceRef.current);
+				statusDebounceRef.current = undefined;
+			}
 		};
 	}, [readPipelineStatus]);
 
@@ -1220,14 +1246,34 @@ export function GraphView({
 	// and refetched alongside snapshot refreshes (refreshTick) so fresh spend
 	// lands once per graph change without duplicate requests.
 	const [costs, setCosts] = useState<GraphCostSummary | null>(null);
+	const costsRequestSeqRef = useRef(0);
+	const costsAbortRef = useRef<AbortController | null>(null);
 	const refreshCosts = useCallback(() => {
-		fetch("/api/graph/costs")
-			.then((res) => res.json() as Promise<GraphCostSummary>)
-			.then(setCosts)
-			.catch(() => {});
+		const seq = ++costsRequestSeqRef.current;
+		costsAbortRef.current?.abort();
+		const controller = new AbortController();
+		costsAbortRef.current = controller;
+		fetch("/api/graph/costs", { signal: controller.signal })
+			.then((res) => {
+				if (!res.ok) throw new Error(String(res.status));
+				return res.json() as Promise<GraphCostSummary>;
+			})
+			.then((data) => {
+				if (seq !== costsRequestSeqRef.current || controller.signal.aborted) return;
+				setCosts(data);
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (costsAbortRef.current === controller) costsAbortRef.current = null;
+			});
 	}, []);
 	useEffect(() => {
 		refreshCosts();
+		return () => {
+			costsRequestSeqRef.current++;
+			costsAbortRef.current?.abort();
+			costsAbortRef.current = null;
+		};
 	}, [refreshCosts, refreshTick]);
 
 	/* Deletion refresh (wave 6 chunk A): the DELETE /api/chats/:id response
@@ -1235,7 +1281,12 @@ export function GraphView({
 	   flow) announces it as lh:graph-revision. Bumping refreshTick refetches
 	   both snapshot and costs once. */
 	useEffect(() => {
-		const onRevision = () => {
+		const onRevision = (event: Event) => {
+			const detail = (event as CustomEvent<{ graphRevision?: number; revision?: number }>).detail;
+			const rev = detail?.graphRevision ?? detail?.revision;
+			if (typeof rev === "number" && (statusStateRef.current.lastRevision === null || rev > statusStateRef.current.lastRevision)) {
+				statusStateRef.current = { ...statusStateRef.current, lastRevision: rev };
+			}
 			setRefreshTick((t) => t + 1);
 		};
 		window.addEventListener("lh:graph-revision", onRevision);
