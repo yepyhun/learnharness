@@ -583,15 +583,25 @@ class ClaudeProcess implements LiveProcess {
 		if (!this.stopping) this.contextProbe.start();
 	}
 
-	canContinue(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
+	private matchesContinuation(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
 		const conversation = conversationForReuse(messages);
-		return !this.stopping && owner === this.owner && !!sessionId && sessionId === this.sessionId
+		return owner === this.owner && !!sessionId && sessionId === this.sessionId
 			&& isDeepStrictEqual(configuration, this.configuration)
 			&& isDeepStrictEqual(conversation.slice(0, this.conversation.length), this.conversation)
 			&& conversation.length === this.conversation.length + this.admitted.length
 			&& results.length === this.admitted.length
 			&& new Set(results.map((result) => result.toolCallId)).size === results.length
 			&& this.admitted.every((call) => results.some((result) => result.toolCallId === call.id && result.toolName === call.name));
+	}
+
+	canContinue(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
+		return !this.stopping
+			&& this.admitted.every((call) => !this.cancelledIds.has(call.id))
+			&& this.matchesContinuation(owner, sessionId, configuration, messages, results);
+	}
+
+	canConsumeFailure(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
+		return !!this.pendingError && this.matchesContinuation(owner, sessionId, configuration, messages, results);
 	}
 
 	continueTurn(turn: ClaudeTurn, messages: Message[], results: ToolResultMessage[], signal: AbortSignal | undefined): void {
@@ -607,7 +617,10 @@ class ClaudeProcess implements LiveProcess {
 		if (this.stopping) return;
 		for (const call of admitted) {
 			const result = results.find((candidate) => candidate.toolCallId === call.id)!;
-			this.bridge.resolveToolCall(call, result);
+			if (!this.bridge.resolveToolCall(call, result)) {
+				this.fail("claude CLI cancelled an admitted harness tool call before receiving its result");
+				return;
+			}
 		}
 		this.flushAdmissions();
 	}
@@ -658,6 +671,12 @@ class ClaudeProcess implements LiveProcess {
 		// Already admitted work belongs to Pi and cannot be undone. A queued
 		// request, however, must never become executable after cancellation.
 		this.sourceCalls = this.sourceCalls.filter((intent) => intent.id !== call.id);
+		// If the CLI cancelled an MCP call we already admitted to Pi, the
+		// bridge already answered that call with an error and cannot deliver
+		// Pi's real result. Retire the parked process to force clean replay.
+		if (this.admitted.some((admitted) => admitted.id === call.id)) {
+			this.kill();
+		}
 	}
 
 	/** Only authenticated MCP requests, never stdout intent alone, admit side effects. */
@@ -787,10 +806,16 @@ function continueLiveProcess(turn: ClaudeTurn, owner: symbol, sessionId: string 
 	const ids = assistant.content.flatMap((block) => block.type === "toolCall" ? [block.id] : []);
 	const process = getLiveProcess(ids, owner, sessionId);
 	if (!(process instanceof ClaudeProcess)) return false;
-	if (process.consumeFailure(owner, turn)) return true;
 	const trailing = messages.slice(assistantIndex + 1);
 	const results = trailing.filter((message) => message.role === "toolResult");
-	if (trailing.length !== results.length || !process.canContinue(owner, sessionId, configuration, messages, results)) {
+	if (trailing.length !== results.length) {
+		process.kill();
+		return false;
+	}
+	if (process.canConsumeFailure(owner, sessionId, configuration, messages, results)) {
+		return process.consumeFailure(owner, turn);
+	}
+	if (!process.canContinue(owner, sessionId, configuration, messages, results)) {
 		process.kill();
 		return false;
 	}

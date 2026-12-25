@@ -30,7 +30,7 @@ export type ToolBridge = {
 	mcpConfig: string;
 	allowedTools: string[];
 	waitForToolCalls(count: number): Promise<PendingToolCall[]>;
-	resolveToolCall(call: PendingToolCall, result: ToolResultMessage): void;
+	resolveToolCall(call: PendingToolCall, result: ToolResultMessage): boolean;
 	getPendingToolCalls(): PendingToolCall[];
 	close(): Promise<void>;
 };
@@ -100,8 +100,11 @@ class ToolCallQueue {
 		});
 	}
 
-	resolve(call: PendingToolCall, result: ToolResultMessage): void {
-		this.results.get(call)?.(toCallToolResult(result));
+	resolve(call: PendingToolCall, result: ToolResultMessage): boolean {
+		const settle = this.results.get(call);
+		if (!settle) return false;
+		settle(toCallToolResult(result));
+		return true;
 	}
 
 	list(): PendingToolCall[] {

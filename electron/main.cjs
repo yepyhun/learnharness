@@ -393,17 +393,24 @@ function startServer(port) {
 	});
 }
 
-/** No "ready" event exists — poll until the server answers (docs-confirmed). */
+/** No "ready" event exists — poll until the server answers (docs-confirmed).
+ *  An overall deadline also bounds accepted sockets that never write headers. */
 function waitUntilUp(url, tries = 150, options = {}) {
 	const { signal, child } = options ?? {};
-	const deadline = Date.now() + Math.max(0, tries) * 200;
+	const deadlineMs = Math.max(0, tries) * 200;
+	const deadline = Date.now() + deadlineMs;
 	let delay = 25;
 	return new Promise((resolve, reject) => {
 		let settled = false;
 		let timer = null;
+		let deadlineTimer = null;
 		let activeReq = null;
 
 		const cleanup = () => {
+			if (deadlineTimer) {
+				clearTimeout(deadlineTimer);
+				deadlineTimer = null;
+			}
 			if (timer) {
 				clearTimeout(timer);
 				timer = null;
@@ -461,12 +468,13 @@ function waitUntilUp(url, tries = 150, options = {}) {
 		signal?.addEventListener("abort", onAbort, { once: true });
 		child?.once?.("exit", onChildExit);
 		child?.once?.("error", onChildError);
+		deadlineTimer = setTimeout(() => fail(new Error(`server never answered on ${url}`)), deadlineMs);
 
 		const attempt = () => {
 			if (settled) return;
 			let req;
 			try {
-				req = http.get(url, (res) => {
+				req = http.get(url, { agent: false }, (res) => {
 					if (activeReq === req) activeReq = null;
 					if (settled) {
 						res.destroy?.();
@@ -484,6 +492,7 @@ function waitUntilUp(url, tries = 150, options = {}) {
 			req.on("error", () => {
 				if (activeReq === req) activeReq = null;
 				if (settled) return;
+				req.destroy?.();
 				const remaining = deadline - Date.now();
 				if (remaining <= 0) {
 					fail(new Error(`server never answered on ${url}`));
