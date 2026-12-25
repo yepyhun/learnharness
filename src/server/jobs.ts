@@ -242,7 +242,7 @@ function finalizeSteer(steer: SteerMessage): void {
 export function deliverJobResult(steer: SteerMessage): Promise<void> {
 	const chatId = chatIdOf(steer);
 	if (steer.customType === "probe-handoff") state().failedHandoffs.delete(chatId);
-	const entry = queueSteer(chatId, steer);
+	const entry = queueSteer(chatId, steer, steer.customType === "probe-handoff");
 	void pump(chatId);
 	return entry.promise;
 }
@@ -391,10 +391,13 @@ export function reconcileUserSteers(chatId: string, persisted: readonly LhMessag
 }
 
 /** Clear the live agent at settlement — MUST run before settleSteers so the
- *  reconciliation's re-pump can never hand a marker to the dying agent. */
-export function unregisterLiveAgent(chatId: string): void {
+ *  reconciliation's re-pump can never hand a marker to the dying agent.
+ *  Passing `expected` fences cleanup against a newer turn's live agent. */
+export function unregisterLiveAgent(chatId: string, expected?: Agent): void {
 	const agent = state().liveAgents.get(chatId);
-	if (agent) state().automaticDeferred.delete(agent);
+	if (!agent) return;
+	if (expected && agent !== expected) return;
+	state().automaticDeferred.delete(agent);
 	state().liveAgents.delete(chatId);
 }
 

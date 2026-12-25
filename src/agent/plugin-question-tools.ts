@@ -8,6 +8,7 @@ import {
 } from "../core/plugin-questions.ts";
 import { newMessageId } from "../core/native-messages.ts";
 import { invalidInputResult, questionResult } from "./tool-execute.ts";
+import type { ProbeGate } from "./tools/probe.ts";
 
 /** Heterogeneous host registry: schemas are validated dynamically before these callbacks run.
  * TypeBox's Static<any> is unknown, so erase the callback payload explicitly, not the public SDK generic. */
@@ -62,7 +63,8 @@ export class PluginQuestionLedger {
 	readonly tools: AgentTool<any>[];
 
 	constructor(contributions: readonly NativePluginQuestionContribution[], private readonly chatId: string,
-		private readonly nodeExists?: (nodeId: string) => boolean) {
+		private readonly nodeExists?: (nodeId: string) => boolean,
+		private readonly probeGate?: ProbeGate) {
 		this.tools = contributions.map(contribution => {
 			const { definition, variant } = contribution;
 			const spec = definition[variant]!;
@@ -73,6 +75,9 @@ export class PluginQuestionLedger {
 				execute: async (toolCallId: string, input: unknown, signal?: AbortSignal) => {
 					contribution.requireActive();
 					if (signal?.aborted || contribution.signal.aborted) throw new Error("Operation aborted");
+					if (variant === "probe" && this.probeGate?.probeConcluded) {
+						return invalidInputResult(spec.toolName, ["the probe is already concluded — do not pose another question after probe_done"]);
+					}
 					const call = input && typeof input === "object" ? this.validatedCalls.get(input) : undefined;
 					if (!call || call.toolName !== spec.toolName || call.toolCallId !== toolCallId) throw new Error("Question call occurrence unavailable");
 					this.validatedCalls.delete(input as object);
@@ -82,6 +87,7 @@ export class PluginQuestionLedger {
 						return invalidInputResult(spec.toolName, ["nodeId must identify a live node in this session's plan map."]);
 					contribution.requireActive();
 					call.epoch.poses.set(call.index, { questionId: crypto.randomUUID(), input: accepted.value, contribution });
+					if (variant === "probe" && this.probeGate) this.probeGate.questionOpen = true;
 					const ack = { ...questionResult(), details: {} };
 					this.acknowledgments.set(ack.details, call);
 					return ack;
