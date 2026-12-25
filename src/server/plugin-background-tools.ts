@@ -125,17 +125,20 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 			if (terminal) return;
 			terminal = true;
 			unsubscribe?.();
+			let usage: JobRecord["usage"];
+			try { usage = workers.get(snapshot.id).usage; } catch { /* Best-effort final usage snapshot. */ }
 			let result = fallback(job, outcome);
 			try {
 				// Learner abort already owns its separate durable notice. Keep the
 				// real task outcome without replacing that notice or invoking authors.
 				if (jobStore.getJob(job.id)?.status !== "running") {
-					jobStore.updateJob(job.id, { result });
+					jobStore.updateJob(job.id, { result, ...(usage !== undefined ? { usage } : {}) });
 					return;
 				}
 				// Computation ends now, independently of session delivery. Persist
 				// the real generic outcome BEFORE asynchronous author formatting.
-				jobStore.updateJob(job.id, { result, status: outcome.status === "succeeded" ? "done" : "error",
+				jobStore.updateJob(job.id, { result, ...(usage !== undefined ? { usage } : {}),
+					status: outcome.status === "succeeded" ? "done" : "error",
 					error: outcome.status === "succeeded" ? undefined : outcome.error.message,
 					activity: outcome.status === "succeeded" ? "finished" : "failed",
 					delivery: { kind: "result", status: "pending" },
@@ -169,12 +172,10 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 			const update = (task: PluginTaskRecord) => {
 				if (terminal) return;
 				jobStore.updateJob(job.id, { usage: task.usage, ...(jobStore.getJob(job.id)?.status === "running" ? { activity: task.activity ?? task.status } : {}) });
-				const outcome = taskOutcome(task);
-				if (outcome) void finish(outcome);
 			};
 			unsubscribe = workers.subscribe(snapshot.id, update);
 			// Subscription is ephemeral progress only. The canonical waiter also
-			// settles on disposal, when progress listeners may already be cleared.
+			// settles on disposal and holds until native ACP usage settles.
 			void workers.wait(snapshot.id).then(finish, async (error: unknown) => {
 				if (terminal) return;
 				terminal = true;
@@ -183,7 +184,6 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 				finally { deps.unregisterAbort(job.id); }
 			}).catch((error: unknown) => { console.error(`[plugin job ${job.id}] outcome delivery failed:`, error); });
 			update(workers.get(snapshot.id));
-			if (terminal) unsubscribe();
 		} catch (error) {
 			// A linkage/subscription failure is not a worker failure.
 			unsubscribe?.();

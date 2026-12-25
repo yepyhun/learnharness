@@ -98,13 +98,13 @@ function runtime(): Runtime {
 	});
 	// Defer recovery/activation until the process-wide holder is published.
 	const ready = Promise.resolve().then(async () => {
+		// List and Off stay available during asynchronous saved community activation.
+		await host.initialize({ backgroundCommunity: true });
 		setPluginJobRecovery(job => recoverPluginBackgroundJob(job, {
 			jobStore: stores.jobStore, deliver: deliverJobResult,
 			readTask: (pluginId, taskId, requestId) => readPluginTaskRecord(pluginDirectory, pluginId, taskId, requestId, coreData),
 			registerAbort: registerJobAbort, unregisterAbort: unregisterJobAbort,
 		}));
-		// List and Off stay available during asynchronous saved community activation.
-		await host.initialize({ backgroundCommunity: true });
 	});
 	global.__lhPlugins = { host, ready };
 	return global.__lhPlugins;
