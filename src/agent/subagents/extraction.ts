@@ -905,8 +905,9 @@ export interface ExtractionPipelineDeps extends GraphDeps, ExtractionModels {
 	 *  BEFORE attempting engine construction. */
 	stageProvider?: (role: ModelRole) => string | undefined;
 	/** Optional async preflight hook (e.g., refreshing subscription model
-	 *  catalogs) run before readiness validation. */
-	prepareStages?: () => Promise<void> | undefined;
+	 *  catalogs) run before readiness validation. Receives the run-level
+	 *  AbortSignal when invoked from an extraction or notes import. */
+	prepareStages?: (signal?: AbortSignal) => Promise<void> | undefined;
 	/** Optional live response language getter (absent/undefined = Auto). */
 	getLanguage?: () => string | undefined;
 }
@@ -1072,6 +1073,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		kind: "chat" | "notes",
 		label?: string,
 		part?: { i: number; n: number },
+		controller?: AbortController,
 	): void {
 		const R = runs();
 		const prev = runningExtractions.get(jobKey);
@@ -1084,7 +1086,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			phase,
 			startedAt: prev?.startedAt ?? R.lastStartedAt,
 			usage: prev?.usage ?? {}, // phase changes never lose usage
-			controller: prev?.controller ?? new AbortController(),
+			controller: prev?.controller ?? controller ?? new AbortController(),
 		});
 		// Every phase transition announces the dock (push S5, 2026-10-02):
 		// notify-after-write — the registry is the feed's truth.
@@ -1099,14 +1101,18 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		emit("activity-changed", {});
 	}
 
-	/** Remove every chat-kind registry row owned by chatId (both single-batch
-	 *  `chatId` and multi-batch `chatId#i` keys). */
-	function clearChatRunningEntries(chatId: string): void {
+	/** Remove every registry row owned by sourceId+kind (both single-chunk
+	 *  `sourceId` and multi-chunk `sourceId#i` keys). Returns true if any
+	 *  row was removed. */
+	function clearRunningEntries(sourceId: string, kind: "chat" | "notes"): boolean {
+		let removed = false;
 		for (const [key, run] of runningExtractions.entries()) {
-			if (run.kind === "chat" && run.chatId === chatId) {
+			if (run.kind === kind && run.chatId === sourceId) {
 				runningExtractions.delete(key);
+				removed = true;
 			}
 		}
+		return removed;
 	}
 
 	/** Accumulate one billed step into the run's registry entry (live). */
@@ -1336,20 +1342,40 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	 *  failure isolation lives at the fan-out site (one bad chunk never
 	 *  kills its siblings). */
 	async function runJob(
-		source: { id: string; kind: "chat" | "notes"; label?: string; part?: { i: number; n: number } },
+		source: {
+			id: string;
+			kind: "chat" | "notes";
+			label?: string;
+			part?: { i: number; n: number };
+			controller?: AbortController;
+			nextPart?: { i: number; n: number };
+		},
 		body: (jobKey: string) => Promise<EmissionStats>,
 	): Promise<EmissionStats> {
 		const jobKey = source.part ? `${source.id}#${source.part.i}` : source.id;
 		const t0 = performance.now();
+		let aborted = false;
 		try {
 			const stats = await body(jobKey);
 			persistRunUsage(jobKey, Math.round(performance.now() - t0), stats);
 			return stats;
 		} catch (err) {
+			aborted = Boolean(source.controller?.signal.aborted) || (err instanceof Error && err.name === "AbortError");
 			persistRunUsage(jobKey, Math.round(performance.now() - t0), undefined);
 			throw err;
 		} finally {
-			finishExtraction(jobKey);
+			if (source.nextPart && !aborted && !source.controller?.signal.aborted) {
+				// Atomic handoff to the next chunk/batch: delete the completed row
+				// and register the next row with the SAME run-level controller
+				// before emitting activity-changed, so runningExtractions is never
+				// transiently empty mid-run (prevents deleteSources races and
+				// unregistered abort gaps).
+				runningExtractions.delete(jobKey);
+				const nextJobKey = `${source.id}#${source.nextPart.i}`;
+				setPhase(nextJobKey, "queued", source.kind, source.label, source.nextPart, source.controller);
+			} else {
+				finishExtraction(jobKey);
+			}
 		}
 	}
 
@@ -1396,8 +1422,9 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		chunkTokens: number;
 		batches: ReturnType<typeof batchRuns>;
 		t0: number;
+		runController: AbortController;
 	}): Promise<EmissionStats> {
-		const { chatId, title, covered, failedOutputCalls, chunkTokens, batches, t0 } = params;
+		const { chatId, title, covered, failedOutputCalls, chunkTokens, batches, t0, runController } = params;
 		try {
 			console.info(
 				`[extraction ${chatId}] pipeline start — ${covered.uncoveredTokens} uncovered tok, ` +
@@ -1408,11 +1435,18 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			// failures leave only their own batch uncovered.
 			const settled: PromiseSettledResult<EmissionStats>[] = [];
 			for (const [batchIndex, batch] of batches.entries()) {
+				if (runController.signal.aborted) break;
 				const part = batches.length > 1 ? { i: batchIndex + 1, n: batches.length } : undefined;
+				const nextPart = batches.length > 1 && batchIndex + 1 < batches.length
+					? { i: batchIndex + 2, n: batches.length }
+					: undefined;
+				// Capture the actual batch signal so a secondary persistRunUsage
+				// failure during abort cannot mask cancellation and spawn later batches.
+				let batchSignal: AbortSignal | undefined = runController.signal;
 				try {
 					settled.push({
 						status: "fulfilled",
-						value: await runJob({ id: chatId, kind: "chat", part }, async (jobKey) => {
+						value: await runJob({ id: chatId, kind: "chat", part, controller: runController, nextPart }, async (jobKey) => {
 							// Same teacher-prose projection as coverage: exact message IDs
 							// from THIS batch are the only accepted session anchors.
 							const messages = batch.map((slot) => slot.message);
@@ -1420,15 +1454,17 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 							const batchIds = new Set(
 								messages.filter((m) => messageViewLines(m, m.id, failedOutputCalls).length > 0).map((m) => m.id),
 							);
-							setPhase(jobKey, "extracting", "chat", undefined, part);
+							setPhase(jobKey, "extracting", "chat", undefined, part, runController);
+							batchSignal = runningExtractions.get(jobKey)?.controller.signal ?? runController.signal;
 							const findings = await extract(jobKey, chatId, view, batchIds);
 							// Audit through merge is one process-wide critical section.
 							return withAuditLock(jobKey, "chat", undefined, async () => {
-								setPhase(jobKey, "auditing", "chat", undefined, part);
+								setPhase(jobKey, "auditing", "chat", undefined, part, runController);
 								const graph = getGraph(graphStore);
 								const auditScope = resolveAuditScope(graph, chatId);
 								const auditResult = await audit(jobKey, chatId, findings, graph, auditScope);
-								setPhase(jobKey, "merging", "chat", undefined, part);
+								setPhase(jobKey, "merging", "chat", undefined, part, runController);
+								runController.signal.throwIfAborted();
 								// Never merge for a session deleted during a run.
 								if (!chatStore.getChat(chatId)) {
 									const gone = new Error(`chat deleted mid-run: ${chatId}`);
@@ -1453,10 +1489,23 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 							});
 						}),
 					});
+					if (batchSignal?.aborted) break;
 				} catch (err) {
-					settled.push({ status: "rejected", reason: err });
+					let failure = err;
+					if (batchSignal?.aborted && !(err instanceof Error && err.name === "AbortError")) {
+						// Never start a fresh batch after user cancellation, even when
+						// usage persistence replaced the original AbortError.
+						console.error(`[extraction ${chatId}] job cleanup failed during abort:`, err);
+						const aborted = new Error(
+							`Extraction aborted; job cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+							{ cause: err },
+						);
+						aborted.name = "AbortError";
+						failure = aborted;
+					}
+					settled.push({ status: "rejected", reason: failure });
 					// A source-wide abort must not mint any later un-aborted jobs.
-					if (err instanceof Error && err.name === "AbortError") break;
+					if (batchSignal?.aborted || (failure instanceof Error && failure.name === "AbortError")) break;
 				}
 			}
 			const stats = aggregateJobs(chatId, settled);
@@ -1485,8 +1534,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			throw err;
 		} finally {
 			inFlight.delete(chatId);
-			clearChatRunningEntries(chatId);
-			emit("activity-changed", {});
+			if (clearRunningEntries(chatId, "chat")) emit("activity-changed", {});
 		}
 	}
 
@@ -1495,6 +1543,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		inFlight.add(chatId);
 		const t0 = performance.now();
 		let handedOff = false;
+		const runController = new AbortController();
 		let preparing: RunningExtraction | undefined;
 		try {
 			let record = chatStore.getChat(chatId);
@@ -1506,15 +1555,15 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			// Catalog hydration can await the provider connection. Hold source
 			// exclusion and expose a cancellable queued row throughout that wait,
 			// so existing abort and deletion guards see the same activity.
-			const preparation = deps.prepareStages?.();
+			const preparation = deps.prepareStages?.(runController.signal);
 			if (preparation) {
-				setPhase(chatId, "queued", "chat");
+				setPhase(chatId, "queued", "chat", undefined, undefined, runController);
 				preparing = runningExtractions.get(chatId)!;
 				await preparation;
 				// The transcript/coverage may have changed during the await.
 				record = chatStore.getChat(chatId);
 				if (!record) return { status: "not_found" };
-				if (preparing.controller.signal.aborted) return { status: "cancelled" };
+				if (runController.signal.aborted) return { status: "cancelled" };
 				covered = coverageOf(record.messages, graphStore.readCoverage(), chatId);
 				if (covered.uncovered.length === 0) return { status: "nothing_uncovered" };
 			}
@@ -1532,7 +1581,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				runningExtractions.delete(chatId);
 				runningExtractions.set(firstJobKey, preparing);
 			}
-			setPhase(firstJobKey, "queued", "chat", undefined, firstPart);
+			setPhase(firstJobKey, "queued", "chat", undefined, firstPart, runController);
 			handedOff = true;
 			const done = executeChatBatches({
 				chatId,
@@ -1542,10 +1591,11 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				chunkTokens,
 				batches,
 				t0,
+				runController,
 			});
 			return { status: "started", done };
 		} catch (err) {
-			if (preparing?.controller.signal.aborted) return { status: "cancelled" };
+			if (runController.signal.aborted) return { status: "cancelled" };
 			if (!(err instanceof ModelsNotConfiguredError) && !(err instanceof ProviderKeyMissingError)) {
 				if (chatStore.getChat(chatId)) {
 					setExtractionError(chatId, formatExtractionError(err));
@@ -1556,8 +1606,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		} finally {
 			if (!handedOff) {
 				inFlight.delete(chatId);
-				clearChatRunningEntries(chatId);
-				emit("activity-changed", {});
+				if (clearRunningEntries(chatId, "chat")) emit("activity-changed", {});
 			}
 		}
 	}
@@ -1643,8 +1692,14 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	// The notes auditor is the SAME identity-linker as the chat one (one
 	// schema now that attribution is gone) — audit() above, verbatim.
 
-	async function runNotesExtraction(input: { id: string; filePath: string; text: string; importedAt: string }): Promise<EmissionStats> {
-		const { id } = input;
+	async function runNotesExtraction(input: {
+		id: string;
+		filePath: string;
+		text: string;
+		importedAt: string;
+		runController: AbortController;
+	}): Promise<EmissionStats> {
+		const { id, runController } = input;
 		// importNotes owns the source exclusion, including metadata and cleanup.
 		const t0 = performance.now();
 		const mergedStats: EmissionStats = { nodes: 0, chains: 0 };
@@ -1668,9 +1723,13 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			// the file actually chunked.
 			const settled: PromiseSettledResult<EmissionStats>[] = [];
 			for (const [chunkIndex, chunk] of chunks.entries()) {
+				if (runController.signal.aborted) break;
 				const part = chunks.length > 1 ? { i: chunkIndex + 1, n: chunks.length } : undefined;
-				// The preparation row becomes the first real chunk, retaining
-				// its controller/start time without a separate usage record.
+				const nextPart = chunks.length > 1 && chunkIndex + 1 < chunks.length
+					? { i: chunkIndex + 2, n: chunks.length }
+					: undefined;
+				// The preparation/admission row becomes the first real chunk,
+				// retaining its controller/start time without a separate usage record.
 				if (chunkIndex === 0 && part) {
 					const preparing = runningExtractions.get(id);
 					if (preparing) {
@@ -1680,24 +1739,31 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				}
 				// Keep the actual signal after runJob tears down its registry row:
 				// usage persistence can throw and mask the body's AbortError.
-				let chunkSignal: AbortSignal | undefined;
+				let chunkSignal: AbortSignal | undefined = runController.signal;
 				try {
 					settled.push({
 						status: "fulfilled",
-						value: await runJob({ id, kind: "notes", label: input.filePath, part }, async (jobKey) => {
-							setPhase(jobKey, "extracting", "notes", input.filePath, part);
-							chunkSignal = runningExtractions.get(jobKey)?.controller.signal;
+						value: await runJob({ id, kind: "notes", label: input.filePath, part, controller: runController, nextPart }, async (jobKey) => {
+							setPhase(jobKey, "extracting", "notes", input.filePath, part, runController);
+							chunkSignal = runningExtractions.get(jobKey)?.controller.signal ?? runController.signal;
 							const findings = await notesExtract(jobKey, { ...input, text: chunk, part });
 							// SERIALIZED AUDIT (owner, 2026-09-28): audit + merge one
 							// at a time, process-wide — the auditor explores the graph
 							// as it stands AFTER every earlier job's merge. Reacquired
 							// per chunk so cross-source runs interleave fairly.
 							return withAuditLock(jobKey, "notes", input.filePath, async () => {
-								setPhase(jobKey, "auditing", "notes", input.filePath, part);
+								setPhase(jobKey, "auditing", "notes", input.filePath, part, runController);
 								const graph = getGraph(graphStore);
 								const auditScope = resolveAuditScope(graph, input.id);
 								const auditResult = await audit(jobKey, input.id, findings, graph, auditScope);
-								setPhase(jobKey, "merging", "notes", input.filePath, part);
+								setPhase(jobKey, "merging", "notes", input.filePath, part, runController);
+								runController.signal.throwIfAborted();
+								// Never merge for a notes source deleted during a run.
+								if (!graphStore.readSources().some((s) => s.id === id)) {
+									const gone = new Error(`notes source deleted mid-run: ${id}`);
+									gone.name = "AbortError";
+									throw gone;
+								}
 								const merged = mergeFindings(
 									id,
 									findings,
@@ -1718,10 +1784,11 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 							});
 						}),
 					});
+					if (chunkSignal?.aborted) break;
 				} catch (err) {
 					let failure = err;
 					if (chunkSignal?.aborted && !(err instanceof Error && err.name === "AbortError")) {
-						// Notes-only: never start a fresh chunk after user cancellation,
+						// Never start a fresh chunk after user cancellation,
 						// even when usage cleanup replaced the original abort rejection.
 						// Keep the secondary failure visible in the final import error.
 						const aborted = new Error(`Notes import aborted; job cleanup failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
@@ -1731,7 +1798,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 					settled.push({ status: "rejected", reason: failure });
 					// Same source-wide-abort law as the chat door: stop the
 					// run; isolated failures keep going.
-					if (failure instanceof Error && failure.name === "AbortError") break;
+					if (chunkSignal?.aborted || (failure instanceof Error && failure.name === "AbortError")) break;
 				}
 			}
 			const stats = aggregateJobs(id, settled);
@@ -1739,10 +1806,10 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			// Zero findings (and an empty file after the readiness gate) are valid.
 			const rejected = settled.filter((r) => r.status === "rejected");
 			if (rejected.length > 0 || settled.length !== chunks.length) {
-				const aborted = rejected.some((r) => r.reason instanceof Error && r.reason.name === "AbortError");
+				const aborted = runController.signal.aborted || rejected.some((r) => r.reason instanceof Error && r.reason.name === "AbortError");
 				const outcome = aborted ? "aborted" : settled.some((r) => r.status === "fulfilled") ? "partial" : "failed";
 				const details = rejected.map((r) => r.reason instanceof Error ? r.reason.message : String(r.reason)).join("; ");
-				throw new NotesImportError(outcome, mergedStats, details || "Notes import did not complete");
+				throw new NotesImportError(outcome, mergedStats, details || (aborted ? "Notes import aborted." : "Notes import did not complete"));
 			}
 			console.info(
 				`[extraction ${id}] merged: ${stats.nodes} nodes, ${stats.chains ?? 0} chains ` +
@@ -1761,18 +1828,37 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	 *  their text needs no vision — the converter's Markdown goes straight
 	 *  on, no vision stage required. Otherwise one registry row in the
 	 *  "transcribing" phase, abortable source-wide like the chunk jobs. */
-	async function transcribeSource(id: string, input: Exclude<NotesImportInput, { text: string }>, admit: () => void): Promise<string> {
-		if ("image" in input) return runTranscription(id, input.filePath, admit, (opts) => transcribeImage(input.image, input.mimeType, opts));
+	async function transcribeSource(
+		id: string,
+		input: Exclude<NotesImportInput, { text: string }>,
+		admit: () => void,
+		runController: AbortController,
+	): Promise<string> {
+		if (runController.signal.aborted) {
+			throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import aborted before transcribing");
+		}
+		if ("image" in input) {
+			return runTranscription(id, input.filePath, admit, runController, (opts) => transcribeImage(input.image, input.mimeType, opts));
+		}
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-import-"));
 		try {
+			if (runController.signal.aborted) {
+				throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import aborted before transcribing");
+			}
 			const pdfPath = path.join(dir, "import.pdf");
 			await fs.writeFile(pdfPath, input.pdf);
+			if (runController.signal.aborted) {
+				throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import aborted before transcribing");
+			}
 			const needed = await visionPages(pdfPath, input.pages);
+			if (runController.signal.aborted) {
+				throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import aborted before transcribing");
+			}
 			if (needed.length === 0) {
 				admit();
 				return joinPages(input.pages);
 			}
-			return await runTranscription(id, input.filePath, admit, (opts) => transcribePdf(pdfPath, input.pages, needed, opts));
+			return await runTranscription(id, input.filePath, admit, runController, (opts) => transcribePdf(pdfPath, input.pages, needed, opts));
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 		}
@@ -1782,26 +1868,39 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	 *  usage entry — the transcription stage only; nothing to persist when
 	 *  no call billed. Nothing readable at all fails the import, never
 	 *  feeds the extractor an empty source. */
-	async function runTranscription(id: string, filePath: string, admit: () => void, transcribe: (opts: TranscribeOptions) => Promise<string>): Promise<string> {
+	async function runTranscription(
+		id: string,
+		filePath: string,
+		admit: () => void,
+		runController: AbortController,
+		transcribe: (opts: TranscribeOptions) => Promise<string>,
+	): Promise<string> {
 		refuseIfStagesUnready({ transcription: true });
+		if (runController.signal.aborted) {
+			throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import aborted before transcribing");
+		}
 		admit();
 		const engine = stageEngine("pdfReader", deps.transcriber)!;
 		const jobKey = `${id}#transcribe`;
 		const t0 = performance.now();
+		// Hand off atomically from `id` to `${id}#transcribe` keeping the same
+		// run-level AbortController (zero unregistered gap for deleteSources/abort).
+		setPhase(jobKey, "transcribing", "notes", filePath, undefined, runController);
 		runningExtractions.delete(id);
-		setPhase(jobKey, "transcribing", "notes", filePath);
 		const run = runningExtractions.get(jobKey)!;
 		console.info(`[extraction ${id}] transcription starting (${filePath})`);
 		let text: string;
+		let succeeded = false;
 		try {
 			text = await transcribe({
 				engine,
-				signal: run.controller.signal,
+				signal: runController.signal,
 				onUsage: (usage, model) => recordStep(jobKey, "transcription", callUsage(usage), model),
 			});
+			succeeded = true;
 		} catch (err) {
 			console.error(`[extraction ${id}] transcription failed (${Math.round(performance.now() - t0)}ms):`, err);
-			const aborted = (err as { name?: unknown } | null)?.name === "AbortError";
+			const aborted = runController.signal.aborted;
 			throw new NotesImportError(aborted ? "aborted" : "failed", { nodes: 0, chains: 0 },
 				aborted ? "Notes import aborted while transcribing" : `Transcription failed: ${err instanceof Error ? err.message : String(err)}`,
 				{ cause: err });
@@ -1816,6 +1915,11 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				});
 			}
 			console.info(`[extraction ${id}] transcription ended after ${Math.round(performance.now() - t0)}ms (${usage?.steps.length ?? 0} vision call(s))`);
+			// Preserve continuous runningExtractions ownership across post-transcription
+			// temp-dir cleanup (fs.rm) into runNotesExtraction when continuing.
+			if (succeeded && !runController.signal.aborted) {
+				setPhase(id, "queued", "notes", filePath, undefined, runController);
+			}
 			finishExtraction(jobKey);
 		}
 		if (!text.trim()) throw new NotesImportError("failed", { nodes: 0, chains: 0 }, "No text could be read from this file.");
@@ -1829,46 +1933,53 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		// Acquire BEFORE placement and source upsert: overlapping contents must not alter metadata.
 		if (inFlight.has(id)) throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "This file is already being imported. Try again when it finishes.");
 		inFlight.add(id);
+		const runController = new AbortController();
 		try {
 			// Catalog preparation is part of the SAME source exclusion, before
 			// readiness or placement. Advertise its queued row so graph/source
 			// deletion and the activity abort route see an import even when its
 			// source record does not yet exist. Cancellation is write-free.
-			let preparing: RunningExtraction | undefined;
 			try {
-				const preparation = deps.prepareStages?.();
+				const preparation = deps.prepareStages?.(runController.signal);
 				if (preparation) {
-					setPhase(id, "queued", "notes", input.filePath);
-					preparing = runningExtractions.get(id)!;
+					setPhase(id, "queued", "notes", input.filePath, undefined, runController);
 					await preparation;
 				}
 			} catch (err) {
-				if (!preparing?.controller.signal.aborted) {
+				if (!runController.signal.aborted) {
 					throw new NotesImportError("failed", { nodes: 0, chains: 0 }, formatExtractionError(err), { cause: err });
 				}
 			}
-			if (preparing?.controller.signal.aborted) {
+			if (runController.signal.aborted) {
 				throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import cancelled before admission.");
 			}
 			// Both readiness refusals and busy refusals precede persistent writes.
 			refuseIfStagesUnready({ transcription: "image" in input });
+			// Ensure one continuous runningExtractions entry from admission/vision
+			// through the final chunk (even when prepareStages was absent).
+			if (!runningExtractions.has(id)) {
+				setPhase(id, "queued", "notes", input.filePath, undefined, runController);
+			}
 			const importedAt = new Date().toISOString();
 			const admit = () => {
+				if (runController.signal.aborted) {
+					throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import cancelled before source upsert.");
+				}
 				onAdmitted?.();
 				graphStore.upsertSource({ id, filePath: input.filePath, importedAt });
 			};
 			if ("text" in input) {
 				admit();
-				return await runNotesExtraction({ id, ...input, importedAt });
+				return await runNotesExtraction({ id, ...input, importedAt, runController });
 			}
-			const text = await transcribeSource(id, input, admit);
-			return await runNotesExtraction({ id, filePath: input.filePath, text, importedAt });
+			const text = await transcribeSource(id, input, admit, runController);
+			return await runNotesExtraction({ id, filePath: input.filePath, text, importedAt, runController });
 		} catch (err) {
 			if (err instanceof NotesImportError || err instanceof ModelsNotConfiguredError || err instanceof ProviderKeyMissingError) throw err;
 			throw new NotesImportError("failed", { nodes: 0, chains: 0 }, err instanceof Error ? err.message : String(err), { cause: err });
 		} finally {
 			inFlight.delete(id);
-			finishExtraction(id); // includes unadmitted preparation and empty files
+			if (clearRunningEntries(id, "notes")) emit("activity-changed", {}); // includes unadmitted preparation, empty files, and chunk keys
 		}
 	}
 

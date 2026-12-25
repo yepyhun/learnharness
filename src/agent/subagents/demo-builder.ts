@@ -113,6 +113,7 @@ export function createDemoBuilderTools(
 				"Write the complete self-contained HTML document for the demo (overwrites any previous version). " +
 				"Always follow with run_demo to test it headlessly.",
 			parameters: writeDemoInput,
+			executionMode: "sequential",
 			execute: serverExecute("write_demo", writeDemoInput, async ({ html }) => {
 				if (!html || html.trim().length === 0) return "ERROR: empty document — write the full HTML.";
 				state.html = html;
@@ -127,19 +128,23 @@ export function createDemoBuilderTools(
 				"Headlessly execute the current demo in a browser and report console errors, uncaught errors, and failed requests. " +
 				"Optionally pass a probe expression to assert on page state.",
 			parameters: runDemoInput,
+			executionMode: "sequential",
 			execute: serverExecute("run_demo", runDemoInput, async ({ probe }) => {
 				if (!state.html) return "ERROR: nothing to run — call write_demo first.";
 				const reason = headless.unavailableReason();
 				if (reason) return `HEADLESS UNAVAILABLE: ${reason}`;
+				// Snapshot the exact HTML passed to headless execution so a
+				// concurrent write_demo can never be certified as tested.
+				const tested = state.html;
 				let result: DemoRunResult;
 				try {
-					result = await headless.runDemo(state.html, probe ? { probe } : undefined);
+					result = await headless.runDemo(tested, probe ? { probe } : undefined);
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);
 					onActivity?.("run_demo: browser error");
 					return `HEADLESS ERROR (retrying may help): ${msg}`;
 				}
-				state.testedHtml = state.html;
+				state.testedHtml = tested;
 				state.lastResult = result;
 				onActivity?.(
 					result.ok ? "run_demo: clean" : `run_demo: ${summarizeCounts(result)}`,
