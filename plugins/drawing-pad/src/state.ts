@@ -29,6 +29,8 @@ export interface SessionSheet {
   readonly seenPoses: Set<string>;
   sentSignature: string;
   readTicket: number;
+  appliedReadTicket: number;
+  poseRead?: Promise<void>;
 }
 export type PublishReason = "sheet" | "ink" | "camera" | "tool";
 export interface Capture { session: SessionSheet; draft: Draft; signature: string; color: string; imageScale: number; sendImage: boolean }
@@ -48,7 +50,7 @@ export class Sheets {
   session(id: string, kind: SessionSheet["kind"]): SessionSheet {
     let state = this.sessions.get(id);
     if (!state) {
-      state = { id, kind, tool: "pen", pan: { x: 0, y: 0 }, seenPoses: new Set(), sentSignature: "", readTicket: 0 };
+      state = { id, kind, tool: "pen", pan: { x: 0, y: 0 }, seenPoses: new Set(), sentSignature: "", readTicket: 0, appliedReadTicket: 0 };
       this.sessions.set(id, state);
     }
     if (state.kind !== kind) throw new Error("Drawing session kind changed.");
