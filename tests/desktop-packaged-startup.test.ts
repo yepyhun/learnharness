@@ -22,11 +22,18 @@ class FakeChild extends EventEmitter {
 	signalCode: NodeJS.Signals | null = null;
 	connected = true;
 	kills: string[] = [];
+	sentMessages: unknown[] = [];
 	kill(signal: string) {
 		this.kills.push(signal);
 		return true;
 	}
-	send() {}
+	send(message: unknown, cb?: () => void) {
+		this.sentMessages.push(message);
+		cb?.();
+	}
+	disconnect() {
+		this.connected = false;
+	}
 }
 
 type BootOptions = {
@@ -52,6 +59,7 @@ function bootPackaged(options: BootOptions = {}) {
 	const app = Object.assign(new EventEmitter(), {
 		isPackaged: true,
 		name: "LearnHarness",
+		getVersion: () => "0.9.3",
 		setName() {},
 		getPath: () => "/fixture/LearnHarness",
 		setPath() {},
@@ -147,6 +155,25 @@ function bootPackaged(options: BootOptions = {}) {
 				};
 			}
 			if (id === "node:net" && netOverride) return netOverride;
+			if (id === "./desktop-port.cjs" && (options.netError || options.port !== undefined)) {
+				return {
+					...mainRequire(id),
+					pickDesktopPort: async () => {
+						if (options.netError) throw options.netError;
+						return options.port!;
+					},
+				};
+			}
+			if (id === "./server-shutdown.cjs") {
+				const real = mainRequire(id);
+				return {
+					...real,
+					shutdownServer: (child: unknown, opts?: Record<string, unknown>) =>
+						real.shutdownServer(child, { ...opts, setTimeout: trackedSetTimeout, clearTimeout }),
+					killServerSync: (child: unknown, opts?: Record<string, unknown>) =>
+						real.killServerSync(child, { ...opts, setTimeout: trackedSetTimeout }),
+				};
+			}
 			if (id === "node:child_process") {
 				return {
 					spawn: (_cmd: string, _args: string[], spawnOpts?: { env?: Record<string, string> }) => {
@@ -271,7 +298,7 @@ describe("packaged Electron startup reliability", () => {
 			assert.ok(f.subscriptionsClosed >= 1);
 			assert.ok(f.logs.some(line => /packaged server startup failed:.*code=1/.test(line)));
 			assert.ok(!f.logs.some(line => line.includes("uncaught:")));
-			assert.equal(f.app.listenerCount("before-quit"), 1, "only the persistent killServer listener should remain");
+			assert.equal(f.app.listenerCount("before-quit"), 2, "only the persistent drafts.flush and handleBeforeQuit listeners should remain");
 			assert.equal(f.children[0]!.listenerCount("exit"), 1);
 			assert.equal(f.children[0]!.listenerCount("error"), 1);
 		} finally {
@@ -296,7 +323,7 @@ describe("packaged Electron startup reliability", () => {
 			assert.deepEqual(f.windows, []);
 			assert.deepEqual(f.exits, [1]);
 			assert.ok(f.logs.some(line => /packaged server startup failed:.*code=1/.test(line)));
-			assert.equal(f.app.listenerCount("before-quit"), 1);
+			assert.equal(f.app.listenerCount("before-quit"), 2);
 			assert.equal(f.children[0]!.listenerCount("exit"), 1);
 			assert.equal(f.children[0]!.listenerCount("error"), 1);
 		} finally {
@@ -326,7 +353,7 @@ describe("packaged Electron startup reliability", () => {
 				assert.ok(f.logs.some(line => /server spawn error:.*ENOENT/.test(line)));
 				assert.ok(f.logs.some(line => /packaged server startup failed:.*ENOENT/.test(line)));
 				assert.ok(!f.logs.some(line => line.includes("uncaught:")));
-				assert.equal(f.app.listenerCount("before-quit"), 1);
+				assert.equal(f.app.listenerCount("before-quit"), 2);
 				assert.equal(f.children[0]!.listenerCount("exit"), 1);
 				assert.equal(f.children[0]!.listenerCount("error"), 1);
 			} finally {
@@ -349,9 +376,9 @@ describe("packaged Electron startup reliability", () => {
 				assert.ok(elapsed < 500, `expected abort <500ms, took ${elapsed}ms`);
 				assert.deepEqual(f.windows, []);
 				assert.deepEqual(f.exits, []);
-				assert.deepEqual(f.children[0]!.kills, ["SIGTERM"]);
-				assert.ok(f.timers.some(t => t.delay === 3000 && t.unrefd), "SIGKILL fallback timer must be unref'd");
-				assert.equal(f.app.listenerCount("before-quit"), 1);
+				assert.deepEqual(f.children[0]!.sentMessages, ["lh-shutdown"]);
+				assert.ok(f.timers.some(t => t.delay === 1500), "graceful shutdown escalation timer must be armed");
+				assert.equal(f.app.listenerCount("before-quit"), 2);
 				await idle();
 			} finally {
 				f.cleanupTimers();
@@ -387,7 +414,7 @@ describe("packaged Electron startup reliability", () => {
 				await f.done;
 				assert.deepEqual(f.windows, [url]);
 				assert.deepEqual(f.exits, []);
-				assert.equal(f.app.listenerCount("before-quit"), 1);
+				assert.equal(f.app.listenerCount("before-quit"), 2);
 				assert.equal(f.children[0]!.listenerCount("exit"), 1);
 				assert.equal(f.children[0]!.listenerCount("error"), 1);
 				// Backwards-compatible waitUntilUp(url) and waitUntilUp(url, tries) signatures still work.
