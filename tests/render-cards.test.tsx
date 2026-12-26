@@ -9,7 +9,7 @@
  * care.
  */
 
-import React from "react";
+import React, { act } from "react";
 (globalThis as Record<string, unknown>).React = React;
 
 import assert from "node:assert/strict";
@@ -27,7 +27,9 @@ import { AppearanceProvider } from "../components/settings/appearance.tsx";
 import { DEFAULT_THEME } from "../src/core/themes.ts";
 import { AnsweredCard } from "../components/answered-card.tsx";
 import { artifactTranscriptEntryKind } from "../components/artifacts/index.ts";
-import { AmendConcludeCard } from "../components/practice-cards.tsx";
+import { AmendConcludeCard, ConcludeCard } from "../components/practice-cards.tsx";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { installModalDom } from "./modal-dom.ts";
 import { CopyResponseButton } from "../components/copy-response-button.tsx";
 import { TranscriptEntryActions } from "../components/transcript-entry-actions.tsx";
 import {
@@ -952,5 +954,56 @@ describe("question context renders as markdown everywhere (owner, 2026-10-12)", 
 		const copyClasses = directButtons[0]!.getAttribute("class")!.split(/\s+/);
 		assert.ok(copyClasses.includes("transition-colors"), "CopyResponseButton must use explicit transition-colors");
 		assert.equal(copyClasses.includes("transition-all"), false, "CopyResponseButton must not inherit transition-all");
+	});
+
+	it("ConcludeCard metadata popover renders inline math in target proposition names", async () => {
+		const dom = parseHTML("<html><body><div id='root'></div></body></html>");
+		const globals = {
+			window: dom.window, document: dom.document, HTMLElement: dom.window.HTMLElement,
+			Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true,
+			fetch: async (input: unknown) => {
+				if (String(input) === "/api/graph") {
+					return Response.json({ nodes: [{ id: "p_math", name: "Energy $E = mc^2$" }] });
+				}
+				throw new Error(`Unexpected fetch: ${input}`);
+			},
+		};
+		const saved = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+		for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+		const restoreModal = installModalDom(dom);
+		const { createRoot } = await import("react-dom/client");
+		const host = dom.document.getElementById("root")!;
+		const root = createRoot(host);
+		try {
+			await act(async () => root.render(
+				<InteractionLayersProvider>
+					<ConcludeCard
+						part={{
+							type: "tool-practice_conclude",
+							state: "output-available",
+							toolCallId: "pc1",
+							input: { outcome: "pass", verdict: "Well done." },
+							output: { ok: true },
+							problemInput: { mode: "recall", target: ["p_math", "raw_id"] },
+						} as never}
+					/>
+				</InteractionLayersProvider>,
+			));
+			const toggle = host.querySelector<HTMLButtonElement>('[data-testid="metadata-toggle"]')!;
+			await act(async () => { toggle.click(); });
+			await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+			const box = dom.document.querySelector('[data-testid="metadata-box"]')!;
+			assert.ok(box, "metadata popover mounts");
+			assert.equal(box.querySelectorAll(".katex").length, 1, "target proposition name renders inline math via KaTeX");
+			assert.equal(box.querySelectorAll(".katex-error").length, 0);
+			assert.ok(box.textContent!.includes("Energy ") && box.textContent!.includes("raw_id"));
+			assert.ok(!box.textContent!.includes("$E = mc^2$"), "no raw dollar delimiters leak in target names");
+		} finally {
+			await act(async () => root.unmount());
+			restoreModal();
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
+			}
+		}
 	});
 });

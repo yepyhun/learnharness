@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type ComponentProps } from "react";
 import type { ExtraProps } from "streamdown";
-import { ToolContentResponse, streamdownPlugins } from "@/components/ai-elements/message";
+import { ToolContentResponse, messageStreamdownPlugins } from "@/components/ai-elements/message";
 import { uncachedMarkdownCode } from "@/components/code-highlighting";
 import { MarkdownDisplayOnlyContext, mdComponents } from "@/components/md-blocks";
 import { cn } from "@/lib/utils";
@@ -54,10 +54,10 @@ function getPassiveComponents() {
 	return passiveComponents ??= { ...getComponents(), a: PassiveMarkdownLink };
 }
 const linkSafety = { enabled: false };
-let plugins: typeof streamdownPlugins;
+let plugins: typeof messageStreamdownPlugins;
 function getPlugins() {
 	// Plugin-fed fences must not read or populate the native adapter's cache.
-	return plugins ??= { ...streamdownPlugins, code: uncachedMarkdownCode };
+	return plugins ??= { ...messageStreamdownPlugins, code: uncachedMarkdownCode };
 }
 
 /** Complete, display-only Markdown snapshots through the actual host message

@@ -18,6 +18,7 @@ import { createElement } from "react";
 import { parseHTML } from "linkedom";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { GraphChromeRow, GraphEmptyState, GraphView, observeNodeCardPosition } from "../components/graph-view.tsx";
+import { GraphContextCard } from "../components/graph-context-card.tsx";
 import { NodeCardText } from "../components/graph-node-card-text.tsx";
 import type { GraphRenderSettings } from "../components/graph-canvas.ts";
 import { ServerEventsProvider } from "../components/server-events.tsx";
@@ -282,6 +283,43 @@ describe("node detail card placement", () => {
 		} finally {
 			if (previous === undefined) Reflect.deleteProperty(globalThis, "ResizeObserver");
 			else globalThis.ResizeObserver = previous;
+		}
+	});
+});
+
+describe("GraphContextCard math rendering", () => {
+	it("renders LaTeX math in proposition names, statements, and chains when expanded", async () => {
+		const dom = parseHTML("<html><body><div id='root'></div></body></html>");
+		const globals = {
+			window: dom.window, document: dom.document, HTMLElement: dom.window.HTMLElement,
+			Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true,
+		};
+		const saved = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+		for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+		const { createRoot } = await import("react-dom/client");
+		const host = dom.document.getElementById("root")!;
+		const root = createRoot(host);
+		try {
+			await act(async () => root.render(
+				<GraphContextCard data={{
+					propositions: [
+						{ id: "n1", name: "Euler $e^{i\\pi}$", statement: "Identity $e^{i\\pi} + 1 = 0$ holds." },
+					],
+					chains: ["Euler $e^{i\\pi}$ → Identity $\\cos\\pi = -1$"],
+				}} />,
+			));
+			const toggle = host.querySelector<HTMLButtonElement>('[data-testid="graph-context-toggle"]')!;
+			await act(async () => { toggle.click(); });
+			const body = host.querySelector('[data-testid="graph-context-body"]')!;
+			assert.ok(body, "body renders once expanded");
+			assert.equal(body.querySelectorAll(".katex").length, 4, "name, statement, and both chain formulas render via KaTeX");
+			assert.equal(body.querySelectorAll(".katex-error").length, 0);
+			assert.ok(!body.textContent!.includes("$"), "no raw dollar delimiters remain");
+		} finally {
+			await act(async () => root.unmount());
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
+			}
 		}
 	});
 });

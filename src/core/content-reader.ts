@@ -303,8 +303,25 @@ export function frameDisplayMath(text: string): string {
 }
 
 const CALLOUT_ESCAPE_LINE_RE =
-	/^[ \t]{0,3}(?:>[ \t]?)+\[!(?:note|tip|important|warning|caution)\][ \t]*(?:\\\\)*\\(?:r\\n|n)/i;
-const ODD_NEWLINE_ESCAPE_RE = /(?<!\\)((?:\\\\)*)\\(?:r\\n|n)/g;
+	/^[ \t]{0,3}(?:>[ \t]?)+\[!(?:note|tip|important|warning|caution)\][ \t]*(?:\\\\)*\\(r\\n|n[A-Za-z]*)/i;
+const ODD_NEWLINE_ESCAPE_RE = /(?<!\\)((?:\\\\)*)\\(r\\n|n[A-Za-z]*)/g;
+const PATH_OR_URL_RE = /^(?:[A-Za-z]:[\\/]|https?:\/\/|\/)/;
+
+function isCalloutEscapeLine(line: string): boolean {
+	const match = CALLOUT_ESCAPE_LINE_RE.exec(line);
+	if (!match) return false;
+	const tail = match[1]!;
+	return tail === "r\\n" || !knownTexCommand(tail);
+}
+
+function decodeCalloutSegment(seg: string): string {
+	return seg.replace(ODD_NEWLINE_ESCAPE_RE, (whole: string, evenSlashes: string, tail: string, offset: number) => {
+		if (tail !== "r\\n" && knownTexCommand(tail)) return whole;
+		const word = seg.slice(0, offset).split(/\s/).at(-1) ?? "";
+		if (PATH_OR_URL_RE.test(word + whole)) return whole;
+		return evenSlashes + "\n" + (tail === "r\\n" ? "" : tail.slice(1));
+	});
+}
 
 /** Presentation-only normalization for blockquote callout lines where a model
  * emitted literal `\n` / `\r\n` escapes right after `[!IMPORTANT]` (etc.).
@@ -318,6 +335,13 @@ export function normalizeCalloutEscapes(markdown: string): string {
 	let changed = false;
 	const out: string[] = [];
 	for (const span of spans) {
+		if (span.kind === "math") {
+			out.push(span.raw);
+			if (span.raw.length > 0 && lineState === "start") {
+				lineState = "inactive";
+			}
+			continue;
+		}
 		if (span.kind !== "prose") {
 			out.push(span.raw);
 			if (span.raw.includes("\n")) {
@@ -333,10 +357,10 @@ export function normalizeCalloutEscapes(markdown: string): string {
 			const hasNewline = idx < lines.length - 1;
 			if (seg.length > 0) {
 				if (lineState === "start") {
-					lineState = CALLOUT_ESCAPE_LINE_RE.test(seg) ? "active" : "inactive";
+					lineState = isCalloutEscapeLine(seg) ? "active" : "inactive";
 				}
 				if (lineState === "active") {
-					const decoded = seg.replace(ODD_NEWLINE_ESCAPE_RE, "$1\n");
+					const decoded = decodeCalloutSegment(seg);
 					if (decoded !== seg) changed = true;
 					out.push(decoded);
 				} else {

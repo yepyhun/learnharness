@@ -127,6 +127,25 @@ describe("floating/docked raw side conversation", () => {
 		const retryingPartial = render({ ...state, messages: [state.messages[0]!, partialErr], answering: true, streamText: "" });
 		assert.match(retryingPartial.querySelector('[role="alert"]')!.textContent!, /Mid-stream error/);
 	});
+	it("suppresses superseded empty error-only assistant stubs appearing before a newer assistant message", () => {
+		const err1 = { id: "err-1", role: "assistant" as const, text: "", error: "First stale error", at: "" };
+		const err2 = { id: "err-2", role: "assistant" as const, text: "", error: "Second stale error", at: "" };
+		const success = { id: "ok-1", role: "assistant" as const, text: "Recovered answer.", at: "" };
+
+		// After a retry succeeds, the superseded empty error stub must not flash back above the answer.
+		const recovered = render({ ...state, messages: [state.messages[0]!, err1, success], answering: false });
+		assert.equal(recovered.querySelector('[role="alert"]'), null, "superseded empty error stub must be suppressed");
+		assert.equal(recovered.querySelectorAll('[data-testid="side-helper-message"]').length, 1);
+		assert.match(recovered.querySelector('[data-testid="side-helper-message"]')!.textContent!, /Recovered answer\./);
+
+		// Two consecutive failed retries: idle shows only the latest error, retrying shows neither.
+		const twiceFailedIdle = render({ ...state, messages: [state.messages[0]!, err1, err2], answering: false });
+		const alerts = [...twiceFailedIdle.querySelectorAll('[role="alert"]')].map((el) => el.textContent);
+		assert.deepEqual(alerts, ["Second stale error"]);
+
+		const twiceFailedRetrying = render({ ...state, messages: [state.messages[0]!, err1, err2], answering: true, streamText: "" });
+		assert.equal(twiceFailedRetrying.querySelector('[role="alert"]'), null, "all empty error stubs stay hidden while retrying");
+	});
 	it("renders inline math in Passage and CitationQuoteCard with KaTeX HTML-only output without mutating raw text or nesting interactive elements", () => {
 		const mathQuote = "Euler's identity $e^{i\\pi} + 1 = 0$, also $$a^2 + b^2$$, \\(\\alpha\\), and \\[\\beta\\]";
 		const html = renderToStaticMarkup(

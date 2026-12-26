@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { InlineMathText } from "./citation-chip";
 
 /**
  * The graph-context card (owner, 2026-10-04): the session's map pick —
@@ -43,15 +44,15 @@ export function GraphContextCard({ data }: { data: GraphContextData }) {
 				<div data-testid="graph-context-body" className="mt-1 space-y-1 rounded-lg border border-dashed border-border/70 px-4 py-3 text-xs">
 					{propositions.map((p) => (
 						<div key={p.id} data-testid={`graph-context-prop-${p.id}`} className="leading-relaxed">
-							<span className="font-medium text-foreground/80">{p.name}</span>
-							<span className="text-muted-foreground"> — {p.statement}</span>
+							<span className="font-medium text-foreground/80"><InlineMathText text={p.name} /></span>
+							<span className="text-muted-foreground"> — <InlineMathText text={p.statement} /></span>
 						</div>
 					))}
 					{chains.length > 0 && (
 						<div className="pt-1">
 							{chains.map((c, i) => (
 								<div key={i} className="font-mono text-[11px] text-muted-foreground">
-									{c}
+									<InlineMathText text={c} />
 								</div>
 							))}
 						</div>

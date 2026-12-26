@@ -1,6 +1,7 @@
 "use client";
 
 import { ToolContentResponse } from "@/components/ai-elements/message";
+import { InlineMathText } from "@/components/citation-chip";
 import { StatusBadge } from "@/components/ui/status-badge";
 import {
 	formatPracticeRung,
@@ -325,7 +326,7 @@ function MetadataPopover({
 									{targets.map((t, i) => (
 										<span key={t}>
 											{i > 0 && ", "}
-											{names?.[t] ?? t}
+											<InlineMathText text={names?.[t] ?? t} />
 										</span>
 									))}
 								</span>

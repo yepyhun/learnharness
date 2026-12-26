@@ -1,6 +1,7 @@
 import React, { act, type ReactNode } from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -275,4 +276,20 @@ it("ctx.ui colors the same source as native code fences in both themes without t
 		assert.equal(editor.firstChild, original);
 		assert.equal(editor.textContent, text);
 	} finally { await f.close(); }
+});
+
+it("HostMarkdown uses messageStreamdownPlugins (single math rehype pass) and globals.css contains inline KaTeX overflow in plugin widgets", () => {
+	const hostSrc = readFileSync(new URL("../components/host-markdown.tsx", import.meta.url), "utf8");
+	assert.ok(hostSrc.includes("messageStreamdownPlugins"), "HostMarkdown must use messageStreamdownPlugins so rehypeTranscriptMath runs once");
+	assert.ok(!hostSrc.includes("streamdownPlugins"), "HostMarkdown must not spread streamdownPlugins (which duplicates rehypeTranscriptMath)");
+
+	const html = renderToStaticMarkup(<HostMarkdown text={"Inline $e^{i\\pi}+1=0$ and display:\n\n$$\n\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}\n$$"} />);
+	const doc = parseHTML(`<html><body>${html}</body></html>`).document;
+	assert.equal(doc.querySelectorAll(".katex").length, 2);
+	assert.equal(doc.querySelectorAll(".katex-display").length, 1);
+	assert.equal(doc.querySelectorAll(".katex-error").length, 0);
+
+	const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+	assert.match(css, /\[data-plugin-ui-widget\] :is\(\[data-streamdown="inline-code"\], :not\(\.katex-display\) > \.katex, \.lh-nobreak\)/);
+	assert.match(css, /:is\(\.lh-transcript-column, \[data-testid="side-thread"\], \[data-plugin-ui-widget\]\) :is\(:not\(\.katex-display\) > \.katex:not\(\.lh-nobreak \*\), \.lh-nobreak:has\(\.katex\)\)/);
 });

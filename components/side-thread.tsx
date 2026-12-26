@@ -120,6 +120,7 @@ export function SideThreadBody({ state, chatId, decorationScope, draft, readDraf
 		if (await onAsk(sent) && (readDraft?.() ?? draftRef.current) === sent) changeDraft("");
 	};
 	const last = state.messages.at(-1);
+	const lastAssistantIndex = state.messages.findLastIndex((message) => message.role === "assistant");
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3" data-testid="side-thread" onKeyDown={(event) => {
 				if (!isInteractionScopeEligible(event.currentTarget, controller)) return;
@@ -138,7 +139,8 @@ export function SideThreadBody({ state, chatId, decorationScope, draft, readDraf
 				close={onClose} closeLabel="Close side conversation" />}
 			<div ref={scrollRef} data-side-scroll="" className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto font-prose">
 				{state.messages.map((message, index) => {
-					if (state.answering && index === state.messages.length - 1 && message.role === "assistant" && !message.text.trim() && Boolean(message.error)) {
+					const isEmptyErrorStub = message.role === "assistant" && !message.text.trim() && Boolean(message.error);
+					if (isEmptyErrorStub && ((state.answering && index === state.messages.length - 1) || index < lastAssistantIndex)) {
 						return null;
 					}
 					return (

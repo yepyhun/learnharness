@@ -287,3 +287,20 @@ test("normalizeCalloutEscapes never modifies code blocks, inline code, math, eve
 		assert.equal(normalizeCalloutEscapes(source), source, `must leave untouched: ${JSON.stringify(source)}`);
 	}
 });
+
+test("normalizeCalloutEscapes guards Windows paths, URLs, and known TeX commands, and keeps callout state across multi-line math spans", () => {
+	const guarded = String.raw`> [!IMPORTANT]\n> Check C:\notes\new.txt, https://example.com/\new, /tmp/\new, and bare \neq or \nabla\n> Next line`;
+	const expectedGuarded = "> [!IMPORTANT]\n" + String.raw`> Check C:\notes\new.txt, https://example.com/\new, /tmp/\new, and bare \neq or \nabla` + "\n> Next line";
+	assert.equal(normalizeCalloutEscapes(guarded), expectedGuarded);
+	assert.equal(normalizeCalloutEscapes(expectedGuarded), expectedGuarded);
+
+	// A known TeX command immediately after [!IMPORTANT] must not activate callout decoding.
+	const texRightAfter = String.raw`> [!IMPORTANT]\neq something\n> stays`;
+	assert.equal(normalizeCalloutEscapes(texRightAfter), texRightAfter);
+
+	// Physical newlines inside a math span must NOT reset an active callout line to inactive.
+	const multilineMath = "> [!IMPORTANT]\\n> Consider $$\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}$$\\n> And therefore $x > 0$.\nTrailing \\n stays.";
+	const expectedMultilineMath = "> [!IMPORTANT]\n> Consider $$\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}$$\n> And therefore $x > 0$.\nTrailing \\n stays.";
+	assert.equal(normalizeCalloutEscapes(multilineMath), expectedMultilineMath);
+	assert.equal(normalizeCalloutEscapes(expectedMultilineMath), expectedMultilineMath);
+});

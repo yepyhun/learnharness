@@ -344,8 +344,10 @@ describe("ChainTableBody — chain rows (chips + connectors)", () => {
 			"[--lh-prose-leading:1.625]", "text-muted-foreground", "[&_[data-streamdown=inline-code]]:[font-size:inherit]",
 			"[&_[data-streamdown=inline-code]]:[color:inherit]"]) assert.ok(prose.classList.contains(token));
 		const chip = document.querySelector('[data-testid="prop-chip-a"]')!;
-		assert.equal(chip.textContent, "**Name** $x$");
-		assert.equal(chip.children.length, 0, "proposition-name chips remain literal");
+		assert.equal(chip.querySelectorAll(".katex").length, 1, "proposition-name chips render inline math via KaTeX");
+		assert.equal(chip.querySelectorAll(".katex-error").length, 0);
+		assert.equal(chip.querySelector("strong"), null, "proposition-name chips keep non-math Markdown literal");
+		assert.ok(chip.textContent?.includes("**Name**") && !chip.textContent?.includes("$x$"));
 		assert.ok([...document.querySelectorAll("span")].some(span => span.textContent === sourceName && span.children.length === 0), "source names remain literal");
 		assert.deepEqual(nodes, before, "rendering never rewrites stored fields");
 	});

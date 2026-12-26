@@ -717,16 +717,19 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
  * when it fits a full line. When wider, wrap inside the same inline box
  * instead of scrolling. The first internal line shares the prose baseline.
  * The collapsed question preview remains a clipped, single-line teaser. */
+[data-plugin-ui-widget] :is([data-streamdown="inline-code"], :not(.katex-display) > .katex, .lh-nobreak),
 [data-session-surface] :is([data-streamdown="inline-code"], :not(.katex-display) > .katex, .lh-nobreak):not(:where([data-question-preview] *)) {
 	display: inline-block;
 	max-width: 100%;
 	vertical-align: baseline;
 	baseline-source: first;
 }
+[data-plugin-ui-widget] [data-streamdown="inline-code"],
 [data-session-surface] [data-streamdown="inline-code"]:not(:where([data-question-preview] *)) {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
+[data-plugin-ui-widget] :not(.katex-display) > .katex,
 [data-session-surface] :not(.katex-display) > .katex:not(:where([data-question-preview] *)) {
 	/* KaTeX's base spans stay unbreakable; only its own breaks between bases
 	 * (e.g. after + or =) are available. */
@@ -737,6 +740,7 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
  * In an overwide group, lay out the contents inline so the punctuation
  * participates in the same line breaking instead of following a full-width
  * inner box. Display formulas are never part of a group. */
+[data-plugin-ui-widget] .lh-nobreak :is([data-streamdown="inline-code"], .katex),
 [data-session-surface] .lh-nobreak :is([data-streamdown="inline-code"], .katex) {
 	display: inline;
 }
@@ -745,7 +749,7 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
  * with emphasis/link markup) scroll when it actually exceeds the line.
  * Padding protects overhanging glyphs at the scrollport; negative margins
  * keep the normal line spacing and let the padded box hug its content. */
-[data-session-surface] :is(
+:is([data-session-surface], [data-plugin-ui-widget]) :is(
 	:not(.katex-display) > .katex:not(.lh-nobreak *):has(> .katex-html > .katex-base:only-child),
 	.lh-nobreak:has(> .katex:only-child > .katex-html > .katex-base:only-child, > :only-child .katex > .katex-html > .katex-base:only-child)
 ):not(:where([data-question-preview] *)) {
@@ -766,7 +770,7 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
  * indivisible base (for example a wide brace) can still exceed the line.
  * Contain that overflow on the formula or its punctuation group, never
  * on the transcript that also holds the side-action rail. */
-:is(.lh-transcript-column, [data-testid="side-thread"]) :is(:not(.katex-display) > .katex:not(.lh-nobreak *), .lh-nobreak:has(.katex)):not(:where([data-question-preview] *)) {
+:is(.lh-transcript-column, [data-testid="side-thread"], [data-plugin-ui-widget]) :is(:not(.katex-display) > .katex:not(.lh-nobreak *), .lh-nobreak:has(.katex)):not(:where([data-question-preview] *)) {
 	overflow-x: auto;
 	overflow-y: hidden;
 	padding: 0.5em 0.2em;
@@ -787,6 +791,7 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
 	white-space: pre;
 }
 /* Tables keep their own sideways scroll when cells cannot fit the column. */
+[data-plugin-ui-widget] [data-testid="md-table"] > .overflow-x-auto,
 [data-session-surface] [data-testid="md-table"] > .overflow-x-auto {
 	overflow-y: hidden;
 }

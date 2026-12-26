@@ -77,6 +77,7 @@ import { HostCloseButton } from "./host-close-button";
 import { DeleteSourceDialog } from "@/components/delete-source-dialog";
 import { LatexGlyph } from "@/components/latex-glyph";
 import { ToolContentResponse } from "@/components/ai-elements/message";
+import { InlineMathText } from "@/components/citation-chip";
 import { TreeCell, TreeCheckbox, TreeDisclosure, TreeGuide, TreeHeader, TreeSelectionSpacer, TreeSeparator, treeBranchLayout, treeColumnLayout, treeRowLayout } from "./tree-presentation";
 
 /** The sortable columns (owner ruling: all three — consistency). */
@@ -518,7 +519,7 @@ export function ChainTableBody({
 																	data-testid={`prop-chip-${id}`}
 																	className="rounded border border-border/70 bg-muted/30 px-1.5 py-0.5"
 																>
-																	{nameOf(id)}
+																	<InlineMathText text={nameOf(id)} />
 																</span>
 															</span>
 														);

@@ -5,7 +5,7 @@ import katex from "katex";
 import "katex/contrib/mhchem";
 import { ArrowUpRight, Pencil, Quote } from "lucide-react";
 import { MenuShell } from "./menu-shell";
-import { citationLabel, type TutorCitation } from "@/src/core";
+import { type TutorCitation } from "@/src/core";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 
@@ -29,8 +29,13 @@ export interface CitationChipProps {
 	source?: ComposerCitationSource;
 }
 
-type InlineMathSpan = { kind: "text"; raw: string } | { kind: "math"; body: string; raw: string };
+type InlineMathSpan =
+	| { kind: "text"; raw: string }
+	| { kind: "math"; body: string; raw: string; display: boolean };
 const BLANK_LINE = /^\r?\n[ \t]*\r?\n/;
+const SINGLE_DOLLAR_SPACE = /[ \t\r\n]/;
+const ASCII_DIGIT = /[0-9]/;
+const CITATION_LABEL_MAX_MATH_SPAN = 512;
 function isEscaped(text: string, index: number): boolean {
 	let slashes = 0;
 	while (index > 0 && text[--index] === "\\") slashes++;
@@ -44,7 +49,7 @@ function charRun(text: string, index: number, char: string): number {
 
 /** Lightweight non-interactive inline math span reader for quoted passages.
  * Mirrors dollar ($...$ / $$...$$) and legacy (\(...\) / \[...\]) math
- * delimiters while keeping fenced/inline code spans literal. */
+ * delimiters while keeping fenced/inline code spans and currency literal. */
 function splitInlineMathSpans(text: string): InlineMathSpan[] {
 	const spans: InlineMathSpan[] = [];
 	let i = 0;
@@ -93,12 +98,13 @@ function splitInlineMathSpans(text: string): InlineMathSpan[] {
 		}
 		let open = "";
 		let close = "";
+		let display = false;
 		let at = -1;
 		let after = -1;
 		if (text[i] === "\\" && !isEscaped(text, i) && (text[i + 1] === "(" || text[i + 1] === "[")) {
 			open = text.slice(i, i + 2);
 			close = open === "\\(" ? "\\)" : "\\]";
-			const display = open === "\\[";
+			display = open === "\\[";
 			for (let j = i + 2; j < text.length - 1; j++) {
 				if (!display && BLANK_LINE.test(text.slice(j))) break;
 				if (text.startsWith(close, j) && !isEscaped(text, j)) { at = j; after = j + 2; break; }
@@ -106,26 +112,55 @@ function splitInlineMathSpans(text: string): InlineMathSpan[] {
 		} else if (text[i] === "$" && !isEscaped(text, i)) {
 			const size = charRun(text, i, "$");
 			open = "$".repeat(size);
-			const eol = text.indexOf("\n", i + size);
-			const before = text.slice(text.lastIndexOf("\n", i - 1) + 1, i);
-			const display = size >= 2 && /^[ \t]{0,3}$/.test(before) && !text.slice(i + size, eol < 0 ? text.length : eol).includes("$");
-			if (display) {
-				let pos = eol;
-				while (pos >= 0 && pos < text.length) {
-					pos++;
-					const next = text.indexOf("\n", pos);
-					const match = /^([ \t]{0,3})(\$+)[ \t]*\r?$/.exec(text.slice(pos, next < 0 ? text.length : next));
-					if (match && match[2]!.length >= size) { at = pos + match[1]!.length; close = match[2]!; after = at + close.length; break; }
-					pos = next;
-				}
-			} else {
+			if (size >= 2) {
+				display = true;
+				// Match closing `$$` whether on its own fence line or trailing a
+				// multi-line display body (e.g. `selection-text.ts` serializing
+				// `$$\begin{aligned}\n...\n\end{aligned}$$`).
 				for (let j = i + size; j < text.length;) {
-					if (BLANK_LINE.test(text.slice(j))) break;
 					if (text[j] === "$" && !isEscaped(text, j)) {
 						const n = charRun(text, j, "$");
-						if (n === size) { at = j; close = open; after = j + n; break; }
+						const closeLineStart = text.lastIndexOf("\n", j - 1) + 1;
+						const closeLineEnd = text.indexOf("\n", j + n);
+						const standaloneFence = n >= size
+							&& /^[ \t]{0,3}$/.test(text.slice(closeLineStart, j))
+							&& /^[ \t]*\r?$/.test(text.slice(j + n, closeLineEnd < 0 ? text.length : closeLineEnd));
+						if (n === size || standaloneFence) {
+							at = j;
+							close = "$".repeat(n);
+							after = j + n;
+							break;
+						}
 						j += n;
 					} else j++;
+				}
+			} else {
+				// Pandoc / remark-math currency rule for single `$`: opening `$`
+				// cannot be followed by whitespace; closing `$` cannot be preceded
+				// by whitespace or followed by an ASCII digit.
+				const nextChar = text[i + 1];
+				if (nextChar !== undefined && !SINGLE_DOLLAR_SPACE.test(nextChar)) {
+					for (let j = i + 1; j < text.length;) {
+						if (BLANK_LINE.test(text.slice(j))) break;
+						if (text[j] === "$" && !isEscaped(text, j)) {
+							const n = charRun(text, j, "$");
+							if (n === 1) {
+								const prevChar = text[j - 1];
+								const followingChar = text[j + 1];
+								if (prevChar !== undefined && !SINGLE_DOLLAR_SPACE.test(prevChar)
+									&& (followingChar === undefined || !ASCII_DIGIT.test(followingChar))) {
+									at = j;
+									close = "$";
+									after = j + 1;
+								}
+							}
+							// Unescaped `$` inside single-dollar math is invalid TeX;
+							// abort so literal currency (e.g. "$5 and $10, so $x=2$")
+							// cannot swallow a following real math span.
+							break;
+						}
+						j++;
+					}
 				}
 			}
 		}
@@ -133,7 +168,7 @@ function splitInlineMathSpans(text: string): InlineMathSpan[] {
 			const body = text.slice(i + open.length, at);
 			if (body.trim()) {
 				flushPlain(i);
-				spans.push({ kind: "math", body, raw: text.slice(i, after) });
+				spans.push({ kind: "math", body, raw: text.slice(i, after), display });
 				i = plain = after;
 				continue;
 			}
@@ -144,6 +179,63 @@ function splitInlineMathSpans(text: string): InlineMathSpan[] {
 	return spans;
 }
 
+const INLINE_KATEX_OPTIONS = { output: "html" as const, trust: false, strict: false };
+function renderInlineKatex(body: string, display: boolean): { html: string; displayMode: boolean } {
+	const trimmed = body.trim();
+	if (display) {
+		return {
+			html: katex.renderToString(trimmed, { ...INLINE_KATEX_OPTIONS, displayMode: true, throwOnError: false }),
+			displayMode: true,
+		};
+	}
+	try {
+		return {
+			html: katex.renderToString(trimmed, { ...INLINE_KATEX_OPTIONS, displayMode: false, throwOnError: true }),
+			displayMode: false,
+		};
+	} catch {
+		try {
+			return {
+				html: katex.renderToString(trimmed, { ...INLINE_KATEX_OPTIONS, displayMode: true, throwOnError: true }),
+				displayMode: true,
+			};
+		} catch {
+			return {
+				html: katex.renderToString(trimmed, { ...INLINE_KATEX_OPTIONS, displayMode: false, throwOnError: false }),
+				displayMode: false,
+			};
+		}
+	}
+}
+
+/** Truncate a citation chip label without slicing inside a math span,
+ * matching `citationLabel` for plain text. */
+export function mathSafeCitationLabel(citation: TutorCitation, maxLength = 64): string {
+	const preview = (citation.comment?.trim() || citation.text).replace(/\s+/g, " ").trim();
+	if (preview.length <= maxLength) return preview;
+	const spans = splitInlineMathSpans(preview);
+	if (!spans.some((span) => span.kind === "math")) return `${preview.slice(0, maxLength)}…`;
+	let out = "";
+	for (let index = 0; index < spans.length; index++) {
+		const span = spans[index]!;
+		const remaining = maxLength - out.length;
+		if (span.raw.length <= remaining) {
+			out += span.raw;
+			if (out.length === maxLength && index < spans.length - 1) return `${out}…`;
+			continue;
+		}
+		if (span.kind === "text") {
+			return `${out}${span.raw.slice(0, remaining)}…`;
+		}
+		if (out.length === 0 || span.raw.length <= CITATION_LABEL_MAX_MATH_SPAN) {
+			out += span.raw;
+			return index < spans.length - 1 ? `${out}…` : out;
+		}
+		return `${out.trimEnd()}…`;
+	}
+	return out;
+}
+
 /** Render inline math spans via KaTeX HTML-only output (no MathML duplication,
  * no interactive descendants, raw source string stays unmutated). */
 export function InlineMathText({ text }: { text: string }) {
@@ -151,21 +243,19 @@ export function InlineMathText({ text }: { text: string }) {
 	const spans = splitInlineMathSpans(text);
 	if (!spans.some((span) => span.kind === "math")) return text;
 	return <>
-		{spans.map((span, index) => span.kind === "text"
-			? <React.Fragment key={index}>{span.raw}</React.Fragment>
-			: <span
-				key={index}
-				className="not-italic"
-				dangerouslySetInnerHTML={{
-					__html: katex.renderToString(span.body.trim(), {
-						throwOnError: false,
-						displayMode: false,
-						output: "html",
-						trust: false,
-						strict: false,
-					}),
-				}}
-			/>)}
+		{spans.map((span, index) => {
+			if (span.kind === "text") return <React.Fragment key={index}>{span.raw}</React.Fragment>;
+			const { html, displayMode } = renderInlineKatex(span.body, span.display);
+			return (
+				<span
+					key={index}
+					className={displayMode
+						? "not-italic inline-block max-w-full align-middle [&>.katex-display]:my-0 [&>.katex-display]:inline-block [&>.katex-display]:max-w-full [&>.katex-display]:align-middle [&>.katex-display]:text-left"
+						: "not-italic"}
+					dangerouslySetInnerHTML={{ __html: html }}
+				/>
+			);
+		})}
 	</>;
 }
 
@@ -185,7 +275,7 @@ export function CitationQuoteCard({ citation, onOpenSource }: { citation: TutorC
 export function CitationChip({ citation, variant, contentEditable, source }: CitationChipProps) {
 	const actions = useContext(CitationActionsContext);
 	const controller = useOptionalInteractionLayers();
-	const label = citationLabel(citation);
+	const label = mathSafeCitationLabel(citation);
 	const [cardOpen, setCardOpen] = useState(false);
 	const labelRef = useRef<HTMLButtonElement>(null);
 	const cardRef = useRef<HTMLDivElement>(null);
@@ -218,7 +308,7 @@ export function CitationChip({ citation, variant, contentEditable, source }: Cit
 				onClick={(event) => { if (variant === "composer") openSource(event.currentTarget); else setCardOpen((open) => !open); }}
 			>
 				<Quote aria-hidden="true" className="size-3.5 shrink-0" />
-				<span className="min-w-0 truncate">{label}</span>
+				<span className="min-w-0 truncate"><InlineMathText text={label} /></span>
 			</button>
 			{variant === "composer" ? (
 				<button
