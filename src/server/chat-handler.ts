@@ -1124,19 +1124,22 @@ export async function handleChatInput(
 						isAborted,
 					});
 				}
-				// PARKED DISMISSAL (owner, 2026-10-04): a dismissal that arrived
-				// mid-turn was parked by the dismiss route (202); now that
-				// persistTurn has landed the turn's messages, apply it against
-				// real truth — BEFORE endTurn, so "turn-settled" guarantees a
-				// subsequent fetch reads the dismissal already in the record
-				// (the same ordering law as persistTurn itself).
-				const appliedDismissal = applyParkedDismissal(stores.chatStore, chatId, writeOptions);
 				// A warm ACP session is only a cache of the canonical transcript.
-				// Publish its verified identity after every durable settlement write
+				// Publish its verified identity against the turn's committed prefix
+				// BEFORE applyParkedDismissal appends any mid-turn dismissal result
+				// (which saveMessages preserves on top of the committed prefix),
 				// and before relinquishing turn ownership.
 				if (nativeAcp) {
 					settleNativeResume(stores.chatStore, chatId, { modelId: engine.model.id, thinkingLevel: engine.level ?? "off" }, isAborted, stamped);
 				}
+				// PARKED DISMISSAL (owner, 2026-10-04): a dismissal that arrived
+				// mid-turn was parked by the dismiss route (202); now that
+				// persistTurn (and any native resume settlement) has landed the
+				// turn's messages, apply it against real truth — BEFORE endTurn,
+				// so "turn-settled" guarantees a subsequent fetch reads the
+				// dismissal already in the record (the same ordering law as
+				// persistTurn itself).
+				const appliedDismissal = applyParkedDismissal(stores.chatStore, chatId, writeOptions);
 				// Any helper activity after the last model call stays pending;
 				// settlement never injects it behind the agent's context.
 				// LAST: a poller that sees not-in-flight must read an already-persisted

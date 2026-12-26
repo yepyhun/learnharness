@@ -21,6 +21,7 @@ mkdirSync(path);
 const log = join(scratch, "calls");
 const promptLog = join(scratch, "prompts");
 const retryFlag = join(scratch, "native-attempt-failed");
+const poseReleaseFlag = join(scratch, "pose-release");
 const script = join(scratch, "fixture.cjs");
 writeFileSync(log, "");
 writeFileSync(promptLog, "");
@@ -64,6 +65,11 @@ rl.on('line', async line => {
    }
    const response = await fetch(server.url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:server.headers[0].value},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'ask_user_question',arguments:{question:'What next?'}}})});
    const tool = (await response.json()).result;
+   if (prompt.includes('Hold after question pose')) {
+     while (!fs.existsSync(${JSON.stringify(poseReleaseFlag)})) {
+       await new Promise(resolve => setTimeout(resolve, 10));
+     }
+   }
    reply({stopReason:tool?.isError?'refusal':'cancelled',usage:{inputTokens:4,outputTokens:2,totalTokens:6}});
  } else if (method === 'session/close') reply({});
 });
@@ -89,6 +95,7 @@ const { closeLiveAcpSession } = await import("../src/agent/antigravity/acp-agent
 const { antigravityModels, setAntigravityModels } = await import("../src/agent/antigravity/catalog.ts");
 const { refreshAntigravityCatalog } = await import("../src/server/antigravity-config.ts");
 const { POST: postChat } = await import("../app/api/chat/route.ts");
+const { POST: postDismiss } = await import("../app/api/chats/[id]/dismiss/route.ts");
 const { POST: postSteer } = await import("../app/api/chats/[id]/steer/route.ts");
 const { GET: getChat } = await import("../app/api/chats/[id]/route.ts");
 const { GET: listChats } = await import("../app/api/chats/route.ts");
@@ -820,4 +827,97 @@ for (const dismissed of [false, true]) test(`practice continues fresh ${dismisse
    assert.deepEqual(saved.messages.slice(0, prior.length), prior);
    assert.equal(activeProblemOf(saved.messages)?.toolCallId, dismissed ? undefined : "practice-call");
  } finally { await closeLiveAcpSession(chat.id); }
+});
+
+test("native question pose with parked dismissal settles without error and triggers post-skip continuation", { timeout: 20_000 }, async () => {
+ const chat = newSession();
+ rmSync(poseReleaseFlag, { force: true });
+ let settledCount = 0;
+ let resolveContinuationSettled!: () => void;
+ const continuationSettled = new Promise<void>(resolve => { resolveContinuationSettled = resolve; });
+ const unsubscribe = subscribe(event => {
+   if (event.type === "turn-settled" && event.chatId === chat.id) {
+     settledCount++;
+     if (settledCount >= 2) resolveContinuationSettled();
+   }
+ });
+ try {
+   const accepted = await handleChatInput(chat.id, { type: "text", text: "Hold after question pose" });
+   assert.equal(accepted.status, 200, await accepted.text());
+   const handle = runningTurn(chat.id);
+   assert(handle, "first pose turn is running");
+   const reader = handle.subscribe().getReader();
+   const decoder = new TextDecoder();
+   let wire = "";
+   let toolCallId: string | undefined;
+   // Read until the ask_user_question tool call appears on the live SSE stream.
+   while (!toolCallId) {
+     const { done, value } = await reader.read();
+     if (done) break;
+     wire += decoder.decode(value, { stream: true });
+     const match = wire.match(/"toolCallId":"([^"]+)"[^}]*"toolName":"ask_user_question"|"toolName":"ask_user_question"[^}]*"toolCallId":"([^"]+)"/);
+     toolCallId = match?.[1] ?? match?.[2];
+   }
+   assert(toolCallId, `expected ask_user_question toolCallId on live stream, got: ${wire}`);
+
+   // Park dismissal while the pose turn is still running (before settlement).
+   const dismissRes = await postDismiss(new Request(`http://localhost/api/chats/${chat.id}/dismiss`, {
+     method: "POST",
+     body: JSON.stringify({
+       input: {
+         type: "dismiss",
+         toolCallId,
+         answer: { kind: "ask", questionText: "What next?", dontKnow: false, answers: [], text: "", dismissed: true, answeredAt: new Date().toISOString() },
+       },
+     }),
+   }), { params: Promise.resolve({ id: chat.id }) });
+   assert.equal(dismissRes.status, 202, await dismissRes.text());
+
+   // Queue a post-skip user steer while the dismissal is parked.
+   const steerRes = await postSteer(new Request(`http://localhost/api/chats/${chat.id}/steer`, {
+     method: "POST",
+     body: JSON.stringify({ input: { type: "steer", id: "post-skip-steer", text: continueText } }),
+   }), { params: Promise.resolve({ id: chat.id }) });
+   assert.equal(steerRes.status, 200, await steerRes.text());
+
+   const beforeReleaseCalls = readFileSync(log, "utf8").length;
+   // Release the fixture so the pose turn finishes and settles.
+   writeFileSync(poseReleaseFlag, "go");
+   for (;;) {
+     const { done, value } = await reader.read();
+     if (done) break;
+     wire += decoder.decode(value, { stream: true });
+   }
+   assert.doesNotMatch(wire, /native continuation is not synchronized|cannot be safely resumed/);
+
+   // Wait for the post-skip continuation turn triggered by onFinish to settle.
+   await continuationSettled;
+   const runningAfter = runningTurn(chat.id);
+   if (runningAfter) await new Response(runningAfter.subscribe()).text();
+
+   const saved = chatStore.getChat(chat.id)!;
+   assert.equal(turnFailure(chat.id), undefined, "no turn failure recorded");
+   assert.equal(
+     saved.messages.some(m => m.role === "assistant" && m.stopReason === "error"),
+     false,
+     "no bogus stopReason:error assistant message persisted",
+   );
+   assert.equal(danglingQuestionOf(saved.messages), null, "question was dismissed");
+   const dismissalResult = saved.messages.find(m => m.role === "toolResult" && m.toolCallId === toolCallId);
+   assert(dismissalResult, "parked dismissal toolResult was persisted");
+   assert(saved.messages.some(m => m.id === "post-skip-steer"), "post-skip user steer was delivered");
+   const last = saved.messages.at(-1);
+   assert(last?.role === "assistant" && last.stopReason === "stop", "post-skip continuation completed cleanly");
+   assert(last.content.some(b => b.type === "text" && b.text === "Continued native output"));
+   assert(saved.antigravityResume, "settled continuation published its native resume ref");
+   const methodsAfterRelease = readFileSync(log, "utf8").slice(beforeReleaseCalls).split("\n")
+     .filter(method => method === "session/new" || method === "session/resume" || method === "session/prompt");
+   assert.deepEqual(methodsAfterRelease, ["session/resume", "session/prompt"], "post-skip continuation reused the committed native resume ref");
+ } finally {
+   writeFileSync(poseReleaseFlag, "go");
+   unsubscribe();
+   rmSync(poseReleaseFlag, { force: true });
+   clearTurnFailure(chat.id);
+   await closeLiveAcpSession(chat.id);
+ }
 });
