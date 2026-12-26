@@ -19,11 +19,11 @@ import { markUnadmittedUsage } from "../subscription-request-cycle.ts";
 import { AcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts";
 import { getAntigravityBinary } from "./binary.ts";
 import { selectAcpHistoryHandoff, type AcpHistoryHandoffOptions } from "./handoff.ts";
-import { antigravityRuntimeAllowed } from "./catalog.ts";
+import { antigravityRuntimeAllowed, notifyAntigravityModelNotAdvertised } from "./catalog.ts";
 import { AntigravityError } from "./constants.ts";
 import { assertAntigravityRuntime } from "./installation.ts";
 import { ACP_MCP_SERVER_NAME, createDirectMcpServer, type DirectMcpServer } from "./mcp-server.ts";
-import { selectAntigravityModel } from "./model-selection.ts";
+import { acpModelOption, AntigravityModelNotAdvertisedError, selectAntigravityModel } from "./model-selection.ts";
 import { ANTIGRAVITY_MAX_PROMPT_BYTES } from "./prompt-budget.ts";
 import { createAcpScratchDirectory } from "./scratch-directory.ts";
 import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "./transcript.ts";
@@ -554,10 +554,10 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 			return task;
 		};
 		const promptUsages: AcpUsage[] = [];
-		const emit = async (event: AgentEvent) => {
+		const emit = async (event: AgentEvent, recordEnd = true) => {
 			switch (event.type) {
 				case "message_start": case "message_update": streamingMessage = event.message; break;
-				case "message_end": streamingMessage = undefined; state.messages.push(event.message); break;
+				case "message_end": streamingMessage = undefined; if (recordEnd) state.messages.push(event.message); break;
 				case "tool_execution_start": toolStarts++; pendingToolCalls.add(event.toolCallId); break;
 				case "tool_execution_end": pendingToolCalls.delete(event.toolCallId); break;
 				case "turn_end": if (event.message.role === "assistant" && event.message.stopReason === "error") errorMessage = event.message.errorMessage; break;
@@ -693,28 +693,31 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 							return;
 						}
 					}
-					let appended = 0;
-					for (const message of canonical) {
-						if (currentPhase() !== "steering" || appStopped || signal.aborted) break;
-						await append(message);
-						appended++;
-					}
-					if (currentPhase() !== "steering" || appStopped || signal.aborted) {
-						if (appended > 0) state.messages.splice(before, appended);
-						if (currentPhase() === "in_tool" || currentPhase() === "terminating" || signal.aborted || appStopped) release();
-						return;
-					}
+					// Point of no return: prepareRequest and acquire have completed while
+					// still in "steering". Validate and commit synchronously before
+					// yielding to async listeners so an overlapping onToolStart cannot
+					// splice/re-queue already-emitted steer messages and duplicate
+					// message_start/message_end events on the wire.
+					const hasPrompt = hasAcpPromptContent(blocks);
+					const promptBlocks = hasPrompt ? ensureNonEmptyAcpPrompt(blocks) : undefined;
 					if (prepared?.context) {
 						state.messages = prepared.context.messages;
 						if (prepared.context.tools) state.tools = prepared.context.tools;
+					} else {
+						state.messages.push(...canonical);
 					}
 					model = nextModel;
 					level = nextLevel;
 					committed = true;
 					promptAdmitted = false;
-					if (!hasAcpPromptContent(blocks)) return;
-					setPhase("prompting");
-					sendPrompt(blocks);
+					if (promptBlocks) {
+						setPhase("prompting");
+						sendPrompt(promptBlocks);
+					}
+					for (const message of canonical) {
+						await emit({ type: "message_start", message });
+						await emit({ type: "message_end", message }, false);
+					}
 				} catch (error) {
 					failed = true;
 					throw error;
@@ -956,7 +959,17 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					}
 					if (typeof created?.sessionId !== "string" || !created.sessionId) throw new Error("agy acp returned no session id");
 					if (chatId && (created.sessionId.length > 1024 || /[\u0000-\u001f\u007f]/.test(created.sessionId))) throw new Error("agy acp returned an invalid session id");
-					await selectAntigravityModel(client, created, model.id, level, { signal });
+					// ACP session/resume may omit configOptions/models; fall back to
+					// session/new instead of misreporting an unadvertised model.
+					if (target && !acpModelOption(created)) {
+						throw new NativeResumeUnavailable("Antigravity did not advertise model options on the restored session");
+					}
+					try {
+						await selectAntigravityModel(client, created, model.id, level, { signal });
+					} catch (error) {
+						if (!target && error instanceof AntigravityModelNotAdvertisedError) notifyAntigravityModelNotAdvertised();
+						throw error;
+					}
 					// A fresh native setup must complete authenticated discovery of
 					// this run's exact registry before any prompt can be admitted.
 					await mcp?.waitForToolList(signal);
