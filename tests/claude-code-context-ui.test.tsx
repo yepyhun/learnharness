@@ -56,7 +56,7 @@ test("Antigravity context labels the native CLI, not Claude Code", async () => {
 	globalThis.fetch = (async (url) => {
 		if (url === "/api/models") return Response.json(catalog);
 		if (url === "/api/settings") return Response.json({ settings: { models: {} } });
-		if (url === "/api/chats/agy-session") return Response.json({ settings: { model: { provider: model.provider, id: model.id } } });
+		if (url === "/api/chats/agy-session" || url === "/api/chats/agy-session/settings") return Response.json({ settings: { model: { provider: model.provider, id: model.id } } });
 		throw new Error(`unexpected request ${url}`);
 	}) as typeof fetch;
 	host = document.createElement("div"); document.body.append(host); root = createRoot(host);

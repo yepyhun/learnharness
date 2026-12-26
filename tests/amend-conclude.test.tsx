@@ -939,7 +939,7 @@ describe("Windows child-process spawn windowsHide pins", () => {
 
 		const headlessSrc = fs.readFileSync(new URL("../src/agent/subagents/headless.ts", import.meta.url), "utf8");
 		const browserSpawnBlock = headlessSrc.slice(
-			headlessSrc.indexOf("proc = spawn(binary, appArgs,"),
+			headlessSrc.indexOf("proc = spawn("),
 			headlessSrc.indexOf("browserServiceProc = proc;"),
 		);
 		assert.match(browserSpawnBlock, /windowsHide:\s*true/, "headless.ts browserServiceProc spawn must include windowsHide: true");

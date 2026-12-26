@@ -197,8 +197,11 @@ describe("Electron main packaged server port wiring", () => {
 				}
 				if (id === "node:http") {
 					return {
-						get(_url: string, cb: (res: { statusCode: number; resume: () => void }) => void) {
-							queueMicrotask(() => cb({ statusCode: 200, resume() {} }));
+						get(_url: string, optionsOrCb: unknown, maybeCb?: (res: { statusCode: number; resume: () => void }) => void) {
+							const cb = typeof optionsOrCb === "function"
+								? (optionsOrCb as (res: { statusCode: number; resume: () => void }) => void)
+								: maybeCb;
+							queueMicrotask(() => cb?.({ statusCode: 200, resume() {} }));
 							return new EventEmitter();
 						},
 					};

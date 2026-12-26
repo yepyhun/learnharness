@@ -13,16 +13,19 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
   let ownerRenders = 0, controller!: InteractionLayersController;
   // Count the actual component function without replacing its hooks or children.
   const TrackedChat = new Proxy(Chat, { apply(target, self, args) { ownerRenders++; return Reflect.apply(target, self, args); } });
-  const messages: LhMessage[] = [{
-    id: "question", role: "assistant", api: "openai-completions", provider: "fixture", model: "fixture", timestamp: 1,
+  const chatId = `one-${thinking ? "thinking" : "answer"}-${overflow ? "overflow" : "inline"}`;
+  const makeMessages = (toolCallId: string): LhMessage[] => [{
+    id: `question-${toolCallId}`, role: "assistant", api: "openai-completions", provider: "fixture", model: "fixture", timestamp: 1,
     stopReason: "toolUse", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    content: [{ type: "text", text: "Unchanged synthetic lesson." }, { type: "toolCall", id: "pending", name: thinking ? "quiz" : "explain", arguments: thinking
+    content: [{ type: "text", text: "Unchanged synthetic lesson." }, { type: "toolCall", id: toolCallId, name: thinking ? "quiz" : "explain", arguments: thinking
       ? { type: "predict", question: "Choose the result", options: [{ label: "One", value: "one" }, { label: "Two", value: "two" }], correctAnswer: "one", explanation: "Fixture" }
       : { question: "Explain the result", correctAnswer: "Fixture" } }],
   }];
-  function Session() {
+  const messages = makeMessages("pending");
+  const nextMessages = makeMessages("pending-reentry");
+  function Session({ sessionMessages = messages }: { sessionMessages?: LhMessage[] }) {
     controller = useInteractionLayers();
-    return <><KeyboardShortcuts /><TrackedChat chatId="one" title="Synthetic lesson" initialMessages={messages} /></>;
+    return <><KeyboardShortcuts /><TrackedChat chatId={chatId} title="Synthetic lesson" initialMessages={sessionMessages} /></>;
   }
   const savedObserver = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
   // Fixed geometry: draft edits must not simulate legitimate dock-height updates.
@@ -39,13 +42,13 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
       } });
       ctx.placeAction({ id: "draft", actionId: "draft", location: "top-bar", sessions: ["teaching"] });
     } }, <Session />, {
-      strictMode: true, pathname: "/chat/one", prepareDom(dom) {
+      strictMode: true, pathname: `/chat/${chatId}`, prepareDom(dom) {
         const prototype = dom.window.HTMLElement.prototype;
         const saved = [
           [dom.window, "location"], [dom.window, "localStorage"], [prototype, "getAnimations"], [prototype, "offsetWidth"],
         ].map(([object, key]) => ({ object: object as object, key: key as string, descriptor: Object.getOwnPropertyDescriptor(object, key as string) }));
         const values = new Map<string, string>();
-        Object.defineProperty(dom.window, "location", { configurable: true, value: new URL("http://fixture/chat/one") });
+        Object.defineProperty(dom.window, "location", { configurable: true, value: new URL(`http://fixture/chat/${chatId}`) });
         Object.defineProperty(dom.window, "localStorage", { configurable: true, value: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) } });
         Object.defineProperty(prototype, "getAnimations", { configurable: true, value: () => [] });
         Object.defineProperty(prototype, "offsetWidth", { configurable: true, get() { return this.clientWidth; } });
@@ -54,12 +57,12 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
         const url = String(input);
         if (url === "/api/models") return Response.json({ providers: [], models: [], slots: {} });
         if (url === "/api/settings") return Response.json({});
-        if (url === "/api/chats/one") return Response.json({ id: "one", messages });
-        if (url === "/api/chats/one/settings") return Response.json({ settings: null });
-        if (url === "/api/chats/one?view=coverage") return Response.json({ coverage: null });
-        if (url === "/api/chats/one?view=stats") return Response.json({ turns: [] });
-        if (url === "/api/chats/one/side-chats") return Response.json({ threads: [] });
-        if (url === "/api/jobs?chatId=one") return Response.json({ jobs: [], turnInFlight: false });
+        if (url === `/api/chats/${chatId}`) return Response.json({ id: chatId, messages });
+        if (url === `/api/chats/${chatId}/settings`) return Response.json({ settings: null });
+        if (url === `/api/chats/${chatId}?view=coverage`) return Response.json({ coverage: null });
+        if (url === `/api/chats/${chatId}?view=stats`) return Response.json({ turns: [] });
+        if (url === `/api/chats/${chatId}/side-chats`) return Response.json({ threads: [] });
+        if (url === `/api/jobs?chatId=${chatId}`) return Response.json({ jobs: [], turnInFlight: false });
         assert.fail(`Unexpected fixture request: ${url}`);
       },
     });
@@ -87,8 +90,8 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
     assert.deepEqual(captured, [{ placement: "top-bar", text: "latest draft" }, { placement: "keyboard", text: "shortcut draft" }]);
     await mounted.render(null);
     assert.equal(mounted.owner.manager.shortcutPageContext(), undefined, "departed Chat must release its shortcut reader");
-    await mounted.render(<Session />);
-    assert.equal(editor().textContent, "", "re-entry must not retain the departed form's draft");
+    await mounted.render(<Session sessionMessages={nextMessages} />);
+    assert.equal(editor().textContent, "", "re-entry into a new question must not retain the departed form's draft");
     const context = mounted.owner.manager.shortcutPageContext();
     assert.equal(context?.surface, "session");
     if (context?.surface === "session") { assert.equal(context.view.input.type, "answer"); if (context.view.input.type === "answer") assert.equal(thinking ? context.view.input.draft.thinking : context.view.input.draft.text, ""); }

@@ -96,6 +96,10 @@ async function serverLaunch(platform: string) {
 	const context = {
 		require: (id: string) => id === "electron" ? {
 			app: { setName() {}, requestSingleInstanceLock: () => false, quit() {}, getPath: () => "/fixture/user-data" },
+		} : id === "./appearance-chrome.cjs" ? {
+			...mainRequire(id),
+			resolveDesktopPaths: (env: unknown, userData: string, resourcesPath: string, baseDir: string) =>
+				mainRequire(id).resolveDesktopPaths(env, userData, resourcesPath, baseDir, () => false),
 		} : id === "node:child_process" ? {
 			spawn(binary: string, args: string[], options: typeof launch.options) {
 				launch = JSON.parse(JSON.stringify({ binary, args, options }));

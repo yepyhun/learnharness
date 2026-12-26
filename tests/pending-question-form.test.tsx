@@ -163,7 +163,7 @@ test("confidence is visible only for a concrete answer, including after returnin
 			input={pending.input as QuizToolInput} expanded onExpand={() => {}} onSubmit={() => {}} dictationClaim={false} />));
 		assert.equal(slider(), null);
 		await click('[role="radio"]');
-		assert.equal(slider()?.getAttribute("aria-label"), "How sure are you?");
+		assert.equal(slider()?.getAttribute("aria-label"), "Confidence — the probability your selected answer is correct");
 		await click('[data-kbdrow="2"]');
 		assert.equal(slider(), null);
 		await click('[role="radio"]');

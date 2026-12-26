@@ -269,11 +269,11 @@ describe("empty length-truncated foreground turns (issue #642)", () => {
 		assert.equal(new SessionModel({ chatId: chat.id, initialMessages: messages }).getState().error, null);
 	});
 
-	for (const stopReason of ["stop", "error", "aborted"] as const) {
+	for (const stopReason of ["error", "aborted"] as const) {
 		it(`leaves an empty ${stopReason} response unchanged`, async () => {
 			const final = fauxAssistantMessage([], {
 				stopReason,
-				...(stopReason !== "stop" ? { errorMessage: `Fixture ${stopReason}` } : {}),
+				errorMessage: `Fixture ${stopReason}`,
 			});
 			const { engine } = scripted([() => final]);
 			const chat = createConfiguredChat(`Test: empty ${stopReason} response`);
@@ -287,6 +287,22 @@ describe("empty length-truncated foreground turns (issue #642)", () => {
 			assert.equal(endsInFailedTurn(messages), stopReason === "error");
 		});
 	}
+
+	it("does not misclassify an empty stop response as an output-limit error (empty-response guard retries cleanly)", async () => {
+		const { engine } = scripted([
+			() => fauxAssistantMessage([], { stopReason: "stop" }),
+			() => fauxAssistantMessage("Recovered reply.", { stopReason: "stop" }),
+		]);
+		const chat = createConfiguredChat("Test: empty stop response");
+
+		assert.equal((await turn(engine, chat.id, { type: "text", text: "hi" })).status, 200);
+		const messages = chatStore.getChat(chat.id)!.messages;
+		const last = messages.at(-1);
+		assert.equal(last?.role, "assistant");
+		assert.equal(last.stopReason, "stop");
+		assert.equal(last.errorMessage, undefined);
+		assert.equal(endsInFailedTurn(messages), false);
+	});
 
 	it("protects prober and practice foreground agents identically", async () => {
 		const probeEngine = scripted([

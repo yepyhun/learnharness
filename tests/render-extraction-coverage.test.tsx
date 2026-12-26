@@ -486,7 +486,7 @@ describe("CoverageRing — the top bar's icon-only button", () => {
 				const url = String(input);
 				if (url === "/api/settings") return Response.json({ settings: null });
 				if (url === "/api/activity") return Response.json({ jobs: [], extractions: [] });
-				if (url === "/api/chats/chat_ring") return Response.json({ coverage: coverage() });
+				if (url === "/api/chats/chat_ring" || url === "/api/chats/chat_ring?view=coverage") return Response.json({ coverage: coverage() });
 				throw new Error(`Unexpected fetch: ${url}`);
 			},
 		};

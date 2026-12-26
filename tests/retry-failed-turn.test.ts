@@ -744,12 +744,17 @@ describe("automatic continuation after an unresponsive answer reaction", () => {
 		assert.equal(endsInFailedTurn(chatStore.getChat(chat.id)!.messages), false);
 	});
 
-	it("the Claude Code engine keeps the normal stop (it cannot receive the reminder)", async () => {
-		const { engine, histories } = scripted([pose(), () => fauxAssistantMessage("")], { provider: "claude-code" });
-		const chat = createConfiguredChat("Test: no recovery on Claude Code");
+	it("the Claude Code engine skips system-reminder turn recovery and relies on the user-nudge empty-response guard", async () => {
+		const { engine, histories } = scripted([
+			pose(),
+			() => fauxAssistantMessage(""),
+			() => fauxAssistantMessage("Recovered via user nudge."),
+		], { provider: "claude-code" });
+		const chat = createConfiguredChat("Test: no system reminder recovery on Claude Code");
 		await turn(engine, chat.id, { type: "text", text: "teach me" });
 		await turn(engine, chat.id, { type: "answer", toolCallId: "call-1", answer: gradedAnswer() });
-		assert.equal(histories.length, 2);
+		assert.equal(histories.length, 3);
+		assert.doesNotMatch(histories[2]!, /The learner has answered the question\. Your previous response was empty\./);
 		assert.equal(endsInFailedTurn(chatStore.getChat(chat.id)!.messages), false);
 	});
 
