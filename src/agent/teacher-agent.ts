@@ -672,7 +672,10 @@ function createTurnCompletionRecovery(
 				if (message.toolName === SEND_TO_USER_TOOL) {
 					const pending = pendingSendToUser.get(message.toolCallId);
 					pendingSendToUser.delete(message.toolCallId);
-					if (!message.isError && pending?.text) {
+					if (message.isError) {
+						awaitingSendToUserClose = false;
+						lastBatchOnlySendToUser = false;
+					} else if (pending?.text) {
 						delivered = true;
 						deliveredChunks.push(pending.text);
 						if (pending.final) cleanFinalSendToUserIds.add(message.toolCallId);
@@ -823,7 +826,12 @@ function createSendToUserCloseObserver() {
 			if (message.role === "toolResult") {
 				if (message.toolName === SEND_TO_USER_TOOL) {
 					const matched = pendingNonFinal.delete(message.toolCallId);
-					if (!message.isError && matched && lastBatchOnlySendToUser) awaitingClose = true;
+					if (message.isError) {
+						awaitingClose = false;
+						lastBatchOnlySendToUser = false;
+					} else if (matched && lastBatchOnlySendToUser) {
+						awaitingClose = true;
+					}
 				} else {
 					// A non-send_to_user tool returned new information (e.g. `read`)
 					// that the model still owes a visible response about.

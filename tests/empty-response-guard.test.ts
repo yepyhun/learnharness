@@ -864,3 +864,91 @@ test("TURN-5: documented empty close after non-final send_to_user bypasses empty
 		assert.equal(streamCalls, 2, "genuine empty stop without send_to_user still retries once");
 	}
 });
+
+test("R4: mixed success + error multi-send_to_user batch never arms empty close (both result orderings)", async () => {
+	const model: Model<Api> = { ...testModel, provider: "claude-code", id: "claude-sonnet-4-6" };
+	const priorMessages: LhMessage[] = [
+		{ id: "u0", role: "user", content: "Teach me derivatives", timestamp: 1 },
+		{
+			id: "a0",
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "Let's start with rates of change." }],
+			usage: makeUsage(),
+			stopReason: "stop",
+			timestamp: 2,
+		},
+	];
+
+	for (const order of ["ok-then-error", "error-then-ok"] as const) {
+		let streamCalls = 0;
+		const streamFn: StreamFunction = () => {
+			streamCalls++;
+			const stream = createAssistantMessageEventStream();
+			if (streamCalls === 1) {
+				const okCall = fauxToolCall("send_to_user", { message: "First part delivered." }, { id: `stu-ok-${order}` });
+				const badCall = fauxToolCall("send_to_user", { message: "   " }, { id: `stu-bad-${order}` });
+				const msg: AssistantMessage = {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: order === "ok-then-error" ? [okCall, badCall] : [badCall, okCall],
+					usage: makeUsage(),
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "toolUse", message: msg });
+					stream.end();
+				});
+			} else if (streamCalls === 2) {
+				// Empty thinking-only stop immediately after a mixed ok+error send_to_user batch.
+				const msg: AssistantMessage = {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: [{ type: "thinking", thinking: "Trying to end quietly despite the failed send_to_user." }],
+					usage: makeUsage(),
+					stopReason: "stop",
+					timestamp: Date.now(),
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "stop", message: msg });
+					stream.end();
+				});
+			} else {
+				const msg: AssistantMessage = {
+					...makeTextMsg(`Recovered after mixed batch (${order})`),
+					provider: model.provider,
+					model: model.id,
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "stop", message: msg });
+					stream.end();
+				});
+			}
+			return stream;
+		};
+
+		const agent = createTeacherAgent(undefined, {
+			engine: { model, level: "medium", streamFn },
+			messages: priorMessages,
+		});
+		await agent.prompt({ id: `u-${order}`, role: "user", content: "Continue please", timestamp: 3 } as unknown as string);
+		assert.equal(streamCalls, 3, `${order}: mixed ok+error send_to_user batch must clear awaitingClose and trigger empty-response retry`);
+		const lastAssistant = [...agent.state.messages].reverse().find((m) => m.role === "assistant") as AssistantMessage | undefined;
+		assert.ok(lastAssistant);
+		assert.equal(lastAssistant.stopReason, "stop");
+		assert.equal(
+			lastAssistant.content.find((b) => b.type === "text")?.text,
+			`Recovered after mixed batch (${order})`,
+		);
+	}
+});
