@@ -8,14 +8,11 @@ import {
 	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
-	type AssistantMessageEvent,
 	type Model,
 	type StreamFunction,
-	type ToolCall,
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
-import { claimUniqueToolCallId, remapAssistantToolCalls } from "../core/call-ids.ts";
 import type { SteerMessage } from "../core/contracts.ts";
 import { PATHS } from "../../config.ts";
 import { APP_IDENTITY, piEngineFor, type PiEngine } from "./models.ts";
@@ -179,12 +176,12 @@ export interface AgentBuildOptions {
 	promptSwitches?: Record<string, boolean>;
 	/** Optional explicit response language (absent/undefined = Auto). */
 	language?: string;
-	/** Tool-call ids already present in this chat's record: when supplied,
-	 *  colliding ids emitted by resetting-ID providers (e.g. DeepSeek `call_0`)
-	 *  are reminted at the stream boundary BEFORE pi-agent-core executes tools
-	 *  so tool.execute, jobStore dedup, wire events, and persistTurn all share
-	 *  one canonical ID. */
-	usedToolCallIds?: ReadonlySet<string>;
+	/** Resolve a raw provider tool-call id from the active assistant message to
+	 *  its canonical uniquified id (ToolCallIdUniquifier.resolve). Forwarded to
+	 *  builtin job dispatch so resetting-ID providers (e.g. DeepSeek `call_0`)
+	 *  never collide on `jobStore.findJobByToolCallId`, while preserving the
+	 *  wire-boundary uniquification law (and raw provider ids for plugin bridges). */
+	resolveToolCallId?: (rawToolCallId: string) => string;
 	/** Native conversation identity: the existing persisted chat id, reused
 	 * across reconstructed prober, teacher, and practice Agents.
 	 * Debug: when set AND LH_PROVIDER_EVENTS=1, raw provider stream events
@@ -943,103 +940,6 @@ function createThinkingOnlyTurnRecovery(shouldBypass?: () => boolean) {
 	};
 }
 
-/**
- * Pre-execution tool-call ID uniquification (TURN-3): wraps a provider's
- * streamFn so colliding tool-call IDs (e.g. DeepSeek resetting to `call_0` on
- * every response) are reminted ONCE before pi-agent-core ever dispatches
- * `tool.execute`, `beforeToolCall`, wire events, or `agent.state.messages`.
- * Each stream invocation opens a fresh per-response table over the shared
- * per-turn `seen` set, preserving the exact `${orig}~2`, `~3`, ... scheme.
- */
-export function uniquifyToolCallStream(
-	streamFn: StreamFunction,
-	usedToolCallIds: Iterable<string>,
-): StreamFunction {
-	const seen = new Set<string>(usedToolCallIds);
-	return (model, context, options) => {
-		const source = streamFn(model, context, options);
-		const output = createAssistantMessageEventStream();
-		const table = new Map<string, string>();
-		const remapMessage = (message: AssistantMessage): AssistantMessage =>
-			remapAssistantToolCalls(message, table, seen);
-		const remapToolCall = (toolCall: ToolCall): ToolCall => {
-			if (!toolCall.id) return toolCall;
-			let mapped = table.get(toolCall.id);
-			if (mapped === undefined) {
-				mapped = claimUniqueToolCallId(seen, toolCall.id);
-				table.set(toolCall.id, mapped);
-			}
-			return mapped === toolCall.id ? toolCall : { ...toolCall, id: mapped };
-		};
-		const remapEvent = (event: AssistantMessageEvent): AssistantMessageEvent => {
-			switch (event.type) {
-				case "done": {
-					const message = remapMessage(event.message);
-					return message === event.message ? event : { ...event, message };
-				}
-				case "error": {
-					const error = remapMessage(event.error);
-					return error === event.error ? event : { ...event, error };
-				}
-				case "toolcall_end": {
-					const partial = remapMessage(event.partial);
-					const toolCall = remapToolCall(event.toolCall);
-					return partial === event.partial && toolCall === event.toolCall
-						? event
-						: { ...event, partial, toolCall };
-				}
-				default: {
-					const partial = remapMessage(event.partial);
-					return partial === event.partial ? event : { ...event, partial };
-				}
-			}
-		};
-		void (async () => {
-			let terminal = false;
-			try {
-				for await (const event of source) {
-					if (event.type === "done" || event.type === "error") terminal = true;
-					output.push(remapEvent(event));
-				}
-				if (!terminal) {
-					const final = await source.result();
-					output.end(remapMessage(final));
-					return;
-				}
-			} catch (err) {
-				if (!terminal) {
-					const reason = options?.signal?.aborted ? "aborted" : "error";
-					output.push({
-						type: "error",
-						reason,
-						error: {
-							role: "assistant",
-							api: model.api,
-							provider: model.provider,
-							model: model.id,
-							content: [],
-							usage: {
-								input: 0,
-								output: 0,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 0,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-							stopReason: reason,
-							errorMessage: err instanceof Error ? err.message : String(err),
-							timestamp: Date.now(),
-						},
-					});
-				}
-			} finally {
-				output.end();
-			}
-		})();
-		return output;
-	};
-}
-
 /** Optional per-prober handoff deliverer bound when createProberAgent is
  *  constructed with ctx.deliver; chat-handler onFinish invokes it strictly
  *  AFTER persistTurn succeeds (falling back to deliverJobResult). */
@@ -1132,7 +1032,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		},
 		streamFn: guardEmptyLengthStream(
 			guardThinkingOnlyEmptyStream(
-				opts.usedToolCallIds ? uniquifyToolCallStream(engine.streamFn, opts.usedToolCallIds) : engine.streamFn,
+				engine.streamFn,
 				{
 					shouldBypass: () =>
 						Boolean(opts.requestCycle)
@@ -1269,7 +1169,10 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
  */
 export function createProberAgent(ctx: ProberToolContext, opts: AgentBuildOptions = {}) {
 	const gate = createProbeGate(ctx);
-	const agent = baseAgentOptions("prober", opts, Object.values(createProberTools(ctx, opts.toolToggles, gate)), undefined, undefined, undefined, gate);
+	const proberCtx = opts.resolveToolCallId && !ctx.resolveToolCallId
+		? { ...ctx, resolveToolCallId: opts.resolveToolCallId }
+		: ctx;
+	const agent = baseAgentOptions("prober", opts, Object.values(createProberTools(proberCtx, opts.toolToggles, gate)), undefined, undefined, undefined, gate);
 	if (ctx.deliver) probeHandoffDeliverers.set(agent, ctx.deliver);
 	return agent;
 }
@@ -1291,7 +1194,9 @@ export function createTeacherAgent(
 	// the turn (consulted by nodeIdProblem and PluginQuestionLedger); record.tree
 	// is committed atomically alongside record.messages inside persistTurn.
 	const planTree: PlanTreeCell | undefined = ctx ? (ctx.planTree ?? {}) : undefined;
-	const teacherCtx = ctx ? { ...ctx, planTree } : undefined;
+	const teacherCtx = ctx
+		? { ...ctx, planTree, resolveToolCallId: ctx.resolveToolCallId ?? opts.resolveToolCallId }
+		: undefined;
 	const tools = opts.tools ?? (teacherCtx ? createTeacherTools(teacherCtx, opts.toolToggles, opts.teachQuestionMode) : bareQuestionTools());
 	const fallbackTree = opts.planTree ?? teacherCtx?.chatStore.getChat(teacherCtx.chatId)?.tree;
 	return baseAgentOptions(
@@ -1351,7 +1256,10 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 	// Explicit test registries bypass all builtin construction and contributions.
 	if (opts.tools !== undefined) return baseAgentOptions("practice", opts, Object.values(opts.tools));
 	const gate = createPracticeGate(ctx);
-	return baseAgentOptions("practice", opts, Object.values(practiceTools(ctx, gate)), undefined, { gate, graphNodes: ctx.graphNodes });
+	const practiceCtx = ctx.jobs && opts.resolveToolCallId && !ctx.jobs.resolveToolCallId
+		? { ...ctx, jobs: { ...ctx.jobs, resolveToolCallId: opts.resolveToolCallId } }
+		: ctx;
+	return baseAgentOptions("practice", opts, Object.values(practiceTools(practiceCtx, gate)), undefined, { gate, graphNodes: ctx.graphNodes });
 }
 
 export type ProberAgent = ReturnType<typeof createProberAgent>;

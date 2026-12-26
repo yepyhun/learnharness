@@ -32,6 +32,10 @@ export interface JobToolContext {
 	 *  Research dispatch does not depend on it: web_fetch is keyless and
 	 *  web_search reports a missing provider as a recoverable tool result. */
 	searchAvailable?: () => boolean;
+	/** Resolve a raw provider toolCallId to the turn's canonical uniquified id
+	 *  (ToolCallIdUniquifier.resolve) so resetting-ID providers (e.g. DeepSeek
+	 *  `call_0`) create distinct jobs instead of colliding on findJobByToolCallId. */
+	resolveToolCallId?: (rawToolCallId: string) => string;
 }
 
 export const researchInputSchema = Type.Object({
@@ -96,6 +100,10 @@ export const pdfInputSchema = Type.Object({
 			"The reader sees NOTHING else of the lesson.",
 	}),
 });
+
+function canonicalJobToolCallId(ctx: JobToolContext, rawToolCallId: string): string {
+	return ctx.resolveToolCallId?.(rawToolCallId) ?? rawToolCallId;
+}
 
 /**
  * The per-call dispatch: create the job (idempotent by toolCallId), fire the
@@ -182,7 +190,7 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 			description: RESEARCH_DESCRIPTION,
 			parameters: researchInputSchema,
 			execute: serverExecute("research", researchInputSchema, (input, { toolCallId }) =>
-				dispatch(ctx, "research", toolCallId, RESEARCH_ACK, input),
+				dispatch(ctx, "research", canonicalJobToolCallId(ctx, toolCallId), RESEARCH_ACK, input),
 			),
 		},
 		demo: {
@@ -190,7 +198,9 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 			label: "demo",
 			description: DEMO_DESCRIPTION,
 			parameters: demoInputSchema,
-			execute: serverExecute("demo", demoInputSchema, (input, { toolCallId }) => dispatch(ctx, "demo", toolCallId, DEMO_ACK, input)),
+			execute: serverExecute("demo", demoInputSchema, (input, { toolCallId }) =>
+				dispatch(ctx, "demo", canonicalJobToolCallId(ctx, toolCallId), DEMO_ACK, input),
+			),
 		},
 		visual: {
 			name: "visual",
@@ -201,14 +211,15 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 			// created), so the teacher corrects it in the same turn. A blank
 			// image path means no image: models fill optional fields with "".
 			execute: serverExecute("visual", visualInputSchema, async ({ image, ...rest }, { toolCallId, signal }) => {
+				const canonicalId = canonicalJobToolCallId(ctx, toolCallId);
 				const input: VisualInput = image?.trim() ? { ...rest, image } : rest;
-				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId)) {
+				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, canonicalId)) {
 					if (input.image !== undefined && input.pdf !== undefined) throw new Error("Pass either image or pdf, not both.");
 					if (input.image !== undefined) await checkLearnerImage(input.image);
 					if (input.pdf !== undefined) await checkPdfPage(input.pdf.path, input.pdf.page, signal);
 				}
 				signal?.throwIfAborted();
-				return dispatch(ctx, "visual", toolCallId, VISUAL_ACK, input);
+				return dispatch(ctx, "visual", canonicalId, VISUAL_ACK, input);
 			}),
 		},
 		pdf: {
@@ -217,19 +228,20 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 			description: PDF_DESCRIPTION,
 			parameters: pdfInputSchema,
 			execute: serverExecute("pdf", pdfInputSchema, async (input, { toolCallId, signal }) => {
+				const canonicalId = canonicalJobToolCallId(ctx, toolCallId);
 				// Admission uses the current boundary; the queued reader checks
 				// again at job start. Preserve raw args/history and replay IDs.
 				// A missing file or a folder fails the CALL, like visual's PDF
 				// check, so the teacher corrects the path in the same turn. The
 				// path is trimmed as the job runner trims it.
-				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId)) {
+				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, canonicalId)) {
 					const trimmed = input.path.trim();
 					const isPluginAsset = isPluginAssetUri(trimmed);
 					const absolute = isPluginAsset ? resolvePluginSourcePdfPath(trimmed) : resolveSourcePath(trimmed);
 					await checkPdfPath(absolute, isPluginAsset ? trimmed : absolute);
 				}
 				signal?.throwIfAborted();
-				return dispatch(ctx, "pdf", toolCallId, PDF_ACK, input);
+				return dispatch(ctx, "pdf", canonicalId, PDF_ACK, input);
 			}),
 		},
 	};
