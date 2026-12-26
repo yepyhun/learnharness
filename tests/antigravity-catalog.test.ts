@@ -245,7 +245,7 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		const { settingsStore } = await import("../src/store/settings.ts");
 		const { antigravityRuntimeAllowed } = await import("../src/agent/antigravity/catalog.ts");
 		assert.equal(antigravityRuntimeAllowed(), false, "unconfigured runtime is denied by default");
-		const { refreshAntigravityCatalog, antigravityAvailable } = await import("../src/server/antigravity-config.ts");
+		const { refreshAntigravityCatalog, antigravityAvailable, antigravityConfigured } = await import("../src/server/antigravity-config.ts");
 		const { modelCatalogHttp, validateChatSettings, refreshConnectionCatalog } = await import("../src/server/model-catalog.ts");
 		const { antigravityInstallationResponse } = await import("../src/server/antigravity.ts");
 		const statusRequest = (headers: Record<string, string>) => new Request("http://localhost:3000/api/antigravity", { headers });
@@ -257,13 +257,18 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		await refreshConnectionCatalog("antigravity");
 		await assert.rejects(readFile(log), "missing opt-in prevents discovery and named admission");
 		assert.equal(antigravityAvailable(), false);
-		assert.equal((await (await GET()).json()).antigravityDiscoveryNeeded, undefined);
+		assert.equal(antigravityConfigured(), false);
+		const disabledCatalog = await (await GET()).json();
+		assert.equal(disabledCatalog.antigravityDiscoveryNeeded, undefined);
+		assert.equal(disabledCatalog.antigravityConfigured, undefined);
 		settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
+		assert.equal(antigravityConfigured(), true);
 		assert.equal((await antigravityInstallationResponse(statusRequest({ "x-learnharness-antigravity": "1", "sec-fetch-site": "cross-site" }))).status, 403);
 		assert.equal((await antigravityInstallationResponse(statusRequest({}))).status, 403);
 		await assert.rejects(readFile(log), "unauthorized status reads cannot launch the CLI");
 		const cold = await (await GET()).json();
 		assert.equal(cold.antigravityDiscoveryNeeded, true, "opted-in cold discovery hydrates independently");
+		assert.equal(cold.antigravityConfigured, true, "configured flag reports opt-in + installed binary before discovery");
 		assert.equal(picker().length, 0);
 		await assert.rejects(readFile(log), "shared picker GET must not launch AGY");
 		const [first, second] = await Promise.all([
@@ -279,6 +284,7 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		assert.equal(antigravityRuntimeAllowed(), true);
 		assert.equal(antigravityModels().length, 3);
 		assert.equal(modelCatalogHttp().antigravityDiscoveryNeeded, undefined);
+		assert.equal(modelCatalogHttp().antigravityConfigured, true);
 		assert.deepEqual(modelCatalogHttp().providers.find(provider => provider.id === "antigravity"), { id: "antigravity", envVar: "", keyPresent: true });
 		assert.equal(piModels().getProvider("antigravity"), undefined, "metadata must not register a raw Pi provider");
 		assert.deepEqual(antigravityModels().map(({ id }) => id).sort(), ["account-only-next", "fixed-model", "gemini-4-neon"]);
@@ -302,8 +308,13 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		assert(!failed.catalogError!.includes("SECRET"));
 		assert.equal(antigravityModels().length, 0);
 		assert.equal(antigravityAvailable(), false);
+		assert.equal(antigravityConfigured(), true, "failed discovery must not clear durable configuration");
 		assert.equal(picker().length, 0);
-		assert.equal(modelCatalogHttp().antigravityDiscoveryNeeded, undefined, "failed probe must not trigger automatic loops");
+		const failedHttp = modelCatalogHttp();
+		assert.equal(failedHttp.antigravityDiscoveryNeeded, undefined, "failed probe must not trigger automatic loops");
+		assert.equal(failedHttp.antigravityConfigured, true, "HTTP catalog keeps antigravityConfigured across failed discovery");
+		assert.equal(failedHttp.providers.find(provider => provider.id === "antigravity")?.keyPresent, false, "runtime admission stays strict");
+		assert.match(failedHttp.providers.find(provider => provider.id === "antigravity")?.catalogError ?? "", /Check that the installed CLI is signed in/);
 		assert.equal(validateChatSettings({ model: { provider: "antigravity", id: "account-only-next" } }).ok, false);
 		delete process.env.TEST_AGY_FAIL;
 		process.env.TEST_AGY_VERSION = "1.5.27";
@@ -332,12 +343,19 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		assert.equal(antigravityAvailable(), true);
 		settingsStore.writeSettings({ version: 1, antigravity: { enabled: false } });
 		assert.equal(antigravityAvailable(), false);
+		assert.equal(antigravityConfigured(), false);
+		assert.equal(modelCatalogHttp().antigravityConfigured, undefined);
 		assert.equal(antigravityRuntimeAllowed(), false, "cached metadata cannot re-enable a revoked opt-in");
 		assert.equal((await antigravityInstallationResponse(statusRequest({ "x-learnharness-antigravity": "1" }))).status, 403);
 		assert.equal(picker().length, 0);
 		await refreshConnectionCatalog("antigravity");
 		assert.equal(antigravityModels().length, 0);
 		assert.equal((await readFile(log, "utf8")).match(/--version/g)?.length, 7);
+		// Missing binary while enabled also clears antigravityConfigured.
+		settingsStore.writeSettings({ version: 1, antigravity: { enabled: true } });
+		process.env.LH_AGY_BINARY = join(dir, "missing-agy");
+		assert.equal(antigravityConfigured(), false);
+		assert.equal(modelCatalogHttp().antigravityConfigured, undefined);
 	} finally {
 		for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key];
 		Object.assign(process.env, old);

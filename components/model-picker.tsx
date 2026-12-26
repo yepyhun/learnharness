@@ -12,7 +12,7 @@ import { isInputShortcutScopeEligible } from "@/components/plugin-input-focus";
 import { ModelPickerPill } from "@/components/model-picker-pill";
 import { Hint } from "@/components/ui/hint";
 import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
-import { useModelCatalog } from "@/components/model-catalog";
+import { emptyModelCatalogFooter, useModelCatalog } from "@/components/model-catalog";
 export { useModelCatalog } from "@/components/model-catalog";
 import { defaultOrderLevel, populateLevel, THINKING_LABEL } from "@/components/thinking-default";
 
@@ -367,11 +367,7 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 						effectiveId={effectiveId}
 						effectiveProvider={effectiveProvider}
 						onPick={pickModel}
-						footer={
-							catalog && catalog.models.length === 0
-								? "No models — add a provider key in Providers"
-								: undefined
-						}
+						footer={emptyModelCatalogFooter(catalog)}
 					/>
 				</MenuShell>
 			)}

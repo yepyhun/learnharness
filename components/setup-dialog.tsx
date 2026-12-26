@@ -45,7 +45,7 @@ import { prettyModel } from "@/components/usage-format";
 import { ModelMenuList } from "@/components/settings/model-menu";
 import { MenuShell } from "@/components/menu-shell";
 import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
-import { MODEL_CATALOG_LOAD_ERROR, useModelCatalog } from "@/components/model-catalog";
+import { emptyModelCatalogFooter, MODEL_CATALOG_LOAD_ERROR, useModelCatalog } from "@/components/model-catalog";
 import { savedSlotsConfigured } from "@/components/setup-cta";
 import { Hint } from "@/components/ui/hint";
 import { type ProviderKeyInfo, CUSTOM_PROVIDER_INFO, CustomEndpointSetup } from "@/components/settings/keys-section";
@@ -79,9 +79,10 @@ interface ModelsBody {
  *  (owner's dependency ordering). Exported for tests. */
 export function setupStage(
 	providers: { id: string; keyPresent: boolean }[] | null,
+	antigravityConfigured = false,
 ): "loading" | "keys" | "pickers" {
 	if (providers === null) return "loading";
-	return providers.some((p) => p.keyPresent) ? "pickers" : "keys";
+	return antigravityConfigured || providers.some((p) => p.keyPresent) ? "pickers" : "keys";
 }
 
 type ModelSelection = Pick<ModelCatalogEntry, "provider" | "id">;
@@ -259,7 +260,7 @@ export function SetupDialog(props: SetupDialogProps) {
 
 function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 	const controller = useInteractionLayers();
-	const { catalog, failed, refresh } = useModelCatalog();
+	const { catalog, failed, retry } = useModelCatalog();
 	const catalogFailure = failed
 		? MODEL_CATALOG_LOAD_ERROR
 		: catalog?.providers.find((provider) => provider.catalogError)?.catalogError;
@@ -326,7 +327,12 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 		});
 	}, [catalog]);
 
-	const stage = setupStage(catalog?.antigravityDiscoveryNeeded && !catalog.providers.some((provider) => provider.keyPresent) ? null : catalog?.providers ?? null);
+	const stage = setupStage(
+		catalog?.antigravityDiscoveryNeeded && !catalog.providers.some((provider) => provider.keyPresent)
+			? null
+			: catalog?.providers ?? null,
+		!!catalog?.antigravityConfigured,
+	);
 	const closeAfterConnection = stage === "pickers" && providerStageSeen.current && savedSlotsConfigured(catalog?.slots);
 	useEffect(() => {
 		if (stage === "keys") providerStageSeen.current = true;
@@ -456,7 +462,7 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 
 				{catalogFailure && (
 					<p role="alert" data-testid="setup-catalog-error" className="px-6 py-3 text-sm text-foreground">
-						{catalogFailure} <button type="button" data-testid="setup-retry" className="underline" onClick={refresh}>Retry</button>
+						{catalogFailure} <button type="button" data-testid="setup-retry" className="underline" onClick={retry}>Retry</button>
 					</p>
 				)}
 				{stage === "loading" ? (
@@ -546,7 +552,15 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 															}));
 															setOpenMenu(null);
 														}}
-														footer={slotCatalog && slotCatalog.length === 0 && slot === "vision" ? "No image-capable models. Add a provider key with access to a vision model." : undefined}
+														footer={
+															slotCatalog && slotCatalog.length === 0
+																? (catalog && catalog.models.length === 0
+																	? emptyModelCatalogFooter(catalog)
+																	: slot === "vision"
+																		? "No image-capable models. Add a provider key with access to a vision model."
+																		: undefined)
+																: undefined
+														}
 													/>
 												</MenuShell>
 											)}

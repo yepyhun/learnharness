@@ -10,6 +10,12 @@ export function antigravityEnabled(): boolean {
 	return settingsStore.readSettings()?.antigravity?.enabled === true;
 }
 
+/** Installation/opt-in configuration only, never authenticated readiness or
+ *  discovered model availability. Mirrors claudeCodeAvailable(). */
+export function antigravityConfigured(): boolean {
+	return antigravityEnabled() && getAntigravityBinary() !== null;
+}
+
 interface CatalogCache {
 	binary: string | null;
 	status?: AntigravityStatus;

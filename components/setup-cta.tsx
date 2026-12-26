@@ -43,6 +43,23 @@ export function savedSlotsConfigured(slots: ModelCatalogResponse["slots"] | unde
 	return MODEL_SLOTS.every((slot) => !!slots?.[slot]?.model);
 }
 
+/** Durable provider presence for UI gates: any keyed/connected provider,
+ *  or Antigravity opted-in with an installed binary (even when ephemeral CLI
+ *  model discovery is pending or failed). */
+export function hasCatalogProvider(catalog: ModelCatalogHttpResponse): boolean {
+	return !!catalog.antigravityConfigured
+		|| !!catalog.antigravityDiscoveryNeeded
+		|| catalog.providers.some((p) => p.keyPresent);
+}
+
+/** Antigravity is opted-in/installed (or pending discovery) without a hydrated
+ *  model list yet, so its per-model catalog metadata is unknown. */
+function antigravityMetadataPending(catalog: ModelCatalogHttpResponse): boolean {
+	return !!catalog.antigravityDiscoveryNeeded
+		|| (!!catalog.antigravityConfigured
+			&& !catalog.providers.some((p) => p.id === ANTIGRAVITY_PROVIDER && p.keyPresent));
+}
+
 /** Keep the last known completeness during connection invalidation, but
  * follow ordinary slot repairs as soon as their shared snapshot arrives. */
 export function useModelSetup(initialConfigured: boolean) {
@@ -50,14 +67,14 @@ export function useModelSetup(initialConfigured: boolean) {
 	const [lastConfigured, setLastConfigured] = useState(initialConfigured);
 	const configured = catalog ? savedSlotsConfigured(catalog.slots) : lastConfigured;
 	useEffect(() => { if (catalog) setLastConfigured(savedSlotsConfigured(catalog.slots)); }, [catalog]);
-	return { catalog, configured, zeroKeys: catalog ? !catalog.antigravityDiscoveryNeeded && !catalog.providers.some((p) => p.keyPresent) : false };
+	return { catalog, configured, zeroKeys: catalog ? !hasCatalogProvider(catalog) : false };
 }
 
 /** A known unavailable route needs an explicit replacement, never an
  * automatic provider/model substitution. Unknown metadata defers to the
  * server's admission gate instead of declaring a route disconnected. */
 export function selectedModelUnavailable(catalog: ModelCatalogHttpResponse | undefined, selected: string | undefined): boolean {
-	if (catalog?.antigravityDiscoveryNeeded && selected?.startsWith(`${ANTIGRAVITY_PROVIDER}:`)) return false;
+	if (catalog && antigravityMetadataPending(catalog) && selected?.startsWith(`${ANTIGRAVITY_PROVIDER}:`)) return false;
 	return !!catalog && !!selected && !catalog.models.some((m) => `${m.provider}:${m.id}` === selected);
 }
 
@@ -73,7 +90,7 @@ export function openModelPicker(): void {
  *  leans on). Re-reads on the keys signal. */
 export function useZeroKeys(): boolean {
 	const { catalog } = useModelCatalog();
-	return catalog ? !catalog.antigravityDiscoveryNeeded && !catalog.providers.some((provider) => provider.keyPresent) : false;
+	return catalog ? !hasCatalogProvider(catalog) : false;
 }
 
 /** The pill itself — the models CTA's chrome and placement, the keys
@@ -102,7 +119,8 @@ export function ZeroKeysPill({ onOpen, inline = false }: { onOpen: () => void; i
  *  belt). Exported for pins. */
 export function strongKeyless(catalog: ModelCatalogHttpResponse | undefined): boolean {
 	const strong = catalog?.slots.strong;
-	if (!strong || (catalog?.antigravityDiscoveryNeeded && strong.model.provider === ANTIGRAVITY_PROVIDER)) return false;
+	if (!strong) return false;
+	if (strong.model.provider === ANTIGRAVITY_PROVIDER && (catalog.antigravityDiscoveryNeeded || catalog.antigravityConfigured)) return false;
 	return !catalog.providers.some((p) => p.id === strong.model.provider && p.keyPresent);
 }
 

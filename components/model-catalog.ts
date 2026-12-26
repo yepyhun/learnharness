@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ANTIGRAVITY_MINIMUM_VERSION, parseAntigravityVersion, type AntigravityStatus, type ModelCatalogHttpRefreshResponse, type ModelCatalogHttpResponse, type ModelCatalogRefreshOutcome } from "@/src/core";
+import { ANTIGRAVITY_MINIMUM_VERSION, ANTIGRAVITY_PROVIDER, parseAntigravityVersion, type AntigravityStatus, type ModelCatalogHttpRefreshResponse, type ModelCatalogHttpResponse, type ModelCatalogRefreshOutcome } from "@/src/core";
 import { onSettingsSaved } from "@/components/settings-signal";
 
 export const MODEL_CATALOG_LOAD_ERROR = "Model catalog could not be loaded. Check the connection and retry.";
@@ -42,7 +42,8 @@ export function checkAntigravityStatus(force = true): Promise<AntigravityStatus>
 
 function acceptCatalog(catalog: ModelCatalogHttpResponse, discoverAntigravity = true): void {
 	// A completed check which could not hydrate (e.g. a changed installation)
-	// is no longer pending in this window. Do not repeat the probe from its GET.
+	// is no longer pending in this window. Do not repeat the probe from its GET,
+	// while keeping antigravityConfigured intact so UI provider gates stay truthful.
 	catalogCache = !discoverAntigravity && catalog.antigravityDiscoveryNeeded
 		? { ...catalog, antigravityDiscoveryNeeded: undefined } : catalog;
 	catalogError = false;
@@ -96,7 +97,36 @@ export async function refreshRemoteModelCatalog() {
 	return outcome;
 }
 
-export function useModelCatalog(): { catalog: ModelCatalogHttpResponse | undefined; failed: boolean; refresh: () => void } {
+/** Explicit recovery path (e.g. SetupDialog Retry): when Antigravity is
+ *  configured but unhydrated (pending or failed discovery), re-probe via
+ *  /api/antigravity instead of only calling GET /api/models which skips it. */
+export function retryCatalog(): void {
+	const shouldProbeAntigravity = !catalogError && !!catalogCache && (
+		catalogCache.antigravityDiscoveryNeeded === true
+		|| (catalogCache.antigravityConfigured === true
+			&& !catalogCache.providers.some((p) => p.id === ANTIGRAVITY_PROVIDER && p.keyPresent))
+	);
+	if (shouldProbeAntigravity) {
+		void checkAntigravityStatus(true).catch(() => {});
+		return;
+	}
+	fetchCatalog(true);
+}
+
+/** Context-accurate empty-catalog footer for model pickers. Avoids claiming
+ *  "add a provider key" when Antigravity is configured but unhydrated/errored. */
+export function emptyModelCatalogFooter(catalog: ModelCatalogHttpResponse | undefined): string | undefined {
+	if (!catalog || catalog.models.length > 0) return undefined;
+	if (catalog.antigravityConfigured) {
+		const antigravityError = catalog.providers.find((p) => p.id === ANTIGRAVITY_PROVIDER)?.catalogError;
+		if (antigravityError) return antigravityError;
+		if (catalog.antigravityDiscoveryNeeded) return "Discovering Antigravity models…";
+		return "Antigravity models unavailable — refresh or check Antigravity in Providers.";
+	}
+	return "No models — add a provider key in Providers";
+}
+
+export function useModelCatalog(): { catalog: ModelCatalogHttpResponse | undefined; failed: boolean; refresh: () => void; retry: () => void } {
 	const [snapshot, setSnapshot] = useState(() => ({ catalog: catalogCache, failed: catalogError }));
 	useEffect(() => {
 		const first = catalogReaders.size === 0;
@@ -115,5 +145,6 @@ export function useModelCatalog(): { catalog: ModelCatalogHttpResponse | undefin
 		return () => { catalogReaders.delete(read); if (!catalogReaders.size) { stopCatalogSignals?.(); stopCatalogSignals = undefined; } };
 	}, []);
 	const refresh = useCallback(() => fetchCatalog(true), []);
-	return { ...snapshot, refresh };
+	const retry = useCallback(() => retryCatalog(), []);
+	return { ...snapshot, refresh, retry };
 }

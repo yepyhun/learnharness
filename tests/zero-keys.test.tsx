@@ -10,9 +10,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { hasProviderKey, strongKeyless, ZeroKeysPill } from "../components/setup-cta.tsx";
-import type { ModelCatalogResponse } from "../src/core/index.ts";
-import { SetupKeysBody } from "../components/setup-dialog.tsx";
+import { hasCatalogProvider, hasProviderKey, selectedModelUnavailable, strongKeyless, ZeroKeysPill } from "../components/setup-cta.tsx";
+import type { ModelCatalogHttpResponse } from "../src/core/index.ts";
+import { SetupKeysBody, setupStage } from "../components/setup-dialog.tsx";
 import { DICTATION_KEYLESS, DEEPGRAM_KEY_ID } from "../components/dictation.tsx";
 import type { AuthKeyStatus } from "../src/core/auth-keys.ts";
 import type { ProviderKeyInfo } from "../components/settings/keys-section.tsx";
@@ -122,7 +122,7 @@ describe("the dictation keyless seam (owner dictation trio)", () => {
 });
 /** A minimal catalog double — only the two halves the strong-keyless guard
  *  reads: the strong pin and the present-key providers list. */
-const catalog = (strongProvider: string | null, ...keyedProviders: string[]): ModelCatalogResponse => ({
+const catalog = (strongProvider: string | null, ...keyedProviders: string[]): ModelCatalogHttpResponse => ({
 	models: [],
 	defaults: null,
 	rolePins: {
@@ -162,5 +162,46 @@ describe("strongKeyless — the pre-send guard's truth (owner interlude, no-orph
 	it("no strong pin (the models guard owns that case) or catalog not loaded: false — the server gate remains the belt", () => {
 		assert.equal(strongKeyless(catalog(null, "openrouter")), false);
 		assert.equal(strongKeyless(undefined), false);
+	});
+});
+
+describe("Antigravity configured provider gates — failed discovery never claims zero keys", () => {
+	const failedAntigravity: ModelCatalogHttpResponse = {
+		...catalog("antigravity"),
+		antigravityConfigured: true,
+		providers: [{ id: "antigravity", envVar: "", keyPresent: false, catalogError: "Could not discover Antigravity models." }],
+	};
+
+	it("configured Antigravity with failed discovery keeps provider presence and avoids keyless/unavailable deadlocks", () => {
+		assert.equal(hasCatalogProvider(failedAntigravity), true);
+		assert.equal(strongKeyless(failedAntigravity), false);
+		assert.equal(selectedModelUnavailable(failedAntigravity, "antigravity:gemini-4-neon"), false);
+		assert.equal(selectedModelUnavailable(failedAntigravity, "openrouter:missing"), true);
+		assert.equal(setupStage(failedAntigravity.providers, true), "pickers");
+	});
+
+	it("hydrated Antigravity still flags a retired model as unavailable", () => {
+		const hydrated: ModelCatalogHttpResponse = {
+			...failedAntigravity,
+			models: [{
+				id: "gemini-4-neon", name: "Gemini Neon", provider: "antigravity",
+				reasoning: true, input: ["text"], supportedLevels: ["low", "high"],
+				cost: null, contextWindow: null, maxTokens: null,
+			}],
+			providers: [{ id: "antigravity", envVar: "", keyPresent: true }],
+		};
+		assert.equal(selectedModelUnavailable(hydrated, "antigravity:gemini-4-neon"), false);
+		assert.equal(selectedModelUnavailable(hydrated, "antigravity:retired-model"), true);
+	});
+
+	it("disabled or missing-binary Antigravity restores zero-keys and keyless guards", () => {
+		const unconfigured: ModelCatalogHttpResponse = {
+			...catalog("antigravity"),
+			providers: [{ id: "antigravity", envVar: "", keyPresent: false }],
+		};
+		assert.equal(hasCatalogProvider(unconfigured), false);
+		assert.equal(strongKeyless(unconfigured), true);
+		assert.equal(selectedModelUnavailable(unconfigured, "antigravity:gemini-4-neon"), true);
+		assert.equal(setupStage(unconfigured.providers, false), "keys");
 	});
 });

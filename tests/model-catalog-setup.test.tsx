@@ -11,7 +11,7 @@ import { AgentSection } from "../components/settings/agent-section.tsx";
 import { providerKeyLabel, classifyKeys } from "../components/settings/keys-section.tsx";
 import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } from "../components/model-catalog.ts";
 import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker } from "../components/setup-cta.tsx";
+import { useModelSetup, useZeroKeys, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker, ZeroKeysPill } from "../components/setup-cta.tsx";
 import { StatsBar } from "../components/stats-bar.tsx";
 import type { ModelCatalogEntry, ModelCatalogHttpResponse, ModelsSettings } from "../src/core/index.ts";
 
@@ -504,4 +504,129 @@ test("a context setting refreshes the shared catalog and an older response canno
 	await answer(2, current);
 	await answer(1, stale);
 	assert.equal(snapshot.catalog?.models[0]?.contextWindow, 800_000);
+});
+
+test("configured Antigravity with failed discovery never shows ZeroKeysPill, stays out of Setup keys stage, and Retry invokes /api/antigravity to recover", async () => {
+	installFetch();
+	const antigravityModel: ModelCatalogEntry = { ...a, id: "gemini-4-neon", name: "Gemini Neon", provider: "antigravity", cost: null, contextWindow: null, maxTokens: null };
+	const failedAntigravity: ModelCatalogHttpResponse = {
+		models: [], defaults: null,
+		rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+		slots: { strong: null, cheap: null, vision: null },
+		providers: [{ id: "antigravity", envVar: "", keyPresent: false, catalogError: "Could not discover Antigravity models. Check that the installed CLI is signed in, then try again." }],
+		antigravityConfigured: true,
+	};
+	let setupState: ReturnType<typeof useModelSetup>;
+	let zeroKeysDirect = true;
+	function GateObserver() {
+		setupState = useModelSetup(true);
+		zeroKeysDirect = useZeroKeys();
+		return setupState.zeroKeys ? <ZeroKeysPill onOpen={() => {}} /> : null;
+	}
+	await render(<><GateObserver />{setup()}</>);
+	await answer(0, failedAntigravity);
+	assert.equal(setupState!.zeroKeys, false);
+	assert.equal(zeroKeysDirect, false);
+	assert.equal(document.querySelector('[data-testid="setup-cta-keys"]'), null, "no ZeroKeysPill when Antigravity is configured");
+	assert.equal(document.querySelector('[data-testid="setup-stage-keys"]'), null, "SetupDialog stays out of keys stage");
+	assert.ok(element("setup-stage-pickers"));
+	assert.match(element("setup-catalog-error").textContent ?? "", /Could not discover Antigravity models/);
+	assert.equal(antigravityRequests.length, 0);
+
+	// Clicking Retry must actually probe /api/antigravity (not only GET /api/models).
+	await click("setup-retry");
+	assert.equal(antigravityRequests.length, 1, "Retry invokes /api/antigravity");
+	assert.equal(requests.length, 1, "Retry waits for /api/antigravity before re-reading /api/models");
+	await act(async () => antigravityRequests[0]!.resolve(Response.json({ state: "meets-minimum", version: "1.5.28", minimumVersion: "1.5.28", modelCount: 1 })));
+	assert.equal(requests.length, 2, "settled /api/antigravity triggers follow-up /api/models");
+	const recovered: ModelCatalogHttpResponse = {
+		...failedAntigravity,
+		models: [antigravityModel],
+		providers: [{ id: "antigravity", envVar: "", keyPresent: true }],
+	};
+	await answer(1, recovered);
+	assert.ok(element("setup-stage-pickers"));
+	assert.equal(document.querySelector('[data-testid="setup-catalog-error"]'), null);
+	await click("setup-trigger-strong");
+	assert.ok(element("model-option-gemini-4-neon"));
+});
+
+test("failed cold /api/antigravity?refresh=cached preserves antigravityConfigured in acceptCatalog(c, false) and never flips zeroKeys until unconfigured", async () => {
+	installFetch();
+	const coldAntigravity: ModelCatalogHttpResponse = {
+		models: [], defaults: null,
+		rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+		slots: { strong: { model: { provider: "antigravity", id: "gemini-4-neon" } }, cheap: null, vision: null },
+		providers: [{ id: "antigravity", envVar: "", keyPresent: false }],
+		antigravityDiscoveryNeeded: true,
+		antigravityConfigured: true,
+	};
+	let setupState: ReturnType<typeof useModelSetup>;
+	let zeroKeysDirect = true;
+	function GateObserver() {
+		setupState = useModelSetup(true);
+		zeroKeysDirect = useZeroKeys();
+		return setupState.zeroKeys ? <ZeroKeysPill onOpen={() => {}} /> : null;
+	}
+	await render(<><Reader /><GateObserver /></>);
+	await answer(0, coldAntigravity);
+	assert.equal(antigravityRequests.length, 1);
+	assert.equal(setupState!.zeroKeys, false);
+	assert.equal(zeroKeysDirect, false);
+	// Simulate /api/antigravity?refresh=cached failing so server cache stays cold.
+	await act(async () => antigravityRequests[0]!.resolve(new Response("error", { status: 503 })));
+	assert.equal(requests.length, 2, "failed status check triggers acceptCatalog(c, false) follow-up");
+	await answer(1, coldAntigravity);
+	assert.equal(snapshot.catalog?.antigravityDiscoveryNeeded, undefined, "follow-up stops probe loop");
+	assert.equal(snapshot.catalog?.antigravityConfigured, true, "acceptCatalog(c, false) preserves antigravityConfigured");
+	assert.equal(setupState!.zeroKeys, false);
+	assert.equal(zeroKeysDirect, false);
+	assert.equal(document.querySelector('[data-testid="setup-cta-keys"]'), null);
+	assert.equal(antigravityRequests.length, 1, "no automatic retry loop");
+
+	// Once Antigravity is disabled or binary removed (antigravityConfigured absent), zeroKeys becomes true.
+	const unconfigured: ModelCatalogHttpResponse = {
+		...coldAntigravity,
+		antigravityDiscoveryNeeded: undefined,
+		antigravityConfigured: undefined,
+	};
+	await act(async () => snapshot.refresh());
+	await answer(2, unconfigured);
+	assert.equal(setupState!.zeroKeys, true);
+	assert.equal(zeroKeysDirect, true);
+	assert.ok(element("setup-cta-keys"));
+});
+
+test("ModelPicker and AgentSection show Antigravity discovery guidance instead of add-provider-key when Antigravity is configured", async () => {
+	installFetch();
+	const failedAntigravity: ModelCatalogHttpResponse = {
+		models: [], defaults: null,
+		rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+		slots: { strong: { model: { provider: "antigravity", id: "gemini-4-neon" } }, cheap: null, vision: null },
+		providers: [{ id: "antigravity", envVar: "", keyPresent: false, catalogError: "Could not discover Antigravity models. Check that the installed CLI is signed in, then try again." }],
+		antigravityConfigured: true,
+	};
+	const requestsOnly = globalThis.fetch;
+	globalThis.fetch = async (input, init) => {
+		if (input === "/api/settings") return Response.json({ settings: { models: { strong: failedAntigravity.slots.strong } } });
+		return requestsOnly(input, init);
+	};
+	await warm(failedAntigravity);
+	await render(<><Reader /><StatsBar turns={[]} /><AgentSection agent={undefined} models={undefined} graph={undefined} compaction={undefined} onSectionChange={() => true} onModelsChange={() => {}} onCompactionChange={() => true} /></>);
+	await click("stats-model");
+	assert.match(element("model-menu").textContent ?? "", /Could not discover Antigravity models/);
+	assert.doesNotMatch(element("model-menu").textContent ?? "", /add a provider key in Providers/);
+	await click("stats-model");
+	await click("slot-model-strong");
+	assert.match(element("slot-model-menu-strong").textContent ?? "", /Could not discover Antigravity models/);
+	assert.doesNotMatch(element("slot-model-menu-strong").textContent ?? "", /add a provider key in Providers/);
+
+	// When Antigravity is configured without a catalogError (e.g. unhydrated / update-required), still no false key prompt.
+	const unhydrated: ModelCatalogHttpResponse = {
+		...failedAntigravity,
+		providers: [{ id: "antigravity", envVar: "", keyPresent: false }],
+	};
+	await answer(requests.length - 1, unhydrated);
+	assert.match(element("slot-model-menu-strong").textContent ?? "", /Antigravity models unavailable/);
+	assert.doesNotMatch(element("slot-model-menu-strong").textContent ?? "", /add a provider key in Providers/);
 });
