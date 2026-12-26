@@ -1553,11 +1553,16 @@ export function GraphView({
 
 	// Feed #5 — physics tuning: rebuilds the live sim in place (drag pins
 	// survive; a mid-settle change re-anneals, the honest response). Same
-	// isEmpty dep as Feed #4 — see there. Only the user's own change
-	// re-anneals; the saved tuning arriving on load must not move (and
-	// re-save) the layout.
+	// isEmpty dep as Feed #4 — see there. The initial feed to each renderer
+	// applies tuning without moving the layout, even if controls were touched
+	// before an empty/non-empty transition recreated the canvas. Subsequent
+	// user changes re-anneal; saved tuning arriving on load does not.
 	useEffect(() => {
-		rendererRef.current?.setPhysicsTuning(physicsTuning, userTouched.current);
+		const renderer = rendererRef.current;
+		if (!renderer) return;
+		const reheat = physicsRendererRef.current === renderer && userTouched.current;
+		renderer.setPhysicsTuning(physicsTuning, reheat);
+		physicsRendererRef.current = renderer;
 	}, [physicsTuning, isEmpty]);
 
 	// Position the detail card: below the clicked node, flipped above near
