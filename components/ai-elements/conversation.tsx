@@ -5,8 +5,123 @@ import { cn } from "@/lib/utils";
 import type { LhViewMessage, LhViewPart } from "@/src/core";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
 import type { ComponentProps } from "react";
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
+
+/** True iff an ancestor between `target` and `boundary` is a real vertical
+ *  scroll container that still has room to scroll upward (`scrollTop > 0`). */
+export function canDescendantScrollUp(
+  target: EventTarget | null,
+  boundary: HTMLElement
+): boolean {
+  let node: Node | null = target instanceof Node ? target : null;
+  while (node && node !== boundary) {
+    if (node instanceof HTMLElement) {
+      const { overflowY } = getComputedStyle(node);
+      if (
+        (overflowY === "auto" || overflowY === "scroll") &&
+        node.scrollHeight - node.clientHeight >= 2 &&
+        node.scrollTop > 0
+      ) {
+        return true;
+      }
+    }
+    node = node.parentNode;
+  }
+  return false;
+}
+
+/** Capture-phase upward-scroll escape + negative-resize re-lock guard for
+ *  `use-stick-to-bottom`:
+ *  1. `use-stick-to-bottom`'s bubble `wheel` handler stops at any descendant
+ *     whose computed `overflow` is `auto`/`scroll` (even horizontal-only boxes
+ *     or inner containers already at `scrollTop === 0`).
+ *  2. Its `ResizeObserver` re-locks `isAtBottom = true` whenever content
+ *     shrinks (`difference < 0`) within 70px of the bottom (e.g. from
+ *     `content-visibility: auto` rows laying out as you scroll up), and then
+ *     yanks the viewport back down on the next positive resize. */
+function useConversationScrollEscape() {
+  const { scrollRef, contentRef, stopScroll, state } =
+    useStickToBottomContext();
+
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+
+    let userEscapedUp = false;
+    let lastScrollTop = scrollEl.scrollTop;
+
+    const escapeNow = () => {
+      userEscapedUp = true;
+      stopScroll();
+      if (state) {
+        state.animation = undefined;
+        state.velocity = 0;
+        state.accumulated = 0;
+      }
+    };
+
+    const onWheelCapture = (event: WheelEvent) => {
+      if (event.deltaY === 0) return;
+      if (event.deltaY > 0) {
+        userEscapedUp = false;
+        return;
+      }
+      if (state?.animation?.ignoreEscapes) return;
+      if (scrollEl.scrollHeight <= scrollEl.clientHeight) return;
+      if (canDescendantScrollUp(event.target, scrollEl)) return;
+      escapeNow();
+    };
+
+    const onScroll = () => {
+      const currentScrollTop = scrollEl.scrollTop;
+      const prevScrollTop = lastScrollTop;
+      lastScrollTop = currentScrollTop;
+
+      if (state?.resizeDifference) return;
+      if (currentScrollTop < prevScrollTop) {
+        // Ignore use-stick-to-bottom's own 1px clamp from scrollHeight-clientHeight
+        // to targetScrollTop (= scrollHeight - 1 - clientHeight) when not escaped.
+        const target = state?.targetScrollTop ?? 0;
+        if (currentScrollTop >= target && !state?.escapedFromLock) return;
+        if (!state?.animation?.ignoreEscapes) {
+          escapeNow();
+        }
+      } else if (currentScrollTop > prevScrollTop) {
+        userEscapedUp = false;
+      }
+    };
+
+    scrollEl.addEventListener("wheel", onWheelCapture, {
+      capture: true,
+      passive: true,
+    });
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+
+    let ro: ResizeObserver | undefined;
+    const contentEl = contentRef.current;
+    if (contentEl && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (
+          userEscapedUp &&
+          state &&
+          state.resizeDifference < 0 &&
+          state.isAtBottom &&
+          !state.animation
+        ) {
+          stopScroll();
+        }
+      });
+      ro.observe(contentEl);
+    }
+
+    return () => {
+      scrollEl.removeEventListener("wheel", onWheelCapture, { capture: true });
+      scrollEl.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+    };
+  }, [scrollRef, contentRef, stopScroll, state]);
+}
 
 export type ConversationProps = ComponentProps<typeof StickToBottom>;
 
@@ -27,12 +142,15 @@ export type ConversationContentProps = ComponentProps<
 export const ConversationContent = ({
   className,
   ...props
-}: ConversationContentProps) => (
-  <StickToBottom.Content
-    className={cn("flex flex-col gap-8 p-4", className)}
-    {...props}
-  />
-);
+}: ConversationContentProps) => {
+  useConversationScrollEscape();
+  return (
+    <StickToBottom.Content
+      className={cn("flex flex-col gap-8 p-4", className)}
+      {...props}
+    />
+  );
+};
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {
   title?: string;

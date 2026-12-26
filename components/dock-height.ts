@@ -214,16 +214,49 @@ export function useDockHeight({
 	}, [measure, mode, expanded, scrollRef, blockRef, viewportRef, bodyRef, contentRef]);
 }
 
+const DOCK_WHEEL_IDLE_MS = 250;
+const dockWheelCarry = new WeakMap<HTMLElement, { remainder: number; ts: number }>();
+
 /** Overlay and transcript are siblings. Keep native scrolling in an actual
  * scroll container (including the short-window viewport), then forward only
  * at its edge. overflow:hidden/visible boxes cannot consume the wheel. */
-export function forwardDockWheel(event: WheelEvent, root: HTMLElement, transcript: HTMLElement) {
+export function forwardDockWheel(
+	event: WheelEvent,
+	root: HTMLElement,
+	transcript: HTMLElement,
+	options?: { onScrollUp?: () => void },
+) {
 	if (event.deltaY === 0) return;
-	for (let n = event.target as HTMLElement | null; n && n !== root; n = n.parentElement) {
+	for (let n: Node | null = event.target as Node | null; n && n !== root; n = n.parentElement) {
 		if (!(n instanceof HTMLElement) || !/^(auto|scroll)$/.test(getComputedStyle(n).overflowY)) continue;
 		if (n.scrollHeight - n.clientHeight < 2) continue;
 		if (event.deltaY < 0 ? n.scrollTop > 0 : n.scrollTop < n.scrollHeight - n.clientHeight - 0.5) return;
 	}
 	event.preventDefault();
-	transcript.scrollTop += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? transcript.clientHeight : 1);
+	if (event.deltaY < 0) options?.onScrollUp?.();
+	const rawDelta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? transcript.clientHeight : 1);
+	const now = Date.now();
+	const prev = dockWheelCarry.get(transcript);
+	const carry =
+		prev && now - prev.ts <= DOCK_WHEEL_IDLE_MS && (prev.remainder === 0 || Math.sign(prev.remainder) === Math.sign(rawDelta))
+			? prev.remainder
+			: 0;
+	const total = carry + rawDelta;
+	const step = Math.trunc(total);
+	let remainder = total - step;
+	if (step !== 0) {
+		const before = transcript.scrollTop;
+		transcript.scrollTop = before + step;
+		const maxScroll = Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+		const atTop = rawDelta < 0 && transcript.scrollTop <= 0;
+		const atBottom = rawDelta > 0 && maxScroll > 0 && transcript.scrollTop >= maxScroll - 0.5;
+		if (atTop || atBottom || transcript.scrollTop === before) remainder = 0;
+	} else {
+		const maxScroll = Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+		const atTop = rawDelta < 0 && transcript.scrollTop <= 0;
+		const atBottom = rawDelta > 0 && maxScroll > 0 && transcript.scrollTop >= maxScroll - 0.5;
+		if (atTop || atBottom) remainder = 0;
+	}
+	if (remainder === 0) dockWheelCarry.delete(transcript);
+	else dockWheelCarry.set(transcript, { remainder, ts: now });
 }

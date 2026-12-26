@@ -226,11 +226,11 @@ function DemoPresentation({ title, html, messageId, initialInverted, pageTarget,
 	return <>
 		<div hidden={!!current && !docked}>
 			<Button type="button" variant="ghost" data-testid="demo-preview"
-				className="group h-auto min-h-10 w-full min-w-0 cursor-pointer rounded-lg border bg-card/60 px-3 py-2.5 text-left hover:bg-accent/70"
+				className="group h-auto min-h-10 w-full min-w-0 cursor-pointer rounded-lg border border-ring/55 bg-card px-3 py-2.5 text-left shadow-[0_0_16px_-4px_color-mix(in_oklab,var(--lh-accent)_35%,transparent),0_1px_2px_rgba(0,0,0,0.2)] hover:border-ring hover:bg-accent dark:hover:bg-accent hover:shadow-[0_0_22px_-3px_color-mix(in_oklab,var(--lh-accent)_50%,transparent),0_2px_6px_rgba(0,0,0,0.24)]"
 				disabled={sourcePending || !panelSlot?.isConnected} aria-label={`Open ${title} in right panel`}
 				onClick={event => mountDemo(event.currentTarget)}>
 				<DemoHeading title={title}>
-					<ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground group-focus-visible:text-foreground" />
+					<ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0 text-foreground/75 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-foreground group-focus-visible:text-foreground" />
 				</DemoHeading>
 			</Button>
 			{docked && !fits && <p role="status" className="mt-1 text-xs text-muted-foreground">Widen the window to show this demo.</p>}

@@ -2923,13 +2923,14 @@ export function dockScrollTransition(s: {
 	practiceFollowUp: boolean;
 	practiceHidden: boolean;
 	peekPinned: boolean;
+	scrollingUp?: boolean;
 }): DockScrollTransition {
 	if (s.expanded) {
-		if (s.peekPinned && s.distanceFromBottom < EXPAND_DIST) return "unpin";
+		if (s.peekPinned && !s.scrollingUp && s.distanceFromBottom < EXPAND_DIST) return "unpin";
 		if (!s.peekPinned && s.distanceFromBottom > COLLAPSE_DIST && !s.expandIntent && !s.isAtBottom) return "collapse";
 		return "none";
 	}
-	if (s.distanceFromBottom < EXPAND_DIST && !s.revealPending && !s.practiceFollowUp && !s.practiceHidden) return "expand";
+	if (!s.scrollingUp && s.distanceFromBottom < EXPAND_DIST && !s.revealPending && !s.practiceFollowUp && !s.practiceHidden) return "expand";
 	return "none";
 }
 
@@ -3097,7 +3098,7 @@ export function DockOverlay({
 	setupCta?: React.ReactNode;
 }) {
 	const controller = useOptionalInteractionLayers();
-	const { isAtBottom, scrollToBottom, scrollRef } = useStickToBottomContext();
+	const { isAtBottom, scrollToBottom, stopScroll, scrollRef } = useStickToBottomContext();
 	// Render-fresh bottom state (flicker round): the arrival block below reads
 	// it DURING RENDER — the same value the after-paint effect used to read a
 	// frame too late. Assigned per render like the other refs below.
@@ -3445,10 +3446,10 @@ export function DockOverlay({
 		const root = blockRef.current;
 		const el = scrollRef.current;
 		if (!root || !el) return;
-		const onWheel = (e: WheelEvent) => forwardDockWheel(e, root, el);
+		const onWheel = (e: WheelEvent) => forwardDockWheel(e, root, el, { onScrollUp: stopScroll });
 		root.addEventListener("wheel", onWheel, { passive: false });
 		return () => root.removeEventListener("wheel", onWheel);
-	}, [scrollRef]);
+	}, [scrollRef, stopScroll]);
 
 	// Explicit expand (bar click): the smooth scroll to the bottom takes
 	// hundreds of ms, during which the position is still legitimately inside
@@ -3527,7 +3528,11 @@ export function DockOverlay({
 	useEffect(() => {
 		const el = scrollRef.current;
 		if (!el) return;
+		let lastScrollTop = el.scrollTop;
 		const onScroll = () => {
+			const scrollTop = el.scrollTop;
+			const scrollingUp = scrollTop < lastScrollTop;
+			lastScrollTop = scrollTop;
 			if (!pendingRef.current) return;
 			// Resize mute (owner, resize round): a geometry change re-clamps
 			// scrollTop and the browser emits the clamp as a scroll event —
@@ -3537,7 +3542,7 @@ export function DockOverlay({
 			// Growth mute (owner round, 2026-10-05): the transcript growing
 			// under a live turn is not the learner leaving.
 			if (Date.now() - growthAtRef.current < 400) return;
-			const d = el.scrollHeight - el.clientHeight - el.scrollTop;
+			const d = el.scrollHeight - el.clientHeight - scrollTop;
 			const transition = dockScrollTransition({
 				expanded: expandedRef.current,
 				distanceFromBottom: d,
@@ -3547,6 +3552,7 @@ export function DockOverlay({
 				practiceFollowUp: practiceFollowUpRef.current,
 				practiceHidden: practiceHiddenRef.current,
 				peekPinned: practicePeekPinnedRef.current,
+				scrollingUp,
 			});
 			if (transition === "unpin") {
 				practicePeekPinnedRef.current = false;
