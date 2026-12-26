@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { repairMathForDisplay, restoreMathEscapes, transformMathDelimiters } from "../src/core/math-delims.ts";
+import { normalizeCalloutEscapes, repairMathForDisplay, restoreMathEscapes, transformMathDelimiters } from "../src/core/math-delims.ts";
 
 const math = String.raw;
 test("document paragraphs and display framing recover without interpreting n-commands as newlines", () => {
@@ -207,4 +207,83 @@ test("control-space recovery requires unit-like evidence and keeps genuine rows 
 		"$$\nx % " + math`2\\ \\text{m}` + "\ny\n$$",
 		"`" + math`$2\\ \\text{m}$` + "`",
 	]) assert.equal(repairMathForDisplay(source), source);
+});
+
+test("normalizeCalloutEscapes decodes literal newline escapes on blockquote alert lines across shapes and is strictly idempotent", () => {
+	const cases: ReadonlyArray<readonly [string, string]> = [
+		[
+			String.raw`> [!IMPORTANT]\n> **Lánc az energiától a hatásig:** A sugárzás először ionizál ($\Delta E$), majd szabad gyököket képez.`,
+			"> [!IMPORTANT]\n> **Lánc az energiától a hatásig:** A sugárzás először ionizál ($\\Delta E$), majd szabad gyököket képez.",
+		],
+		[
+			String.raw`> [!IMPORTANT]\r\n> CRLF escaped body`,
+			"> [!IMPORTANT]\n> CRLF escaped body",
+		],
+		[
+			String.raw`> [!IMPORTANT]\n> Line 1\n> Line 2`,
+			"> [!IMPORTANT]\n> Line 1\n> Line 2",
+		],
+		[
+			String.raw`> [!IMPORTANT]\n>\n> Para 2`,
+			"> [!IMPORTANT]\n>\n> Para 2",
+		],
+		[
+			String.raw`> [!IMPORTANT]\n> - item 1\n> - item 2`,
+			"> [!IMPORTANT]\n> - item 1\n> - item 2",
+		],
+		[
+			String.raw`> > [!CAUTION]\n> > nested quote`,
+			"> > [!CAUTION]\n> > nested quote",
+		],
+		[
+			String.raw`> [!IMPORTANT]\nPlain prose`,
+			"> [!IMPORTANT]\nPlain prose",
+		],
+		[
+			String.raw`   >[!note]  \n> Leading spaces and lowercase marker`,
+			"   >[!note]  \n> Leading spaces and lowercase marker",
+		],
+		[
+			String.raw`> [!TIP]\n> Keep \\n literal while decoding\n> next line`,
+			"> [!TIP]\n> Keep \\\\n literal while decoding\n> next line",
+		],
+		[
+			String.raw`> [!WARNING]\\\n> Odd triple slash keeps double slash`,
+			"> [!WARNING]\\\\\n> Odd triple slash keeps double slash",
+		],
+		[
+			String.raw`> [!IMPORTANT]\n> Formula $\nabla f \neq 0$ and code ` + "`a\\nb`" + String.raw`\n> Tail`,
+			"> [!IMPORTANT]\n> Formula $\\nabla f \\neq 0$ and code `a\\nb`\n> Tail",
+		],
+		[
+			"Normal line with \\n stays.\n" + String.raw`> [!IMPORTANT]\n> Boxed line` + "\nTrailing line with \\n stays.",
+			"Normal line with \\n stays.\n> [!IMPORTANT]\n> Boxed line\nTrailing line with \\n stays.",
+		],
+	];
+
+	for (const [input, expected] of cases) {
+		const once = normalizeCalloutEscapes(input);
+		assert.equal(once, expected, `unexpected decode for ${JSON.stringify(input)}`);
+		assert.equal(normalizeCalloutEscapes(once), once, `must be idempotent for ${JSON.stringify(input)}`);
+	}
+});
+
+test("normalizeCalloutEscapes never modifies code blocks, inline code, math, even-backslash escapes, or non-callout lines", () => {
+	const untouched = [
+		"Plain text with \\n literal",
+		"> Plain blockquote\\n> second line",
+		"> [!IMPORTANT]\\\\n> even backslashes stay literal",
+		"> [!IMPORTANT]\\r\\\\n> odd r with even n stays literal",
+		"> [!IMPORTANT] same-line text with \\n literal",
+		"```markdown\n> [!IMPORTANT]\\n> inside fenced code\n```",
+		"```markdown\\n> [!IMPORTANT]\\n> inside escaped code fence\\n```",
+		"    > [!IMPORTANT]\\n> indented code block",
+		"`> [!IMPORTANT]\\n> inline code`",
+		"$\\text{> [!IMPORTANT]\\n> inside math}$",
+		"> [!IMPORTANT]\n> Already real newline with \\n in body",
+	];
+
+	for (const source of untouched) {
+		assert.equal(normalizeCalloutEscapes(source), source, `must leave untouched: ${JSON.stringify(source)}`);
+	}
 });

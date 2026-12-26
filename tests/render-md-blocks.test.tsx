@@ -19,6 +19,7 @@ import { InteractionLayersProvider } from "../components/interaction-layers.tsx"
 const renderToStaticMarkup = (node: React.ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { parseHTML } from "linkedom";
 import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
+import { Reasoning, ReasoningContent } from "../components/ai-elements/reasoning.tsx";
 import { ThinkingBlock } from "@/components/thinking-block";
 import { MermaidOverlay, SessionMermaidContext, chartSize } from "../components/session-overlay.tsx";
 import { renderMermaid, resolvedChartFont } from "../components/mermaid-render.ts";
@@ -802,6 +803,95 @@ describe("md-blocks — key-idea callouts (GitHub alerts, owner round 2026-10-07
 		assert.ok(!html.includes('data-testid="md-callout"'), "no callout box");
 		assert.match(html, /Just an ordinary quote\./);
 	});
+
+	it("decodes literal \\n callout escapes (including the Hungarian screenshot string, multi-line, list, CRLF, nested, and lazy forms) in MessageResponse and ReasoningContent", () => {
+		const hungarian = String.raw`> [!IMPORTANT]\n> **Lánc az energiától a hatásig:** A sugárzás először ionizál ($\Delta E$), majd szabad gyököket képez.`;
+		const html = render(hungarian);
+		const { document } = parseHTML(`<html><body>${html}</body></html>`);
+		const box = document.querySelector('[data-testid="md-callout"]');
+		assert.ok(box, "escaped callout renders as a callout box");
+		assert.equal(box.getAttribute("data-alert-kind"), "important");
+		assert.equal(box.querySelector("strong")?.textContent, "Lánc az energiától a hatásig:");
+		assert.equal(box.querySelector(".katex")?.getAttribute("data-tex"), "\\Delta E");
+		assert.ok(!box.textContent?.includes("[!IMPORTANT]"), "marker never leaks");
+		assert.ok(!box.textContent?.includes("\\n"), "literal \\n never leaks");
+
+		// Multi-line, multi-paragraph, list, CRLF, nested quote, and lazy continuation
+		for (const [label, md, expectedKind, expectedText] of [
+			["CRLF", String.raw`> [!IMPORTANT]\r\n> CRLF body`, "important", "CRLF body"],
+			["multi-line", String.raw`> [!IMPORTANT]\n> Line 1\n> Line 2`, "important", "Line 2"],
+			["multi-paragraph", String.raw`> [!IMPORTANT]\n>\n> Para 2`, "important", "Para 2"],
+			["list", String.raw`> [!IMPORTANT]\n> - item 1\n> - item 2`, "important", "item 2"],
+			["nested", String.raw`> > [!CAUTION]\n> > nested text`, "caution", "nested text"],
+			["lazy", String.raw`> [!IMPORTANT]\nPlain prose`, "important", "Plain prose"],
+		] as const) {
+			const parsed = parseHTML(`<html><body>${render(md)}</body></html>`).document;
+			const callout = parsed.querySelector('[data-testid="md-callout"]');
+			assert.ok(callout, `${label} renders as a callout box`);
+			assert.equal(callout.getAttribute("data-alert-kind"), expectedKind);
+			assert.ok(callout.textContent?.includes(expectedText), `${label} preserves content`);
+			assert.ok(!callout.textContent?.includes("[!"), `${label} does not leak marker`);
+			assert.ok(!callout.textContent?.includes("\\n"), `${label} does not leak literal \\n`);
+		}
+
+		// List structure survives inside callout
+		const listDoc = parseHTML(`<html><body>${render(String.raw`> [!IMPORTANT]\n> - item 1\n> - item 2`)}</body></html>`).document;
+		assert.equal(listDoc.querySelectorAll('[data-testid="md-callout"] li').length, 2);
+
+		// ReasoningContent also normalizes escaped callouts
+		const reasoningHtml = renderToStaticMarkup(
+			<Reasoning open>
+				<ReasoningContent>{hungarian}</ReasoningContent>
+			</Reasoning>,
+		);
+		assert.ok(reasoningHtml.includes('data-testid="md-callout"'), "ReasoningContent renders escaped callout as callout box");
+		assert.ok(!reasoningHtml.includes("[!IMPORTANT]"), "ReasoningContent does not leak alert marker");
+
+		// Code blocks and inline code are never rewritten into callouts
+		const codeHtml = render("```markdown\n" + String.raw`> [!IMPORTANT]\n> inside code` + "\n```\n\n" + "`" + String.raw`> [!IMPORTANT]\n> inline` + "`");
+		assert.ok(!codeHtml.includes('data-testid="md-callout"'), "code examples must never become callouts");
+
+		// MessageResponse vs ToolContentResponse separation stays intact (ordinary MessageResponse does not run repairMathForDisplay)
+		const overescaped = String.raw`$\\frac{1}{2}$`;
+		const messageHtml = render(overescaped);
+		const toolHtml = renderToStaticMarkup(<ToolContentResponse mode="static">{overescaped}</ToolContentResponse>);
+		assert.ok(messageHtml.includes('data-tex="\\\\frac{1}{2}"'), "MessageResponse keeps raw double-backslash TeX untouched");
+		assert.ok(toolHtml.includes('data-tex="\\frac{1}{2}"'), "ToolContentResponse still runs repairMathForDisplay");
+	});
+
+	it("boxes same-line plain prose and no-space math/code callouts cleanly without breaking normal punctuation gluing", () => {
+		// Same-line plain prose matches same-line bold and inline math
+		for (const [label, md, expectedText] of [
+			["plain prose", "> [!IMPORTANT] Some plain text.", "Some plain text."],
+			["bold", "> [!IMPORTANT] **Bold** text.", "Bold text."],
+			["spaced math", "> [!IMPORTANT] $H_2O$", "H"],
+			["no-space math", "> [!IMPORTANT]$E=mc^2$", "E"],
+			["no-space math with trailing period", "> [!IMPORTANT]$E=mc^2$.", "."],
+			["no-space inline code", "> [!IMPORTANT]`code`", "code"],
+		] as const) {
+			const { document } = parseHTML(`<html><body>${render(md)}</body></html>`);
+			const callout = document.querySelector('[data-testid="md-callout"]');
+			assert.ok(callout, `${label} renders as a callout box`);
+			assert.equal(callout.getAttribute("data-alert-kind"), "important");
+			assert.ok(!callout.textContent?.includes("[!IMPORTANT]"), `${label} strips alert marker`);
+			assert.ok(callout.textContent?.includes(expectedText), `${label} keeps body content`);
+		}
+
+		// Trailing punctuation on no-space math still glues while closing `]` of marker does NOT
+		const mathDoc = parseHTML(`<html><body>${render("> [!IMPORTANT]$E=mc^2$.")}</body></html>`).document;
+		const calloutNobreak = mathDoc.querySelector('[data-testid="md-callout"] .lh-nobreak');
+		assert.ok(calloutNobreak, "trailing period still glues to inline math");
+		assert.ok(!calloutNobreak.textContent?.includes("]"), "alert marker closing bracket must not be glued");
+
+		// Normal punctuation gluing outside alert markers remains intact
+		for (const md of ["[foo]$x$", "> [foo]$x$"]) {
+			const { document } = parseHTML(`<html><body>${render(md)}</body></html>`);
+			assert.equal(document.querySelector('[data-testid="md-callout"]'), null);
+			const glued = document.querySelector(".lh-nobreak");
+			assert.ok(glued, `normal bracket gluing still works for ${md}`);
+			assert.ok(glued.textContent?.startsWith("]"), `closing bracket glues onto math for ${md}`);
+		}
+	});
 });
 
 describe("parseAlertMarker (pure)", () => {
@@ -812,6 +902,37 @@ describe("parseAlertMarker (pure)", () => {
 		// a leading <em> node, not a paragraph: no crash, no alert
 		const em = { type: "em", props: { children: "x" } } as never;
 		assert.equal(parseAlertMarker(em), null);
+	});
+
+	it("strips leading whitespace and <br> cleanly and drops paragraphs with no remaining significant content", async () => {
+		const { parseAlertMarker } = await import("../components/md-blocks.tsx");
+		// Leading whitespace + marker + <br> + body -> no leaked <br>
+		const withLeadingWs = parseAlertMarker(
+			<p>
+				{"\n"}
+				{"[!IMPORTANT]"}
+				<br />
+				{"\n"}
+				{"Body"}
+			</p>,
+		);
+		assert.ok(withLeadingWs);
+		assert.equal(withLeadingWs.kind, "important");
+		const withLeadingWsHtml = renderToStaticMarkup(<>{withLeadingWs.children}</>);
+		assert.equal(withLeadingWsHtml, "<p>Body</p>");
+
+		// Marker + trailing <br> alone before a second paragraph -> first paragraph dropped completely
+		const markerAndBrOnly = parseAlertMarker([
+			<p key="1">
+				{"[!IMPORTANT]  "}
+				<br />
+				{"\n"}
+			</p>,
+			<p key="2">Second paragraph</p>,
+		]);
+		assert.ok(markerAndBrOnly);
+		const droppedHtml = renderToStaticMarkup(<>{markerAndBrOnly.children}</>);
+		assert.equal(droppedHtml, "<p>Second paragraph</p>");
 	});
 });
 

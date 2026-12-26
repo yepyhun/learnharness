@@ -1,9 +1,11 @@
 /** Shared Markdown/TeX boundaries for legacy delimiter compatibility and
  * display-only tool-content recovery. Source arguments are never rewritten. */
 import {
-	canParseTex, frameDisplayMath, knownTexCommand, mapMathContent, numericPercentEscape, outsideTexComments,
+	canParseTex, frameDisplayMath, knownTexCommand, mapMathContent, normalizeCalloutEscapes, numericPercentEscape, outsideTexComments,
 	readContentSpans, recoverDocumentLayout, texRanges,
 } from "./content-reader.ts";
+
+export { normalizeCalloutEscapes };
 
 const escaped = (text: string, i: number) => {
 	let n = 0; while (i > 0 && text[--i] === "\\") n++;

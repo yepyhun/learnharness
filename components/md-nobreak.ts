@@ -23,6 +23,29 @@ import type { Element, ElementContent, Root, RootContent, Text } from "hast";
  */
 export const NOBREAK_CLASS = "lh-nobreak";
 
+/** GitHub-style alert markers shared across punctuation glue, inline decorators,
+ *  and callout rendering (`md-blocks.tsx`). Accepts standalone marker lines
+ *  (`> [!IMPORTANT]\n> ...`), same-line plain prose (`> [!IMPORTANT] text`),
+ *  and marker text immediately preceding an inline node (`> [!IMPORTANT]$x$`). */
+export const ALERT_MARKER_RE = /^\[!(note|tip|important|warning|caution)\](?:[ \t]+(?=\S)|[ \t]*(?:\n|$))/i;
+
+/** Returns a blockquote's first significant `<p>` child, or `null` if the
+ *  blockquote opens with another block element or bare text. */
+export function firstSignificantAlertParagraph(node: Root | Element): Element | null {
+	if (node.type !== "element" || node.tagName.toLowerCase() !== "blockquote") return null;
+	for (const child of node.children) {
+		if (child.type === "comment") continue;
+		if (child.type === "text") {
+			if (child.value.trim() === "") continue;
+			return null;
+		}
+		if (child.type === "element") {
+			return child.tagName.toLowerCase() === "p" ? child : null;
+		}
+	}
+	return null;
+}
+
 const LEADING = /^\p{P}+/u;
 const TRAILING = /\p{P}+$/u;
 
@@ -71,8 +94,24 @@ function isGluedUnit(node: RootContent | ElementContent | undefined): node is El
 	return WRAPPERS.has(node.tagName) && node.children.length === 1 && isGluedUnit(node.children[0]);
 }
 
-function glueChildren(parent: Root | Element) {
+function glueChildren(parent: Root | Element, protectAlertMarker = false) {
 	const children = parent.children as ElementContent[];
+	let alertTextNode: Text | null = null;
+	let alertMarkerEnd = 0;
+	if (protectAlertMarker) {
+		for (const child of children) {
+			if (child.type === "comment") continue;
+			if (child.type === "text") {
+				if (child.value.trim() === "") continue;
+				const match = ALERT_MARKER_RE.exec(child.value);
+				if (match) {
+					alertTextNode = child;
+					alertMarkerEnd = match[0].length;
+				}
+			}
+			break;
+		}
+	}
 	const out: ElementContent[] = [];
 	for (let i = 0; i < children.length; i++) {
 		const node = children[i]!;
@@ -82,9 +121,12 @@ function glueChildren(parent: Root | Element) {
 		}
 		const group: ElementContent[] = [];
 		// Leading punctuation: the end of the text just before the span.
+		// Never steal the closing `]` (or any character) of a blockquote-opening
+		// GitHub alert marker (e.g. `> [!IMPORTANT]$E=mc^2$`).
 		const prev = out.at(-1);
 		if (prev?.type === "text") {
-			const lead = TRAILING.exec(prev.value)?.[0];
+			const candidate = prev === alertTextNode ? prev.value.slice(alertMarkerEnd) : prev.value;
+			const lead = TRAILING.exec(candidate)?.[0];
 			if (lead) {
 				prev.value = prev.value.slice(0, -lead.length);
 				if (!prev.value) out.pop();
@@ -119,7 +161,7 @@ function isGlue(node: Element): boolean {
 	return hasClass(node, NOBREAK_CLASS);
 }
 
-function walk(node: Root | Element) {
+function walk(node: Root | Element, protectAlertMarker = false) {
 	if (
 		node.type === "element" &&
 		(node.tagName === "pre" ||
@@ -131,8 +173,9 @@ function walk(node: Root | Element) {
 	) {
 		return;
 	}
-	glueChildren(node);
-	for (const child of node.children) if (child.type === "element") walk(child);
+	glueChildren(node, protectAlertMarker);
+	const alertParagraph = firstSignificantAlertParagraph(node);
+	for (const child of node.children) if (child.type === "element") walk(child, child === alertParagraph);
 }
 
 /** The rehype plugin (unified attacher). */

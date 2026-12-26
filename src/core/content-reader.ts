@@ -302,6 +302,56 @@ export function frameDisplayMath(text: string): string {
 	return text;
 }
 
+const CALLOUT_ESCAPE_LINE_RE =
+	/^[ \t]{0,3}(?:>[ \t]?)+\[!(?:note|tip|important|warning|caution)\][ \t]*(?:\\\\)*\\(?:r\\n|n)/i;
+const ODD_NEWLINE_ESCAPE_RE = /(?<!\\)((?:\\\\)*)\\(?:r\\n|n)/g;
+
+/** Presentation-only normalization for blockquote callout lines where a model
+ * emitted literal `\n` / `\r\n` escapes right after `[!IMPORTANT]` (etc.).
+ * Uses `readContentSpans` so fenced/indented/inline code and math spans are
+ * never altered; only physical lines whose prose opens with a blockquote alert
+ * marker followed by an odd-backslash newline escape are decoded. Idempotent. */
+export function normalizeCalloutEscapes(markdown: string): string {
+	if (!markdown.includes("[!") || !markdown.includes("\\n")) return markdown;
+	const spans = readContentSpans(markdown);
+	let lineState: "start" | "active" | "inactive" = "start";
+	let changed = false;
+	const out: string[] = [];
+	for (const span of spans) {
+		if (span.kind !== "prose") {
+			out.push(span.raw);
+			if (span.raw.includes("\n")) {
+				lineState = span.raw.endsWith("\n") ? "start" : "inactive";
+			} else if (span.raw.length > 0 && lineState === "start") {
+				lineState = "inactive";
+			}
+			continue;
+		}
+		const lines = span.raw.split("\n");
+		for (let idx = 0; idx < lines.length; idx++) {
+			const seg = lines[idx]!;
+			const hasNewline = idx < lines.length - 1;
+			if (seg.length > 0) {
+				if (lineState === "start") {
+					lineState = CALLOUT_ESCAPE_LINE_RE.test(seg) ? "active" : "inactive";
+				}
+				if (lineState === "active") {
+					const decoded = seg.replace(ODD_NEWLINE_ESCAPE_RE, "$1\n");
+					if (decoded !== seg) changed = true;
+					out.push(decoded);
+				} else {
+					out.push(seg);
+				}
+			}
+			if (hasNewline) {
+				out.push("\n");
+				lineState = "start";
+			}
+		}
+	}
+	return changed ? out.join("") : markdown;
+}
+
 /** Document escapes are not arbitrary string decoding. Complete known TeX
  * words win over the prefix `\\n`; native code is never rewritten. */
 export function recoverDocumentLayout(text: string): string {

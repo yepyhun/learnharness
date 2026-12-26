@@ -713,4 +713,31 @@ describe("selectionToMarkdown & handleCopyAsMarkdown", () => {
 			assert.equal(actual, tc.expected, `${tc.name}: unexpected markdown output`);
 		}
 	});
+
+	it("round-trips normalized escaped callouts, same-line plain prose callouts, and no-space math callouts back to clean GitHub alert Markdown", () => {
+		const cases: ReadonlyArray<readonly [string, string]> = [
+			[
+				String.raw`> [!IMPORTANT]\n> **Lánc az energiától a hatásig:** A sugárzás először ionizál ($\Delta E$), majd szabad gyököket képez.`,
+				"> [!IMPORTANT]\n> **Lánc az energiától a hatásig:** A sugárzás először ionizál ($\\Delta E$), majd szabad gyököket képez.",
+			],
+			[
+				"> [!IMPORTANT] Same-line plain prose takeaway.",
+				"> [!IMPORTANT]\n> Same-line plain prose takeaway.",
+			],
+			[
+				"> [!IMPORTANT]$E=mc^2$",
+				"> [!IMPORTANT]\n> $E=mc^2$",
+			],
+		];
+
+		for (const [source, expected] of cases) {
+			const { document } = renderMessageDom(source);
+			const prose = document.querySelector(".lh-prose")!;
+			const actual = selectionToMarkdown(
+				createFakeRange(prose, 0, prose, prose.childNodes.length),
+				document,
+			);
+			assert.equal(actual, expected);
+		}
+	});
 });

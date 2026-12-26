@@ -1,13 +1,13 @@
 import type { Element, ElementContent, Root, Text } from "hast";
 import type { PluginInlineDecorator, PluginInlineDecoratorScope } from "@/src/core";
-import { NOBREAK_CLASS } from "./md-nobreak";
+import { ALERT_MARKER_RE, firstSignificantAlertParagraph, NOBREAK_CLASS } from "./md-nobreak";
+
+export { ALERT_MARKER_RE };
 
 export const INLINE_DECORATOR_CLASS = "lh-plugin-inline-decorator";
 export const MAX_INLINE_DECORATIONS_PER_NODE = 200;
 const MAX_DECORATOR_KEY_LENGTH = 256;
 const TRANSPARENT_COLOR_STYLE_RE = /(?:^|;)\s*color\s*:\s*transparent(?:\s*!important)?\s*(?:;|$)/i;
-// Mirrors ALERT_MARKER_RE in md-blocks.tsx so decorators never split GFM callout markers.
-const GFM_ALERT_MARKER_RE = /^\[!(note|tip|important|warning|caution)\][ \t]*(?:\n|$)/i;
 
 /** Detect inline `color: transparent` (e.g. KaTeX `\vphantom` / mhchem struts) without
  * matching `background-color: transparent` or `border-color: transparent`. */
@@ -326,21 +326,6 @@ function decorateRun(
 	return out;
 }
 
-function firstSignificantAlertParagraph(node: Root | Element): Element | null {
-	if (node.type !== "element" || node.tagName.toLowerCase() !== "blockquote") return null;
-	for (const child of node.children) {
-		if (child.type === "comment") continue;
-		if (child.type === "text") {
-			if (child.value.trim() === "") continue;
-			return null;
-		}
-		if (child.type === "element") {
-			return child.tagName.toLowerCase() === "p" ? child : null;
-		}
-	}
-	return null;
-}
-
 /** Pure HAST walker used by both the rehype plugin and unit tests. */
 export function applyInlineDecoratorsToTree(
 	tree: Root | Element,
@@ -370,7 +355,7 @@ export function applyInlineDecoratorsToTree(
 				if (firstSignificant) {
 					checkAlertMarker = false;
 					if (firstSignificant.kind === "text") {
-						const match = GFM_ALERT_MARKER_RE.exec(firstSignificant.node.value);
+						const match = ALERT_MARKER_RE.exec(firstSignificant.node.value);
 						if (match) protectedPrefixLength = firstSignificant.start + match[0].length;
 					}
 				}

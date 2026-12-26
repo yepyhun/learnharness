@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { Element, Root, Text } from "hast";
 import {
+	ALERT_MARKER_RE,
 	applyInlineDecoratorsToTree,
 	INLINE_DECORATOR_CLASS,
 	MAX_INLINE_DECORATIONS_PER_NODE,
@@ -549,5 +550,36 @@ describe("md-inline-decorators HAST transformer", () => {
 			findSpans(nestedTree).map((s) => s.properties?.dataDecoratorKey),
 			["atp"],
 		);
+
+		// 6. Same-line plain prose after alert marker: marker word stays protected, body words (including "Important") ARE decorated
+		assert.equal(ALERT_MARKER_RE.test("[!IMPORTANT] Important ATP"), true);
+		const sameLineProseTree = root(
+			el("blockquote", {}, [el("p", {}, [textNode("[!IMPORTANT] Important ATP")])]),
+		);
+		applyInlineDecoratorsToTree(sameLineProseTree, "teaching:settled", [alertAndTermDec]);
+		const sameLineProsePara = (sameLineProseTree.children[0] as Element).children[0] as Element;
+		assert.equal((sameLineProsePara.children[0] as Text).type, "text");
+		assert.equal((sameLineProsePara.children[0] as Text).value, "[!IMPORTANT] ");
+		assert.deepEqual(
+			findSpans(sameLineProseTree).map((s) => [s.properties?.dataDecoratorKey, collectText(s)]),
+			[
+				["important", "Important"],
+				["atp", "ATP"],
+			],
+		);
+
+		// 7. No-space inline KaTeX directly after alert marker: marker stays protected, formula IS decorated
+		const h2oNoSpace = katexSpan("\\ce{H2O}", [textNode("H2O")]);
+		const noSpaceTree = root(
+			el("blockquote", {}, [el("p", {}, [textNode("[!IMPORTANT]"), h2oNoSpace])]),
+		);
+		applyInlineDecoratorsToTree(noSpaceTree, "teaching:settled", [alertAndTermDec]);
+		const noSpacePara = (noSpaceTree.children[0] as Element).children[0] as Element;
+		assert.equal((noSpacePara.children[0] as Text).type, "text");
+		assert.equal((noSpacePara.children[0] as Text).value, "[!IMPORTANT]");
+		const noSpaceSpans = findSpans(noSpaceTree);
+		assert.equal(noSpaceSpans.length, 1);
+		assert.equal(noSpaceSpans[0]!.properties?.dataDecoratorKey, "h2o");
+		assert.equal(noSpaceSpans[0]!.children[0] === h2oNoSpace, true);
 	});
 });

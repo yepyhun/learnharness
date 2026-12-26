@@ -41,6 +41,7 @@ import { readSourceText } from "@/components/selection-text";
 import { chartSize, useChartFont, useSessionMermaid } from "@/components/session-overlay";
 import { Hint } from "@/components/ui/hint";
 import { BUILTIN_MERMAID_LANGUAGE, PluginCodeBlock } from "@/components/plugin-renderers";
+import { ALERT_MARKER_RE } from "@/components/md-inline-decorators";
 
 /** Local rendering profile for host-mounted, display-only Markdown. Ordinary
  * transcript rendering (including SSR/static Streamdown) stays interactive. */
@@ -286,8 +287,7 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { pass
  *  device, one meaning: load-bearing); the renderer accepts all five and
  *  boxes them identically — a stray [!NOTE] still meant "this deserves
  *  emphasis", and a literal marker line must never leak as text (owner
- *  design, callout round 2026-10-07). */
-const ALERT_MARKER_RE = /^\[!(note|tip|important|warning|caution)\][ \t]*(?:\n|$)/i;
+ *  design, callout round 2026-10-07). Shared via `ALERT_MARKER_RE`. */
 
 export interface ParsedAlert {
 	kind: string;
@@ -306,6 +306,8 @@ function markdownTag(el: React.ReactElement): string | null {
 	return node?.tagName ?? null;
 }
 
+const isBrElement = (c: ReactNode) => isValidElement(c) && markdownTag(c) === "br";
+
 /** Pure: does this blockquote open with a GitHub alert marker? Returns the
  *  kind and the children with the marker line removed (the marker's own
  *  paragraph dropped entirely when it stands alone — `> [!IMPORTANT]` then
@@ -318,25 +320,23 @@ export function parseAlertMarker(children: ReactNode): ParsedAlert | null {
 	if (!isValidElement(para) || markdownTag(para) !== "p") return null;
 	const inner = (para.props as { children?: ReactNode }).children;
 	const innerList = Array.isArray(inner) ? inner : [inner];
-	const lead = innerList.find(significant);
+	const leadIdxInner = innerList.findIndex(significant);
+	const lead = leadIdxInner >= 0 ? innerList[leadIdxInner] : undefined;
 	if (typeof lead !== "string") return null;
 	const match = ALERT_MARKER_RE.exec(lead);
 	if (!match) return null;
 	const kind = match[1]!.toLowerCase();
 	const stripped = lead.slice(match[0].length);
+	const strippedEmpty = stripped.trim() === "";
 	// Rebuild the paragraph without the marker line; drop it entirely when
-	// the marker stood alone (nothing but the marker text in the paragraph).
-	const leadIdxInner = innerList.indexOf(lead);
-	const hasFollowing = innerList.some((c, i) => i > leadIdxInner && significant(c));
-	let rebuiltPara: ReactNode = null;
-	if (stripped.trim() !== "" || hasFollowing) {
-		let rest = innerList.map((c) => (c === lead ? (stripped === "" ? null : stripped) : c));
-		if (stripped === "") {
-			// the hard-break <br> that ended the marker line is now leading junk
-			while (rest.length && (rest[0] === null || (isValidElement(rest[0]) && markdownTag(rest[0]) === "br"))) rest = rest.slice(1);
+	// nothing significant remains after stripping the marker and its break.
+	let rest = innerList.map((c, i) => (i === leadIdxInner ? (strippedEmpty ? null : stripped) : c));
+	if (strippedEmpty) {
+		while (rest.length > 0 && (!significant(rest[0]) || isBrElement(rest[0]))) {
+			rest = rest.slice(1);
 		}
-		rebuiltPara = cloneElement(para, {}, ...rest);
 	}
+	const rebuiltPara = rest.some(significant) ? cloneElement(para, {}, ...rest) : null;
 	const leadIdx = list.indexOf(para);
 	const restChildren = [...list.slice(0, leadIdx), ...(rebuiltPara ? [rebuiltPara] : []), ...list.slice(leadIdx + 1)];
 	return { kind, children: restChildren };

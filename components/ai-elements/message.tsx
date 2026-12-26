@@ -38,7 +38,7 @@ import {
   type StreamdownProps,
 } from "streamdown";
 import { mdComponents } from "@/components/md-blocks";
-import { joinSplitMathBlocks, repairMathForDisplay, transformMathDelimiters } from "@/src/core";
+import { joinSplitMathBlocks, normalizeCalloutEscapes, repairMathForDisplay, transformMathDelimiters } from "@/src/core";
 import { rehypeGluePunctuation } from "@/components/md-nobreak";
 import {
   getActiveInlineDecoratorSourceVersion,
@@ -484,7 +484,7 @@ export const MessageResponse = memo(
     // legacy spans are left for a later render when their closer arrives.
     const content =
       typeof children === "string"
-        ? transformMathDelimiters(children)
+        ? transformMathDelimiters(normalizeCalloutEscapes(children))
         : children;
 
     return (
