@@ -1365,7 +1365,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			throw err;
 		} finally {
 			if (source.nextPart && !aborted && !source.controller?.signal.aborted) {
-				// Atomic handoff to the next chunk/batch: delete the completed row
+				// Atomic handoff to the next notes chunk: delete the completed row
 				// and register the next row with the SAME run-level controller
 				// before emitting activity-changed, so runningExtractions is never
 				// transiently empty mid-run (prevents deleteSources races and
@@ -1437,16 +1437,13 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			for (const [batchIndex, batch] of batches.entries()) {
 				if (runController.signal.aborted) break;
 				const part = batches.length > 1 ? { i: batchIndex + 1, n: batches.length } : undefined;
-				const nextPart = batches.length > 1 && batchIndex + 1 < batches.length
-					? { i: batchIndex + 2, n: batches.length }
-					: undefined;
 				// Capture the actual batch signal so a secondary persistRunUsage
 				// failure during abort cannot mask cancellation and spawn later batches.
 				let batchSignal: AbortSignal | undefined = runController.signal;
 				try {
 					settled.push({
 						status: "fulfilled",
-						value: await runJob({ id: chatId, kind: "chat", part, controller: runController, nextPart }, async (jobKey) => {
+						value: await runJob({ id: chatId, kind: "chat", part, controller: runController }, async (jobKey) => {
 							// Same teacher-prose projection as coverage: exact message IDs
 							// from THIS batch are the only accepted session anchors.
 							const messages = batch.map((slot) => slot.message);
@@ -1534,7 +1531,8 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			throw err;
 		} finally {
 			inFlight.delete(chatId);
-			if (clearRunningEntries(chatId, "chat")) emit("activity-changed", {});
+			clearRunningEntries(chatId, "chat");
+			emit("activity-changed", {});
 		}
 	}
 
@@ -1606,7 +1604,8 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		} finally {
 			if (!handedOff) {
 				inFlight.delete(chatId);
-				if (clearRunningEntries(chatId, "chat")) emit("activity-changed", {});
+				clearRunningEntries(chatId, "chat");
+				emit("activity-changed", {});
 			}
 		}
 	}
