@@ -766,7 +766,7 @@ blockquote[data-streamdown="blockquote"] { padding-left: var(--lh-md-quote-inset
  * indivisible base (for example a wide brace) can still exceed the line.
  * Contain that overflow on the formula or its punctuation group, never
  * on the transcript that also holds the side-action rail. */
-.lh-transcript-column :is(:not(.katex-display) > .katex:not(.lh-nobreak *), .lh-nobreak:has(.katex)):not(:where([data-question-preview] *)) {
+:is(.lh-transcript-column, [data-testid="side-thread"]) :is(:not(.katex-display) > .katex:not(.lh-nobreak *), .lh-nobreak:has(.katex)):not(:where([data-question-preview] *)) {
 	overflow-x: auto;
 	overflow-y: hidden;
 	padding: 0.5em 0.2em;

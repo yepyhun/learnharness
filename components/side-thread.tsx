@@ -4,7 +4,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, 
 import { ArrowRight, CornerDownLeft, MessageCircleQuestion, Mic, Square } from "lucide-react";
 import { actionForBinding, collectCitations, eventBinding, isAntigravitySideContinuationUnavailable, SIDE_QUOTE_MAX_CHARS, SIDE_QUESTION_MAX_CHARS, type PluginInlineDecoratorScope, type TextSelector, type TutorCitation } from "@/src/core";
 import { rmsToMeter, type DictationPhase } from "./dictation";
-import { CitationActionsContext } from "./citation-chip";
+import { CitationActionsContext, InlineMathText } from "./citation-chip";
 import { MessageResponse } from "./ai-elements/message";
 import { CopyResponseButton } from "./copy-response-button";
 import { BrailleSpinner } from "./braille-spinner";
@@ -51,12 +51,12 @@ export interface SideThreadHandlers {
 }
 function Passage({ text, chatId, sourceMessageId, selector, citation: savedCitation }: { text: string; chatId?: string; sourceMessageId?: string; selector?: Omit<TextSelector, "text">; citation?: TutorCitation }) {
 	const actions = useContext(CitationActionsContext);
-	const quote = <blockquote className="line-clamp-3 border-l-2 border-border pl-2 text-xs italic text-muted-foreground">{text}</blockquote>;
+	const quote = <blockquote className="line-clamp-3 border-l-2 border-border pl-2 text-xs italic text-muted-foreground [overflow-wrap:anywhere]"><InlineMathText text={text} /></blockquote>;
 	if (!actions?.openSource || (!savedCitation && (!chatId || !sourceMessageId))) return quote;
 	const citation: TutorCitation = savedCitation ?? { version: 1, chatId: chatId!, messageId: sourceMessageId!, text,
 		...(selector ?? { start: 0, end: text.length, prefix: "", suffix: "" }) };
 	return <button type="button" data-testid="side-passage-link" aria-label="Show the quoted tutor text" title="Show in the lesson"
-		className="cursor-pointer rounded-sm text-left hover:bg-accent/50" onClick={(event) => actions.openSource!(citation, event.currentTarget)}>{quote}</button>;
+		className="min-w-0 max-w-full cursor-pointer rounded-sm text-left hover:bg-accent/50" onClick={(event) => actions.openSource!(citation, event.currentTarget)}>{quote}</button>;
 }
 
 /** Sample locally: microphone frames must not rerender the chat/composer. */
@@ -121,7 +121,7 @@ export function SideThreadBody({ state, chatId, decorationScope, draft, readDraf
 	};
 	const last = state.messages.at(-1);
 	return (
-		<div className="flex min-h-0 flex-1 flex-col gap-3" data-testid="side-thread" onKeyDown={(event) => {
+		<div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3" data-testid="side-thread" onKeyDown={(event) => {
 				if (!isInteractionScopeEligible(event.currentTarget, controller)) return;
 				if (dictation && actionForBinding(eventBinding(event.nativeEvent)) === "toggle-dictation") {
 					event.preventDefault(); event.stopPropagation(); dictation.toggle();
@@ -136,34 +136,39 @@ export function SideThreadBody({ state, chatId, decorationScope, draft, readDraf
 				actions={<FloatingPinButton unpin={state.mode === "panel"} label={state.mode === "popover" ? "Dock side conversation" : "Float side conversation"}
 					title={state.mode === "popover" ? "Pin to side" : "Unpin to float"} onClick={state.mode === "popover" ? onExpand : onFloat} />}
 				close={onClose} closeLabel="Close side conversation" />}
-			<div ref={scrollRef} data-side-scroll="" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto font-prose">
-				{state.messages.map((message) => (
-					<div key={message.id} data-testid={message.role === "user" ? "side-learner-message" : "side-helper-message"} className={message.role === "user" ? "ml-auto flex w-fit max-w-[70%] flex-col gap-1.5 rounded-xl bg-muted px-3 py-2 text-sm [overflow-wrap:anywhere]" : "flex flex-col gap-1.5 text-sm"}>
-						{message.quotes?.map((quote, index) => <Passage key={index} text={quote} citation={collectCitations(message.quoteCitations?.[index] ?? "")[0]?.citation} />)}
-						{message.role === "user" ? <p className="whitespace-pre-wrap font-medium">{message.text}</p> : <>
-							<MessageResponse decorationScope={decorationScope}>{message.text}</MessageResponse>
-							{message.text.trim() && <div className="flex justify-end"><CopyResponseButton getText={() => message.text} /></div>}
-						</>}
-						{message.stopped && <span className="font-ui text-xs text-muted-foreground">Stopped</span>}
-						{message.error && <span role="alert" className="text-xs text-destructive">{isAntigravitySideContinuationUnavailable(message.error)
-							? "This answer could not be linked to a reusable Antigravity session."
-							: message.error}</span>}
-					</div>
-				))}
-				{state.answering && <div data-testid="side-streaming-answer" className="text-sm">
+			<div ref={scrollRef} data-side-scroll="" className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto font-prose">
+				{state.messages.map((message, index) => {
+					if (state.answering && index === state.messages.length - 1 && message.role === "assistant" && !message.text.trim() && Boolean(message.error)) {
+						return null;
+					}
+					return (
+						<div key={message.id} data-testid={message.role === "user" ? "side-learner-message" : "side-helper-message"} className={message.role === "user" ? "ml-auto flex w-fit max-w-[70%] flex-col gap-1.5 rounded-xl bg-muted px-3 py-2 text-sm [overflow-wrap:anywhere]" : "flex min-w-0 flex-col gap-1.5 text-sm [overflow-wrap:anywhere]"}>
+							{message.quotes?.map((quote, index) => <Passage key={index} text={quote} citation={collectCitations(message.quoteCitations?.[index] ?? "")[0]?.citation} />)}
+							{message.role === "user" ? <p className="whitespace-pre-wrap font-medium">{message.text}</p> : message.text.trim() ? <>
+								<MessageResponse decorationScope={decorationScope}>{message.text}</MessageResponse>
+								<div className="flex justify-end"><CopyResponseButton getText={() => message.text} /></div>
+							</> : null}
+							{message.stopped && <span className="font-ui text-xs text-muted-foreground">Stopped</span>}
+							{message.error && <span role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{isAntigravitySideContinuationUnavailable(message.error)
+								? "This answer could not be linked to a reusable Antigravity session."
+								: message.error}</span>}
+						</div>
+					);
+				})}
+				{state.answering && <div data-testid="side-streaming-answer" className="min-w-0 text-sm">
 					{state.streamText ? <MessageResponse streaming>{state.streamText}</MessageResponse> : <BrailleSpinner label="Answering" />}
 				</div>}
-				{state.error && <p role="alert" className="text-xs text-destructive">{state.error}</p>}
+				{state.error && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{state.error}</p>}
 				{!state.answering && (last?.role === "user" || (last?.role === "assistant" && last.error !== undefined)) && (
 					<button type="button" className="self-start font-ui text-xs text-muted-foreground hover:text-foreground" onClick={() => void onAsk("", true)}>Retry answer</button>
 				)}
 			</div>
-			<div className="flex flex-col gap-1.5 font-prose">
+			<div className="flex min-w-0 flex-col gap-1.5 font-prose">
 				{onCurrentStep && <button type="button" data-testid="side-current-step" className="flex items-center gap-1.5 self-start font-ui text-xs text-muted-foreground hover:text-foreground" onClick={onCurrentStep}>
 					Go to current step <ArrowRight aria-hidden="true" className="size-3.5" />
 				</button>}
 				{state.pendingPassage && <Passage text={state.pendingPassage.text} chatId={chatId} sourceMessageId={state.pendingPassage.sourceMessageId} selector={state.pendingPassage.selector} />}
-				{dictation?.error && <p role="alert" className="font-ui text-xs text-destructive">{dictation.error}</p>}
+				{dictation?.error && <p role="alert" className="font-ui text-xs text-destructive [overflow-wrap:anywhere]">{dictation.error}</p>}
 				<div className="flex items-end gap-1.5">
 					<div data-testid="side-composer-surface" className="relative min-w-0 flex-1 rounded-[10px] border bg-card focus-within:border-primary/50">
 					<Textarea ref={inputRef} aria-label="Side question" data-testid="side-thread-input" className="min-h-9 resize-none border-0 bg-transparent pr-14 font-prose text-sm shadow-none focus-visible:ring-0 dark:bg-transparent" rows={1}

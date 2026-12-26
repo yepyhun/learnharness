@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { createSideQuestionActions, SideThreadBody, SideThreadPopover, sideThreadPlaceholder, type SideThreadHandlers } from "../components/side-thread.tsx";
+import { CitationActionsContext, CitationQuoteCard } from "../components/citation-chip.tsx";
 import type { SideThreadState } from "../components/use-side-thread.ts";
 import { installModalDom } from "./modal-dom.ts";
 import { ANTIGRAVITY_SIDE_METADATA_UNAVAILABLE, ANTIGRAVITY_SIDE_UNSYNCHRONIZED } from "../src/core/contracts/antigravity.ts";
@@ -92,6 +93,69 @@ describe("floating/docked raw side conversation", () => {
 		assert.equal(sideThreadPlaceholder({ ...state, messages: [] }), "Ask a side question…");
 		assert.equal(sideThreadPlaceholder(state), "Ask a follow-up…");
 		assert.equal(sideThreadPlaceholder({ ...state, pendingPassage: { text: "Quote", sourceMessageId: "lesson" } }), "Ask about this passage…");
+	});
+	it("applies horizontal overflow wrapping guards and omits empty MessageResponse on error-only assistant messages", () => {
+		const errOnly = { id: "err-only", role: "assistant" as const, text: "", error: "The selected model is not advertised by Antigravity.", at: "" };
+		const doc = render(
+			{ ...state, messages: [...state.messages, errOnly], error: "Top-level error", answering: true, streamText: "" },
+			{ phase: "idle", active: false, blocked: false, error: "Mic error", toggle() {}, finish: async () => {} },
+		);
+		assert.ok(doc.querySelector('[data-testid="side-thread"]')!.classList.contains("min-w-0"));
+		const scroll = doc.querySelector("[data-side-scroll]")!;
+		assert.ok(scroll.classList.contains("min-w-0") && scroll.classList.contains("overflow-x-hidden"));
+		assert.ok(doc.querySelector('[data-testid="side-streaming-answer"]')!.classList.contains("min-w-0"));
+		const helper = doc.querySelector('[data-testid="side-helper-message"]')!;
+		assert.ok(helper.classList.contains("min-w-0") && helper.classList.contains("[overflow-wrap:anywhere]"));
+		for (const alert of doc.querySelectorAll('[role="alert"]')) {
+			assert.ok(alert.classList.contains("[overflow-wrap:anywhere]"));
+		}
+
+		// When idle, the error-only assistant message renders only the alert (no empty .lh-prose or copy button).
+		const idle = render({ ...state, messages: [state.messages[0]!, errOnly], answering: false });
+		const errHelper = idle.querySelector('[data-testid="side-helper-message"]')!;
+		assert.equal(errHelper.querySelector(".lh-prose"), null, "error-only assistant message must not mount empty MessageResponse");
+		assert.equal(errHelper.querySelector("button"), null, "error-only assistant message must not mount copy button");
+		assert.match(errHelper.querySelector('[role="alert"]')!.textContent!, /not advertised/);
+	});
+	it("hides trailing error-only assistant message while retrying so only the spinner shows, while keeping partial-text errors", () => {
+		const errOnly = { id: "err-only", role: "assistant" as const, text: "", error: "Stale error", at: "" };
+		const retrying = render({ ...state, messages: [state.messages[0]!, errOnly], answering: true, streamText: "" });
+		assert.equal(retrying.querySelector('[role="alert"]'), null, "trailing error-only message must be hidden during retry");
+		assert.ok(retrying.querySelector('[data-testid="side-streaming-answer"]'), "live spinner must remain visible during retry");
+
+		const partialErr = { id: "partial-err", role: "assistant" as const, text: "Partial answer", error: "Mid-stream error", at: "" };
+		const retryingPartial = render({ ...state, messages: [state.messages[0]!, partialErr], answering: true, streamText: "" });
+		assert.match(retryingPartial.querySelector('[role="alert"]')!.textContent!, /Mid-stream error/);
+	});
+	it("renders inline math in Passage and CitationQuoteCard with KaTeX HTML-only output without mutating raw text or nesting interactive elements", () => {
+		const mathQuote = "Euler's identity $e^{i\\pi} + 1 = 0$, also $$a^2 + b^2$$, \\(\\alpha\\), and \\[\\beta\\]";
+		const html = renderToStaticMarkup(
+			<CitationActionsContext.Provider value={{ openSource() {} }}>
+				<SideThreadBody
+					state={{
+						...state,
+						messages: [{ id: "q1", role: "user", text: "Explain?", quotes: [mathQuote], at: "" }],
+						pendingPassage: { text: mathQuote, sourceMessageId: "lesson" },
+					}}
+					chatId="chat_1"
+					{...handlers}
+				/>
+			</CitationActionsContext.Provider>,
+		);
+		const doc = parseHTML(`<html><body>${html}</body></html>`).document;
+		const link = doc.querySelector<HTMLButtonElement>('[data-testid="side-passage-link"]')!;
+		assert.ok(link.classList.contains("min-w-0") && link.classList.contains("max-w-full"));
+		assert.equal(link.querySelectorAll("button, a, input, textarea").length, 0, "button must contain no nested interactive elements");
+		const blockquote = link.querySelector("blockquote")!;
+		assert.ok(blockquote.classList.contains("line-clamp-3") && blockquote.classList.contains("[overflow-wrap:anywhere]"));
+		assert.equal(blockquote.querySelectorAll(".katex").length, 4, "all four inline/legacy math spans must render via KaTeX");
+		assert.equal(blockquote.querySelectorAll(".katex-mathml").length, 0, "output:html must omit MathML to avoid duplicate textContent");
+
+		const cardDoc = parseHTML(`<html><body>${renderToStaticMarkup(
+			<CitationQuoteCard citation={{ version: 1, chatId: "c", messageId: "m", text: mathQuote, start: 0, end: mathQuote.length, prefix: "", suffix: "" }} onOpenSource={() => {}} />,
+		)}</body></html>`).document;
+		assert.equal(cardDoc.querySelectorAll("blockquote .katex").length, 4);
+		assert.equal(cardDoc.querySelectorAll("blockquote .katex-mathml").length, 0);
 	});
 });
 
