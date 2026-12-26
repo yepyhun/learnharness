@@ -21,6 +21,7 @@ import {
 import { flashcardsIcon } from './icon.js';
 
 const freezeIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07M2 12h20"/></svg>';
+const RICH_TEXT_RE = /[$`*_\\]|\\\[|\\\(/;
 
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -197,7 +198,10 @@ export function activate(ctx) {
     handle = ctx.ui.openDialog({ title, content: (container, hostSignal) => {
       const scope = lifetime(parentSignal, hostSignal, ctx.signal), root = el('div', 'fc-root fc-dialog');
       const error = el('p', 'fc-error'); error.setAttribute('role', 'alert');
-      root.append(el('h2', 'fc-dialog-heading', title)); container.append(root);
+      const heading = el('h2', 'fc-dialog-heading');
+      if (title && RICH_TEXT_RE.test(title)) markdown(heading, title, scope.signal);
+      else heading.textContent = title;
+      root.append(heading); container.append(root);
       const actions = el('div', 'fc-actions');
       const run = action => async () => { try { await action(); } catch (cause) { if (!scope.signal.aborted) error.textContent = message(cause); } };
       build({ root, actions, signal: scope.signal, run, close: () => handle?.dispose(), clearError: () => { error.textContent = ''; } });
