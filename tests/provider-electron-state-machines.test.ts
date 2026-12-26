@@ -34,6 +34,7 @@ import {
 	createAcpFrontendAgent,
 	type RunAcpBinary,
 } from "../src/agent/antigravity/acp-agent.ts";
+import { AcpClient } from "../src/agent/antigravity/acp-client.ts";
 import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
 import { rejectAntigravityStream } from "../src/agent/antigravity/provider.ts";
 import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
@@ -407,6 +408,104 @@ describe("PROV-1 & PROV-2: Antigravity ACP turn-phase state machine edge cases",
 			triggerTool.resolve();
 			toolFinished.resolve();
 			await closeLiveAcpSession(chatId);
+		}
+	});
+
+	it("Q285/R2: steer emits wire events before sendPrompt dispatches session/prompt and skips dispatch if aborted during emit", { timeout: 5000 }, async (t) => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const secondDispatched = Promise.withResolvers<void>();
+		const eventsBeforeSend: string[] = [];
+		let promptCount = 0;
+
+		const originalRequest = AcpClient.prototype.request;
+		t.mock.method(AcpClient.prototype, "request", function (this: InstanceType<typeof AcpClient>, ...args: Parameters<typeof originalRequest>) {
+			if (args[0] === "session/prompt") {
+				promptCount++;
+				if (promptCount === 2) secondDispatched.resolve();
+			}
+			return originalRequest.apply(this, args);
+		});
+
+		const fake = makeFakeAgy(async (message, respond, update) => {
+			if (message.method !== "session/prompt") return;
+			const text = JSON.stringify(message.params ?? "");
+			if (text.includes("held learner join")) {
+				update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "steer reply" } });
+				respond({ stopReason: "end_turn", usage: { inputTokens: 2, outputTokens: 2 } });
+				return;
+			}
+			firstStarted.resolve();
+			await releaseFirst.promise;
+			update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } });
+			respond({ stopReason: "end_turn", usage: { inputTokens: 4, outputTokens: 2 } });
+		});
+
+		const chatId = "fsm-q285-steer-emit-before-send";
+		const wrapped = createAcpFrontendAgent(new Agent({
+			initialState: { model, systemPrompt: "Tutor", tools: [], thinkingLevel: "off" },
+			streamFn: rejectAntigravityStream,
+		}), {
+			chatId,
+			runAcp: fake.run,
+		});
+		wrapped.subscribe((event) => {
+			if (promptCount < 2 && (event.type === "message_start" || event.type === "message_end") && event.message.role === "user" && event.message.content === "held learner join") {
+				eventsBeforeSend.push(event.type);
+			}
+		});
+		try {
+			const run = wrapped.prompt([{ role: "user", content: "initial turn", timestamp: Date.now() }]);
+			await firstStarted.promise;
+			wrapped.steer({ role: "user", content: "held learner join", timestamp: Date.now() });
+			await secondDispatched.promise;
+			assert.deepEqual(eventsBeforeSend, ["message_start", "message_end"], "steer wire events must finish before sendPrompt dispatches session/prompt");
+			releaseFirst.resolve();
+			await run;
+			assert.equal(promptCount, 2);
+		} finally {
+			releaseFirst.resolve();
+			await closeLiveAcpSession(chatId);
+		}
+
+		// Also verify aborting inside the steer wire-event listener prevents sendPrompt from dispatching.
+		const firstStarted2 = Promise.withResolvers<void>();
+		const releaseFirst2 = Promise.withResolvers<void>();
+		const seenStart = Promise.withResolvers<void>();
+		let promptCount2 = 0;
+		const fake2 = makeFakeAgy(async (message, respond, update) => {
+			if (message.method !== "session/prompt") return;
+			promptCount2++;
+			firstStarted2.resolve();
+			await releaseFirst2.promise;
+			update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } });
+			respond({ stopReason: "cancelled" });
+		});
+		const chatId2 = "fsm-q285-steer-abort-before-send";
+		const wrapped2 = createAcpFrontendAgent(new Agent({
+			initialState: { model, systemPrompt: "Tutor", tools: [], thinkingLevel: "off" },
+			streamFn: rejectAntigravityStream,
+		}), {
+			chatId: chatId2,
+			runAcp: fake2.run,
+		});
+		wrapped2.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "user" && event.message.content === "aborted steer") {
+				wrapped2.abort();
+				seenStart.resolve();
+			}
+		});
+		try {
+			const run2 = wrapped2.prompt([{ role: "user", content: "initial turn 2", timestamp: Date.now() }]);
+			await firstStarted2.promise;
+			wrapped2.steer({ role: "user", content: "aborted steer", timestamp: Date.now() });
+			await seenStart.promise;
+			releaseFirst2.resolve();
+			await run2;
+			assert.equal(promptCount2, 1, "sendPrompt must not fire when abort occurs while emitting steer wire events");
+		} finally {
+			releaseFirst2.resolve();
+			await closeLiveAcpSession(chatId2);
 		}
 	});
 });

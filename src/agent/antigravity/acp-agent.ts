@@ -694,10 +694,10 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						}
 					}
 					// Point of no return: prepareRequest and acquire have completed while
-					// still in "steering". Validate and commit synchronously before
-					// yielding to async listeners so an overlapping onToolStart cannot
-					// splice/re-queue already-emitted steer messages and duplicate
-					// message_start/message_end events on the wire.
+					// still in "steering". Commit state and emit wire events before
+					// sendPrompt so an overlapping onToolStart cannot splice/re-queue
+					// already-emitted steer messages, and emit's assertCurrent() never
+					// runs while sendPrompt holds an unsettled pendingJoin.
 					const hasPrompt = hasAcpPromptContent(blocks);
 					const promptBlocks = hasPrompt ? ensureNonEmptyAcpPrompt(blocks) : undefined;
 					if (prepared?.context) {
@@ -709,14 +709,14 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					model = nextModel;
 					level = nextLevel;
 					committed = true;
-					if (promptBlocks) {
-						promptAdmitted = false;
-						setPhase("prompting");
-						sendPrompt(promptBlocks);
-					}
 					for (const message of canonical) {
 						await emit({ type: "message_start", message });
 						await emit({ type: "message_end", message }, false);
+					}
+					if (promptBlocks && !signal.aborted && !appStopped && currentPhase() !== "terminating" && !uncertain && !updateError) {
+						promptAdmitted = false;
+						if (currentPhase() === "steering") setPhase("prompting");
+						sendPrompt(promptBlocks);
 					}
 				} catch (error) {
 					failed = true;
