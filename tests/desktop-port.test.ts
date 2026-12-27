@@ -1,5 +1,6 @@
 /** Stable desktop localhost port selection and Electron main wiring. */
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -298,6 +299,7 @@ describe("Electron main packaged server port wiring", () => {
 		const polledUrls: string[] = [];
 		const loadedUrls: string[] = [];
 		const exitCodes: number[] = [];
+		let spawnedSecret = "";
 		const app = Object.assign(new EventEmitter(), {
 			setName() {},
 			getPath: () => "/fixture/LearnHarness",
@@ -354,6 +356,7 @@ describe("Electron main packaged server port wiring", () => {
 					return {
 						spawn(_bin: string, _args: string[], options: { env: Record<string, string> }) {
 							spawnedPorts.push(options.env.PORT);
+							spawnedSecret = options.env.LH_DESKTOP_API_SECRET ?? "";
 							return child;
 						},
 					};
@@ -363,13 +366,24 @@ describe("Electron main packaged server port wiring", () => {
 						get(
 							url: string | URL,
 							optionsOrCb: unknown,
-							maybeCb?: (res: { statusCode: number; resume: () => void }) => void,
+							maybeCb?: (res: { statusCode: number; headers?: Record<string, string>; resume: () => void }) => void,
 						) {
 							const cb = typeof optionsOrCb === "function"
-								? (optionsOrCb as (res: { statusCode: number; resume: () => void }) => void)
+								? (optionsOrCb as (res: { statusCode: number; headers?: Record<string, string>; resume: () => void }) => void)
 								: maybeCb;
+							const reqOptions = typeof optionsOrCb === "function"
+								? undefined
+								: (optionsOrCb as { headers?: Record<string, string> });
 							polledUrls.push(String(url));
-							queueMicrotask(() => cb?.({ statusCode: 200, resume() {} }));
+							const supplied = reqOptions?.headers?.["x-learnharness-desktop"];
+							queueMicrotask(() => {
+								if (spawnedSecret && supplied === spawnedSecret) {
+									const proof = createHmac("sha256", spawnedSecret).update("lh-health").digest("hex");
+									cb?.({ statusCode: 200, headers: { "x-learnharness-instance": proof }, resume() {} });
+								} else {
+									cb?.({ statusCode: 403, headers: {}, resume() {} });
+								}
+							});
 							return new EventEmitter();
 						},
 					};
@@ -419,7 +433,7 @@ describe("Electron main packaged server port wiring", () => {
 
 		assert.deepEqual(exitCodes, []);
 		assert.deepEqual(spawnedPorts, [String(preferred)]);
-		assert.deepEqual(polledUrls, [`http://127.0.0.1:${preferred}`]);
+		assert.deepEqual(polledUrls, [`http://127.0.0.1:${preferred}/api/health`]);
 		assert.deepEqual(loadedUrls, [`http://127.0.0.1:${preferred}`]);
 	});
 

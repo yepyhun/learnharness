@@ -39,7 +39,7 @@ const { shutdownServer, killServerSync } = require("./server-shutdown.cjs");
 const { registerUIPreferences } = require("./ui-preferences.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { prepareOutboundProxy, serverProxyEnv } = require("./outbound-proxy.cjs");
-const { randomBytes } = require("node:crypto");
+const { createHmac, randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -184,6 +184,7 @@ let quitting = false;
 let activeStartup = null;
 const serverSpawnErrors = new WeakMap();
 const serverExits = new WeakMap();
+const serverAddrInUse = new WeakSet();
 // OS proxy URL for the child when HTTP(S)_PROXY is unset. Env proxies are
 // applied inside startServer via serverProxyEnv.
 let desktopProxyEnv = {};
@@ -320,7 +321,7 @@ function logSync(line) {
 	}
 }
 
-function startServer(port) {
+function startServer(port, { onExitCloseManagers = true } = {}) {
 	return new Promise((resolve, reject) => {
 		const nodeBin = process.env.NODE_BIN || process.execPath;
 		const child = spawn(
@@ -376,12 +377,18 @@ function startServer(port) {
 				subscriptionChild.dispose();
 				subscriptionChild = null;
 			}
-			chatgpt?.close();
-			subscriptions?.close();
+			if (onExitCloseManagers) {
+				chatgpt?.close();
+				subscriptions?.close();
+			}
 		};
 		const fwd = (buf) => buf.toString().trimEnd().split("\n").forEach((l) => l && log(`server: ${l}`));
 		child.stdout?.on("data", fwd);
-		child.stderr?.on("data", fwd);
+		child.stderr?.on("data", (buf) => {
+			const text = buf.toString();
+			if (/\bEADDRINUSE\b/i.test(text)) serverAddrInUse.add(child);
+			fwd(text);
+		});
 		child.on("error", (err) => {
 			serverSpawnErrors.set(child, err);
 			logSync(`server spawn error: ${err?.message ?? err}`);
@@ -396,10 +403,49 @@ function startServer(port) {
 	});
 }
 
+/** On real Node child_process pipes, "exit" can occasionally fire before the
+ *  final stderr chunk is read. Give a live Readable stderr stream a brief
+ *  moment to flush EADDRINUSE before deciding not to retry. */
+function flushStderrForAddrInUse(child, signal) {
+	const stderr = child?.stderr;
+	if (!stderr || !stderr.readable || stderr.readableEnded || serverAddrInUse.has(child) || signal?.aborted) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => {
+		let done = false;
+		const finish = () => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			stderr.removeListener?.("data", onData);
+			stderr.removeListener?.("end", finish);
+			stderr.removeListener?.("close", finish);
+			signal?.removeEventListener("abort", finish);
+			resolve();
+		};
+		const onData = () => {
+			if (serverAddrInUse.has(child)) finish();
+		};
+		const timer = setTimeout(finish, 100);
+		stderr.on?.("data", onData);
+		stderr.once?.("end", finish);
+		stderr.once?.("close", finish);
+		signal?.addEventListener("abort", finish, { once: true });
+	});
+}
+
 /** No "ready" event exists — poll until the server answers (docs-confirmed).
- *  An overall deadline also bounds accepted sockets that never write headers. */
+ *  An overall deadline also bounds accepted sockets that never write headers.
+ *  When `options.secret` is given, probes `/api/health` and requires a matching
+ *  HMAC instance proof so a foreign listener on the port is never mistaken for
+ *  our child server. */
 function waitUntilUp(url, tries = 150, options = {}) {
-	const { signal, child } = options ?? {};
+	const { signal, child, secret } = options ?? {};
+	const probeUrl = secret ? `${url.replace(/\/+$/, "")}/api/health` : url;
+	const expectedProof = secret ? createHmac("sha256", secret).update("lh-health").digest("hex") : null;
+	const requestOptions = secret
+		? { agent: false, headers: { "x-learnharness-desktop": secret } }
+		: { agent: false };
 	const deadlineMs = Math.max(0, tries) * 200;
 	const deadline = Date.now() + deadlineMs;
 	let delay = 25;
@@ -473,40 +519,61 @@ function waitUntilUp(url, tries = 150, options = {}) {
 		child?.once?.("error", onChildError);
 		deadlineTimer = setTimeout(() => fail(new Error(`server never answered on ${url}`)), deadlineMs);
 
+		const scheduleRetry = () => {
+			if (settled) return;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				fail(new Error(`server never answered on ${url}`));
+				return;
+			}
+			const wait = Math.min(delay, remaining);
+			delay = Math.min(delay * 2, 100);
+			timer = setTimeout(() => {
+				timer = null;
+				attempt();
+			}, wait);
+		};
+
 		const attempt = () => {
 			if (settled) return;
+			let attemptHandled = false;
 			let req;
 			try {
-				req = http.get(url, { agent: false }, (res) => {
+				req = http.get(probeUrl, requestOptions, (res) => {
+					if (attemptHandled) return;
+					attemptHandled = true;
 					if (activeReq === req) activeReq = null;
 					if (settled) {
 						res.destroy?.();
 						return;
 					}
 					res.on?.("error", () => {});
-					res.resume();
+					if (expectedProof) {
+						if (res.statusCode === 200 && res.headers?.["x-learnharness-instance"] === expectedProof) {
+							res.resume?.();
+							succeed(true);
+							return;
+						}
+						if (typeof res.destroy === "function") res.destroy();
+						else res.resume?.();
+						scheduleRetry();
+						return;
+					}
+					res.resume?.();
 					succeed(res.statusCode !== undefined);
 				});
 			} catch (err) {
 				fail(err);
 				return;
 			}
-			if (!settled) activeReq = req;
+			if (!settled && !attemptHandled) activeReq = req;
 			req.on("error", () => {
+				if (attemptHandled) return;
+				attemptHandled = true;
 				if (activeReq === req) activeReq = null;
 				if (settled) return;
 				req.destroy?.();
-				const remaining = deadline - Date.now();
-				if (remaining <= 0) {
-					fail(new Error(`server never answered on ${url}`));
-					return;
-				}
-				const wait = Math.min(delay, remaining);
-				delay = Math.min(delay * 2, 100);
-				timer = setTimeout(() => {
-					timer = null;
-					attempt();
-				}, wait);
+				scheduleRetry();
 			});
 		};
 		attempt();
@@ -1000,9 +1067,9 @@ async function main() {
 	// spawn, no packaging, full HMR. The rest of this shell still applies
 	// (guards, menu, single instance).
 	const devUrl = process.env.LH_DEV_URL;
-	const serverPort = devUrl ? null : await pickDesktopPort({ env: process.env });
+	let serverPort = devUrl ? null : await pickDesktopPort({ env: process.env });
 	if (quitting) return;
-	const url = devUrl ?? `http://127.0.0.1:${serverPort}`;
+	let url = devUrl ?? `http://127.0.0.1:${serverPort}`;
 	let startupOrigin = null;
 	if (!devUrl) {
 		desktopAPISecret = randomBytes(32).toString("hex");
@@ -1010,7 +1077,7 @@ async function main() {
 		// set this late; session.fetch follows the OS proxy instead.
 		desktopProxyEnv = await prepareOutboundProxy(session.defaultSession);
 		if (quitting) return;
-		const ownedOrigin = new URL(url).origin;
+		let ownedOrigin = new URL(url).origin;
 		// All URLs, not only /api: remove the header again on external redirects.
 		session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
 			callback({ requestHeaders: desktopAPIHeaders(details, ownedOrigin, desktopAPISecret, [...trustedAppWindows]) });
@@ -1039,25 +1106,60 @@ async function main() {
 		activeStartup = startup;
 		if (quitting) startup.abort(new Error("Packaged startup cancelled by application quit"));
 		try {
-			if (quitting || startup.signal.aborted) return;
-			const child = await startServer(serverPort);
-			if (quitting || startup.signal.aborted) {
-				killServer();
-				return;
+			const subscriptionsReady = subscriptions.ready.then((v) => {
+				if (!startup.signal.aborted) log(`startup: subscriptions ready (+${Date.now() - startupOrigin}ms)`);
+				return v;
+			});
+			// Prevent unhandled rejections if the server loop fails before subscriptionsReady settles.
+			subscriptionsReady.catch(() => {});
+			const maxAttempts = 3;
+			for (let attempt = 0; attempt < maxAttempts; attempt++) {
+				if (quitting || startup.signal.aborted) return;
+				if (attempt > 0) {
+					serverPort = await freePort();
+					if (quitting || startup.signal.aborted) return;
+					url = `http://127.0.0.1:${serverPort}`;
+					ownedOrigin = new URL(url).origin;
+				}
+				const child = await startServer(serverPort, { onExitCloseManagers: false });
+				if (quitting || startup.signal.aborted) {
+					if (!shutdownPromise) killServer();
+					return;
+				}
+				log(`startup: server spawned (+${Date.now() - startupOrigin}ms)`);
+				let httpFailed = false;
+				try {
+					await Promise.all([
+						waitUntilUp(url, 150, { signal: startup.signal, child, secret: desktopAPISecret })
+							.then((v) => {
+								if (!startup.signal.aborted) log(`startup: first HTTP ready (+${Date.now() - startupOrigin}ms)`);
+								return v;
+							})
+							.catch((err) => {
+								httpFailed = true;
+								throw err;
+							}),
+						subscriptionsReady,
+					]);
+					break;
+				} catch (error) {
+					if (quitting || startup.signal.aborted) return;
+					if (httpFailed && attempt + 1 < maxAttempts && !serverAddrInUse.has(child) && (serverExits.has(child) || child.exitCode != null || child.signalCode != null)) {
+						await flushStderrForAddrInUse(child, startup.signal);
+					}
+					if (httpFailed && attempt + 1 < maxAttempts && serverAddrInUse.has(child) && !quitting && !startup.signal.aborted) {
+						if (serverProcess === child) {
+							serverProcess = null;
+							killServerSync(child, { platform: process.platform });
+						}
+						log(`port ${serverPort} hit EADDRINUSE — retrying on ephemeral port`);
+						continue;
+					}
+					throw error;
+				}
 			}
-			log(`startup: server spawned (+${Date.now() - startupOrigin}ms)`);
-			await Promise.all([
-				waitUntilUp(url, 150, { signal: startup.signal, child }).then((v) => {
-					if (!quitting && !startup.signal.aborted) log(`startup: first HTTP ready (+${Date.now() - startupOrigin}ms)`);
-					return v;
-				}),
-				subscriptions.ready.then((v) => {
-					if (!quitting && !startup.signal.aborted) log(`startup: subscriptions ready (+${Date.now() - startupOrigin}ms)`);
-					return v;
-				}),
-			]);
 			if (quitting || startup.signal.aborted) {
-				killServer();
+				if (!shutdownPromise) killServer();
 				return;
 			}
 			log(`startup: server ready (+${Date.now() - startupOrigin}ms)`);

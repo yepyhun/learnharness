@@ -1,5 +1,6 @@
 /** Packaged shell startup reliability and the REAL main-process boot path, without a display. */
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import * as http from "node:http";
@@ -39,8 +40,9 @@ class FakeChild extends EventEmitter {
 type BootOptions = {
 	singleInstanceLock?: boolean;
 	port?: number;
+	retryPorts?: number[];
 	netError?: Error;
-	onSpawn?: (child: FakeChild, port: string) => void;
+	onSpawn?: (child: FakeChild, port: string, env: Record<string, string>) => void;
 	onAppendFileSync?: (file: string, data: string) => void;
 	onCreateWriteStream?: (file: string) => { write: (chunk: string) => void; end: () => void; on: () => void; destroyed: boolean };
 };
@@ -50,9 +52,13 @@ function bootPackaged(options: BootOptions = {}) {
 	const exits: number[] = [];
 	const logs: string[] = [];
 	const children: FakeChild[] = [];
+	const spawnedWindows: FakeWindow[] = [];
 	const timers: { delay: number; unrefd: boolean; handle: ReturnType<typeof setTimeout> }[] = [];
 	let chatgptClosed = 0;
 	let subscriptionsClosed = 0;
+	let beforeSendHeaders:
+		| ((details: Record<string, unknown>, cb: (result: { requestHeaders: Record<string, string> }) => void) => void)
+		| null = null;
 	let resolveExit!: (code: number) => void;
 	const exitPromise = new Promise<number>(resolve => { resolveExit = resolve; });
 
@@ -76,11 +82,21 @@ function bootPackaged(options: BootOptions = {}) {
 		static getAllWindows() { return []; }
 		static fromWebContents() { return undefined; }
 		webContents = Object.assign(new EventEmitter(), {
+			id: 1,
+			mainFrame: { url: "" },
 			setWindowOpenHandler() {},
 			send() {},
 			getZoomFactor: () => 1,
+			isDestroyed: () => false,
 		});
-		loadURL(url: string) { windows.push(url); }
+		constructor() {
+			super();
+			spawnedWindows.push(this);
+		}
+		loadURL(url: string) {
+			this.webContents.mainFrame.url = url;
+			windows.push(url);
+		}
 		isDestroyed() { return false; }
 		show() {}
 	}
@@ -95,7 +111,14 @@ function bootPackaged(options: BootOptions = {}) {
 			defaultSession: {
 				setPermissionRequestHandler() {},
 				setPermissionCheckHandler() {},
-				webRequest: { onBeforeSendHeaders() {} },
+				webRequest: {
+					onBeforeSendHeaders(
+						_filter: unknown,
+						listener: (details: Record<string, unknown>, cb: (result: { requestHeaders: Record<string, string> }) => void) => void,
+					) {
+						beforeSendHeaders = listener;
+					},
+				},
 			},
 		},
 		shell: { openExternal: async () => {} },
@@ -114,6 +137,7 @@ function bootPackaged(options: BootOptions = {}) {
 		return handle;
 	};
 
+	const retryQueue = [...(options.retryPorts ?? [])];
 	const netOverride = options.netError
 		? {
 			createServer: () => {
@@ -124,13 +148,16 @@ function bootPackaged(options: BootOptions = {}) {
 				return srv;
 			},
 		}
-		: options.port !== undefined
+		: options.port !== undefined || options.retryPorts !== undefined
 			? {
-				createServer: () => Object.assign(new EventEmitter(), {
-					listen(_port: number, _host: string, cb: () => void) { cb(); },
-					address: () => ({ port: options.port }),
-					close(cb: () => void) { cb(); },
-				}),
+				createServer: () => {
+					const assigned = retryQueue.length > 0 ? retryQueue.shift()! : options.port;
+					return Object.assign(new EventEmitter(), {
+						listen(_port: number, _host: string, cb: () => void) { cb(); },
+						address: () => ({ port: assigned }),
+						close(cb: () => void) { cb(); },
+					});
+				},
 			}
 			: undefined;
 
@@ -179,7 +206,7 @@ function bootPackaged(options: BootOptions = {}) {
 					spawn: (_cmd: string, _args: string[], spawnOpts?: { env?: Record<string, string> }) => {
 						const child = new FakeChild();
 						children.push(child);
-						options.onSpawn?.(child, spawnOpts?.env?.PORT ?? "");
+						options.onSpawn?.(child, spawnOpts?.env?.PORT ?? "", spawnOpts?.env ?? {});
 						return child;
 					},
 				};
@@ -237,6 +264,7 @@ function bootPackaged(options: BootOptions = {}) {
 	return {
 		app,
 		windows,
+		spawnedWindows,
 		exits,
 		logs,
 		children,
@@ -245,6 +273,7 @@ function bootPackaged(options: BootOptions = {}) {
 		done,
 		exitPromise,
 		cleanupTimers,
+		get beforeSendHeaders() { return beforeSendHeaders; },
 		get chatgptClosed() { return chatgptClosed; },
 		get subscriptionsClosed() { return subscriptionsClosed; },
 		serverProcess: () => runInNewContext("serverProcess", context),
@@ -408,10 +437,33 @@ describe("packaged Electron startup reliability", () => {
 	});
 
 	it("opens the window once the packaged server responds and cleans up temporary listeners", async () => {
-		await endpoint((_req, res) => { res.writeHead(200); res.end("ok"); }, async (port, url) => {
-			const f = bootPackaged({ port });
+		let spawnedSecret = "";
+		const healthPaths: string[] = [];
+		await endpoint((req, res) => {
+			if (req.url === "/api/health") {
+				healthPaths.push(req.url);
+				if (spawnedSecret && req.headers["x-learnharness-desktop"] === spawnedSecret) {
+					const proof = createHmac("sha256", spawnedSecret).update("lh-health").digest("hex");
+					res.writeHead(200, { "content-type": "application/json", "x-learnharness-instance": proof });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(403);
+				res.end("forbidden");
+				return;
+			}
+			res.writeHead(200);
+			res.end("ok");
+		}, async (port, url) => {
+			const f = bootPackaged({
+				port,
+				onSpawn(_child, _port, env) {
+					spawnedSecret = env.LH_DESKTOP_API_SECRET ?? "";
+				},
+			});
 			try {
 				await f.done;
+				assert.deepEqual(healthPaths, ["/api/health"]);
 				assert.deepEqual(f.windows, [url]);
 				assert.deepEqual(f.exits, []);
 				assert.equal(f.app.listenerCount("before-quit"), 2);
@@ -424,6 +476,124 @@ describe("packaged Electron startup reliability", () => {
 				f.cleanupTimers();
 			}
 		});
+	});
+
+	it("rejects a foreign 200 server without instance proof and retries on an ephemeral port after EADDRINUSE", async () => {
+		let foreignRequests = 0;
+		let ownRequests = 0;
+		let spawnedSecret = "";
+		const spawnedPorts: string[] = [];
+		let foreignHit!: () => void;
+		const foreignProbed = new Promise<void>(resolve => { foreignHit = resolve; });
+
+		await endpoint((_req, res) => {
+			foreignRequests++;
+			foreignHit();
+			// Foreign HTTP server responds 200 OK without a valid x-learnharness-instance HMAC.
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ ok: true }));
+		}, async (foreignPort, foreignUrl, foreignIdle) => {
+			await endpoint((req, res) => {
+				ownRequests++;
+				if (req.url === "/api/health" && spawnedSecret && req.headers["x-learnharness-desktop"] === spawnedSecret) {
+					const proof = createHmac("sha256", spawnedSecret).update("lh-health").digest("hex");
+					res.writeHead(200, { "content-type": "application/json", "x-learnharness-instance": proof });
+					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				res.writeHead(403);
+				res.end("forbidden");
+			}, async (ephemeralPort, ephemeralUrl, ownIdle) => {
+				const f = bootPackaged({
+					port: foreignPort,
+					retryPorts: [ephemeralPort],
+					onSpawn(child, port, env) {
+						spawnedPorts.push(port);
+						spawnedSecret = env.LH_DESKTOP_API_SECRET ?? "";
+						if (spawnedPorts.length === 1) {
+							void foreignProbed.then(() => {
+								child.stderr.emit("data", Buffer.from(`Error: listen EADDRINUSE: address already in use 127.0.0.1:${foreignPort}\n`));
+								child.exitCode = 1;
+								child.emit("exit", 1, null);
+							});
+						}
+					},
+				});
+				try {
+					await f.done;
+					assert.ok(foreignRequests >= 1, "waitUntilUp must have probed the foreign server and rejected its unauthenticated 200");
+					assert.equal(ownRequests, 1);
+					assert.deepEqual(spawnedPorts, [String(foreignPort), String(ephemeralPort)]);
+					assert.deepEqual(f.windows, [ephemeralUrl]);
+					assert.deepEqual(f.exits, []);
+					assert.equal(f.chatgptClosed, 0, "chatgpt manager must stay alive across EADDRINUSE retry");
+					assert.equal(f.subscriptionsClosed, 0, "subscriptions manager must stay alive across EADDRINUSE retry");
+					assert.ok(
+						f.logs.some(line => line.includes(`port ${foreignPort} hit EADDRINUSE — retrying on ephemeral port`)),
+						"must log the EADDRINUSE ephemeral-port retry",
+					);
+					assert.ok(f.beforeSendHeaders, "onBeforeSendHeaders must be registered");
+					const win = f.spawnedWindows[0]!;
+					let ownHeaders: Record<string, string> = {};
+					f.beforeSendHeaders!(
+						{
+							url: `${ephemeralUrl}/api/settings`,
+							webContentsId: win.webContents.id,
+							webContents: win.webContents,
+							frame: win.webContents.mainFrame,
+							initiatorOrigin: ephemeralUrl,
+							requestHeaders: {},
+						},
+						(res) => { ownHeaders = res.requestHeaders; },
+					);
+					assert.equal(ownHeaders["x-learnharness-desktop"], spawnedSecret, "onBeforeSendHeaders must track the updated retry origin");
+					let staleHeaders: Record<string, string> = {};
+					f.beforeSendHeaders!(
+						{
+							url: `${foreignUrl}/api/settings`,
+							webContentsId: win.webContents.id,
+							webContents: win.webContents,
+							frame: win.webContents.mainFrame,
+							initiatorOrigin: ephemeralUrl,
+							requestHeaders: { "x-learnharness-desktop": spawnedSecret },
+						},
+						(res) => { staleHeaders = res.requestHeaders; },
+					);
+					assert.equal(staleHeaders["x-learnharness-desktop"], undefined, "onBeforeSendHeaders must strip capability on the stale port");
+					await foreignIdle();
+					await ownIdle();
+				} finally {
+					f.cleanupTimers();
+				}
+			});
+		});
+	});
+
+	it("fails fatally and closes managers after exhausting all 3 EADDRINUSE retry attempts", async () => {
+		const spawnedPorts: string[] = [];
+		const f = bootPackaged({
+			port: 43127,
+			retryPorts: [43128, 43129],
+			onSpawn(child, port) {
+				spawnedPorts.push(port);
+				queueMicrotask(() => {
+					child.stderr.emit("data", Buffer.from(`Error: listen EADDRINUSE: address already in use 127.0.0.1:${port}\n`));
+					child.exitCode = 1;
+					child.emit("exit", 1, null);
+				});
+			},
+		});
+		try {
+			await f.done;
+			assert.deepEqual(spawnedPorts, ["43127", "43128", "43129"]);
+			assert.deepEqual(f.windows, []);
+			assert.deepEqual(f.exits, [1]);
+			assert.ok(f.chatgptClosed >= 1);
+			assert.ok(f.subscriptionsClosed >= 1);
+			assert.ok(f.logs.some(line => /packaged server startup failed:.*code=1/.test(line)));
+		} finally {
+			f.cleanupTimers();
+		}
 	});
 
 	it("writes fatal startup diagnostics synchronously via appendFileSync and closes logStream on before-quit (#868)", async () => {

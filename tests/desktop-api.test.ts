@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { NextRequest } from "next/server";
 // Installed Next 16.3.2 retains the old test-helper export despite proxy.md's new name.
 import { unstable_doesMiddlewareMatch as unstable_doesProxyMatch } from "next/experimental/testing/server";
+import { GET as healthGET } from "../app/api/health/route.ts";
 import { desktopAPIAuthorized } from "../src/server/desktop-access.ts";
 import { proxy, config } from "../proxy.ts";
 import { browserServiceSpawnEnv } from "../src/agent/subagents/headless.ts";
@@ -91,4 +93,58 @@ test("renderer controls have no lease or general token bridge, and require the t
 	mainFrame.url = "https://thirdparty.invalid/";
 	assert(!trustedSender({ sender: contents, senderFrame: mainFrame }, origin, BrowserWindow));
 	assert.equal(browserServiceSpawnEnv({ LH_DESKTOP_API_SECRET: secret, LH_DESKTOP_SERVER: "1" }).LH_DESKTOP_API_SECRET, undefined);
+});
+
+test("/api/health enforces desktop proxy auth, emits HMAC instance proof in desktop mode, and stays open in browser-only mode", async () => {
+	assert(unstable_doesProxyMatch({ config, nextConfig: {}, url: origin + "/api/health" }));
+	const originalMarker = process.env.LH_DESKTOP_SERVER;
+	const originalSecret = process.env.LH_DESKTOP_API_SECRET;
+	try {
+		// Desktop mode: proxy rejects missing/wrong header with 403; valid header passes through and GET emits HMAC proof.
+		process.env.LH_DESKTOP_SERVER = "1";
+		process.env.LH_DESKTOP_API_SECRET = secret;
+		const refused = proxy(new NextRequest(origin + "/api/health", { method: "GET" }));
+		assert.equal(refused.status, 403);
+		assert.equal(refused.headers.get("cache-control"), "no-store");
+		assert.equal(
+			proxy(new NextRequest(origin + "/api/health", { method: "GET", headers: { [HEADER]: "wrong" } })).status,
+			403,
+		);
+		assert.equal(
+			proxy(new NextRequest(origin + "/api/health", { method: "GET", headers: { [HEADER]: secret } })).headers.get("x-middleware-next"),
+			"1",
+		);
+		const desktopRes = healthGET();
+		const expectedProof = createHmac("sha256", secret).update("lh-health").digest("hex");
+		assert.equal(desktopRes.status, 200);
+		assert.equal(desktopRes.headers.get("cache-control"), "no-store");
+		assert.equal(desktopRes.headers.get("x-learnharness-instance"), expectedProof);
+		assert.notEqual(desktopRes.headers.get("x-learnharness-instance"), secret);
+		assert.deepEqual(await desktopRes.json(), { ok: true });
+
+		// Desktop mode with undersized secret must not emit an instance header.
+		process.env.LH_DESKTOP_API_SECRET = "short";
+		assert.equal(
+			proxy(new NextRequest(origin + "/api/health", { method: "GET", headers: { [HEADER]: "short" } })).status,
+			403,
+		);
+		const shortSecretRes = healthGET();
+		assert.equal(shortSecretRes.headers.get("x-learnharness-instance"), null);
+
+		// Browser-only mode: open 200 without instance header.
+		delete process.env.LH_DESKTOP_SERVER;
+		delete process.env.LH_DESKTOP_API_SECRET;
+		assert.equal(
+			proxy(new NextRequest(origin + "/api/health", { method: "GET" })).headers.get("x-middleware-next"),
+			"1",
+		);
+		const browserRes = healthGET();
+		assert.equal(browserRes.status, 200);
+		assert.equal(browserRes.headers.get("cache-control"), "no-store");
+		assert.equal(browserRes.headers.get("x-learnharness-instance"), null);
+		assert.deepEqual(await browserRes.json(), { ok: true });
+	} finally {
+		if (originalMarker === undefined) delete process.env.LH_DESKTOP_SERVER; else process.env.LH_DESKTOP_SERVER = originalMarker;
+		if (originalSecret === undefined) delete process.env.LH_DESKTOP_API_SECRET; else process.env.LH_DESKTOP_API_SECRET = originalSecret;
+	}
 });
