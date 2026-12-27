@@ -7,19 +7,26 @@ test("T3: case-insensitive buildAgyEnv & externalCliEnv strip secret/GCP/Vertex/
 	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("ELECTRON_RUN_AS_NODE"));
 	assert.ok(AGY_STRIPPED_ENV_KEYS.includes("GOOGLE_CLOUD_PROJECT"));
 
-	// Case-insensitive externalCliEnv test
+	// externalCliEnv: exact-case fillGap stripping on POSIX (case-insensitive on win32),
+	// and case-insensitive desktop/Electron flag stripping on all platforms.
 	const rec = authEnvRecord();
 	rec.fillGap.add("OPENAI_API_KEY");
 	t.after(() => { rec.fillGap.delete("OPENAI_API_KEY"); });
 	const ext = externalCliEnv({
-		openai_api_key: "leaked-fillgap",
+		OPENAI_API_KEY: "leaked-fillgap",
+		openai_api_key: "distinct-case-posix",
 		lh_desktop_api_secret: "secret",
 		Lh_Desktop_Server: "1",
+		Electron_Run_As_Node: "1",
+		Chrome_Crashpad_Pipe_Name: "pipe",
 		KEEP_ME: "yes",
 	});
-	assert.equal(ext.openai_api_key, undefined);
+	assert.equal(ext.OPENAI_API_KEY, undefined);
+	assert.equal(ext.openai_api_key, process.platform === "win32" ? undefined : "distinct-case-posix");
 	assert.equal(ext.lh_desktop_api_secret, undefined);
 	assert.equal(ext.Lh_Desktop_Server, undefined);
+	assert.equal(ext.Electron_Run_As_Node, undefined);
+	assert.equal(ext.Chrome_Crashpad_Pipe_Name, undefined);
 	assert.equal(ext.KEEP_ME, "yes");
 
 	// Mixed-case buildAgyEnv stripping + AGY_CLI_DISABLE_AUTO_UPDATE without injecting SSH_CONNECTION

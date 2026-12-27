@@ -269,6 +269,8 @@ describe("chat server render (React development build)", () => {
 			const { document } = parseHTML(renderChat(messages));
 			const header = document.querySelector("header [data-plugin-chrome-title]")?.closest("header");
 			assert.ok(header);
+			// Exclude the intentional "Skip probing" action button while asserting no passive phase badge renders.
+			header.querySelector('[data-testid="skip-probing"]')?.remove();
 			assert.doesNotMatch(header.textContent, /Probing|Planning|Teaching/i);
 			const cuts = document.querySelectorAll('[data-page-main-body] [data-testid^="phase-divider-"]');
 			assert.deepEqual([...cuts].map(cut => cut.textContent), dividers);
