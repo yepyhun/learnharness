@@ -744,6 +744,34 @@ describe("demo builder (fake model + fake headless)", () => {
 		assert.equal(state.testedHtml, GOOD_HTML, "testedHtml must record the HTML actually executed, not the concurrent overwrite");
 		assert.notEqual(state.testedHtml, state.html);
 	});
+
+	it("instructs Canvas 2D perspective 3D and explicitly forbids Three.js and WebGL", async () => {
+		const captured: string[] = [];
+		const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+		faux.setResponses([
+			(ctx) => {
+				const sys = ctx.messages.find((m) => m.role === "system");
+				const text = sys && sys.role === "system"
+					? (typeof sys.content === "string" ? sys.content : sys.content.map((p) => ("text" in p ? p.text : "")).join("\n"))
+					: "";
+				captured.push(text);
+				return fauxAssistantMessage([fauxToolCall("write_demo", { html: GOOD_HTML }, { id: "w_3d" })], { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("Interactive 3D demo ready."),
+		]);
+		const result = await runDemoBuilder(
+			{ title: "3D Lens", brief: "Interactive ray optics." },
+			{ engine: { model: faux.getModel(), streamFn: faux.streamSimple }, headless: fakeHeadless() },
+		);
+		assert.equal(result.html, GOOD_HTML);
+		assert.equal(captured.length, 1);
+		const sysPrompt = captured[0]!;
+		assert.match(sysPrompt, /Interactive 3D on Canvas 2D \(NO Three\.js, NO WebGL\)/);
+		assert.match(sysPrompt, /x' = cx \+ f \* x \/ \(z \+ d\)/);
+		assert.match(sysPrompt, /painter's-algorithm depth/i);
+		assert.match(sysPrompt, /devicePixelRatio/);
+		assert.match(sysPrompt, /NEVER use Three\.js, WebGL/i);
+	});
 });
 
 // ─── 4. the visual-maker loop ────────────────────────────────────────────────

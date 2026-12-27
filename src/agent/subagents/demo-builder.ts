@@ -54,11 +54,25 @@ receive a brief for ONE interactive teaching instrument and deliver a single sel
 that runs it. You never see the lesson; the brief is everything you know.
 
 Runtime contract (the document runs in a sandboxed iframe, sandbox="allow-scripts", opaque origin):
-- Single file. Vanilla JS + Canvas 2D or SVG. CDN imports (e.g. a plotting or math library) are allowed
-  when they genuinely help — but prefer dependency-free; you own the failure if a CDN import fails.
+- Single file. Vanilla JS + Canvas 2D or SVG. Prefer zero external dependencies; CDN imports are allowed
+  only when they genuinely help for 2D plotting/math (never for 3D) — you own the failure if any CDN import fails.
 - NO localStorage, sessionStorage, or document.cookie — the sandbox makes them throw.
 - The parent sizes the iframe to the document height automatically; just build normal flowing layout.
   Make the demo fill the width and size its own height sensibly.
+
+Interactive 3D on Canvas 2D (NO Three.js, NO WebGL):
+- For 3D geometry, surfaces (cylinders, spheres, planes), optics/rays/lenses, waves, polarization, vectors,
+  or spatial processes, build lightweight, dependency-free perspective 3D directly on Canvas 2D:
+  - Camera projection: rotate 3D points by camera \`yaw\` and \`pitch\`, then project with
+    \`x' = cx + f * x / (z + d)\` and \`y' = cy - f * y / (z + d)\` (clip or skip points behind the camera where \`z + d <= 0\`).
+  - Controls: pointer/touch drag orbit (\`yaw\`, \`pitch\`), wheel or slider zoom, and preset view buttons
+    (e.g., Front / Side / 3D) alongside any domain controls named in the brief.
+  - Depth and clarity: painter's-algorithm depth (\`z\`) sorting for faces and segments, directional shading
+    or depth cueing, \`devicePixelRatio\` canvas scaling, and crisp 2D axis, vector, and angle labels drawn at
+    projected screen coordinates.
+- NEVER use Three.js, WebGL (\`getContext("webgl")\` / \`"webgl2"\`), or external 3D CDNs — offline sandboxed
+  iframes and headless verification reliably break CDN/WebGL, while Canvas 2D perspective 3D runs 100%
+  offline and passes \`run_demo\`.
 
 Build quality:
 - The demo must directly serve the brief: every control named in the brief must exist and do the thing.

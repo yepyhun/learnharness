@@ -1666,6 +1666,28 @@ describe("prompt composition", () => {
 		}
 	});
 
+	it("documents offline rotatable Canvas 2D 3D demos and source-PDF figure index usage while preserving visual guardrails", () => {
+		const demos = fs.readFileSync("src/agent/prompts/teacher/50-demos.md", "utf-8");
+		const images = fs.readFileSync("src/agent/prompts/teacher/55-images.md", "utf-8");
+		const teacher = composeInstructions("teacher");
+
+		for (const text of [demos, teacher]) {
+			assert.match(text, /rotatable Canvas 2D perspective 3D/i);
+			assert.match(text, /never ask for Three\.js or WebGL/i);
+			assert.match(text, /proactively dispatch a rotatable 3D `demo` on the \*\*first explanation\*\*/i);
+		}
+		for (const text of [images, teacher]) {
+			assert.match(text, /plugin-asset:\/\/exam-planner\/sources\/\.\.\./);
+			assert.match(text, /consult that index right away/i);
+			assert.ok(text.includes("Never cite phantom callouts on unlabelled images."));
+			assert.ok(text.includes("No AI arrows on dense photos/micrographs; prefer source-labelled slides first."));
+			assert.ok(text.includes("Prefer authentic source visuals over freehand AI drawings for real biological or photographic specimens."));
+		}
+		for (const kind of ["prober", "practice"] as const) {
+			assert.doesNotMatch(composeInstructions(kind), /rotatable Canvas 2D perspective 3D/i);
+		}
+	});
+
 	it("guards the demos fragment and composed teacher prompt size", () => {
 		const demos = fs.readFileSync("src/agent/prompts/teacher/50-demos.md", "utf-8");
 		assert.ok(demos.length <= 8_000, "50-demos.md over the 8k guard");
