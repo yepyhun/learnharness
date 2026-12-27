@@ -72,6 +72,40 @@ export interface DerivedPlanStatuses {
 	visited: ReadonlySet<string>;
 }
 
+export interface PlanProgressSummary {
+	reached: number;
+	visited: number;
+	total: number;
+	currentId: string | null;
+	currentTitle: string | null;
+}
+
+/** Compact progress view derived purely from the latest plan tree and transcript. */
+export function summarizePlanProgress(
+	tree: PlanTree | null | undefined,
+	messages: readonly PartsCarrier[],
+): PlanProgressSummary | null {
+	if (!tree || tree.nodes.length === 0) return null;
+	const statuses = derivePlanStatuses(tree, messages);
+	let reached = 0;
+	let visited = 0;
+	for (const node of tree.nodes) {
+		const isVisited = statuses.visited.has(node.id);
+		if (isVisited) visited++;
+		if (node.id === statuses.current || isVisited) reached++;
+	}
+	const currentTitle = statuses.current
+		? (tree.nodes.find((node) => node.id === statuses.current)?.title ?? null)
+		: null;
+	return {
+		reached,
+		visited,
+		total: tree.nodes.length,
+		currentId: statuses.current,
+		currentTitle,
+	};
+}
+
 /** Statuses of a node: the derived view the plan panel should render. */
 export function derivedNodeStatus(statuses: DerivedPlanStatuses, nodeId: string): PlanNodeStatus {
 	if (statuses.current === nodeId) return "current";

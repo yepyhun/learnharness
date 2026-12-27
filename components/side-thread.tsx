@@ -2,7 +2,7 @@
 
 import { mouseFocusedControl } from "./enter-submits";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowRight, CornerDownLeft, MessageCircleQuestion, Mic, Square } from "lucide-react";
+import { ArrowRight, Box, CornerDownLeft, ImageIcon, Loader2, MessageCircleQuestion, Mic, Square } from "lucide-react";
 import { actionForBinding, collectCitations, eventBinding, focusKeepsKey, isAntigravitySideContinuationUnavailable, SIDE_QUOTE_MAX_CHARS, SIDE_QUESTION_MAX_CHARS, type PluginInlineDecoratorScope, type TextSelector, type TutorCitation } from "@/src/core";
 import { rmsToMeter, type Dictation, type DictationPhase } from "./dictation";
 import { CitationActionsContext, InlineMathText } from "./citation-chip";
@@ -37,6 +37,17 @@ export function createSideQuestionActions({ open }: { open: (args: SideThreadOpe
 export function sideThreadPlaceholder(state: SideThreadState): string {
 	return state.pendingPassage ? "Ask about this passage…" : state.messages.length ? "Ask a follow-up…" : "Ask a side question…";
 }
+export type SideArtifactKind = "demo" | "visual";
+
+export interface SideArtifactStatus {
+	jobId?: string;
+	kind: SideArtifactKind;
+	status: "running" | "done" | "error";
+	activity?: string;
+	error?: string;
+	title?: string;
+}
+
 export interface SideThreadHandlers {
 	dictation?: { phase: DictationPhase; active: boolean; blocked: boolean; error: string | null; levelRef?: { current: number }; toggle: () => void; finish: () => Promise<void>; controlRef?: Dictation["controlRef"] };
 	decorationScope?: PluginInlineDecoratorScope;
@@ -50,6 +61,8 @@ export interface SideThreadHandlers {
 	onFloat: () => void;
 	onClose: () => void;
 	onCurrentStep?: () => void;
+	onCreateArtifact?: (kind: SideArtifactKind, messageId: string) => void;
+	sideArtifacts?: Readonly<Record<string, SideArtifactStatus>>;
 }
 function Passage({ text, chatId, sourceMessageId, selector, citation: savedCitation }: { text: string; chatId?: string; sourceMessageId?: string; selector?: Omit<TextSelector, "text">; citation?: TutorCitation }) {
 	const actions = useContext(CitationActionsContext);
@@ -76,7 +89,7 @@ function SideInputMeter({ levelRef }: { levelRef?: { current: number } }) {
 
 /** #451's companion body, rendering the durable raw messages supplied by
  * #487's service. There is no sharing toggle, generated note, or deletion. */
-export function SideThreadBody({ state, chatId, decorationScope, draft, readDraft, dictation, onDraftChange, readOnlyReason, onAsk, onStop, onExpand, onFloat, onClose, onCurrentStep, onDragStart }: {
+export function SideThreadBody({ state, chatId, decorationScope, draft, readDraft, dictation, onDraftChange, readOnlyReason, onAsk, onStop, onExpand, onFloat, onClose, onCurrentStep, onCreateArtifact, sideArtifacts, onDragStart }: {
 	state: SideThreadState; chatId?: string; onDragStart?: (event: React.PointerEvent<HTMLElement>) => void;
 } & SideThreadHandlers) {
 	const controller = useOptionalInteractionLayers();
@@ -151,7 +164,101 @@ export function SideThreadBody({ state, chatId, decorationScope, draft, readDraf
 							{message.quotes?.map((quote, index) => <Passage key={index} text={quote} citation={collectCitations(message.quoteCitations?.[index] ?? "")[0]?.citation} />)}
 							{message.role === "user" ? <p className="whitespace-pre-wrap font-medium">{message.text}</p> : message.text.trim() ? <>
 								<MessageResponse decorationScope={decorationScope}>{message.text}</MessageResponse>
-								<div className="flex justify-end"><CopyResponseButton getText={() => message.text} /></div>
+								{onCreateArtifact ? (() => {
+									const demoStatus = sideArtifacts?.[`${message.id}:demo`];
+									const visualStatus = sideArtifacts?.[`${message.id}:visual`];
+									const artifactError = demoStatus?.status === "error"
+										? demoStatus.error
+										: visualStatus?.status === "error"
+											? visualStatus.error
+											: undefined;
+									return <>
+										<div className="flex flex-wrap items-center justify-end gap-1.5 font-ui">
+											<button
+												type="button"
+												data-testid="side-artifact-demo"
+												data-artifact-status={demoStatus?.status ?? "idle"}
+												disabled={demoStatus?.status === "running" || (demoStatus?.status !== "done" && readOnlyReason != null)}
+												aria-label={demoStatus?.status === "done"
+													? `Open ${demoStatus.title ?? "3D Demo"} in right panel`
+													: demoStatus?.status === "running"
+														? "Building 3D Demo"
+														: demoStatus?.status === "error"
+															? "Retry 3D Demo"
+															: "Create 3D Demo"}
+												title={demoStatus?.status === "done"
+													? `Open "${demoStatus.title ?? "3D Demo"}" in right panel`
+													: demoStatus?.status === "error"
+														? (demoStatus.error ?? "Demo failed — click to retry")
+														: "Build an interactive 3D demo in the right panel"}
+												onClick={() => onCreateArtifact("demo", message.id)}
+												className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors disabled:cursor-default disabled:opacity-50 ${
+													demoStatus?.status === "done"
+														? "border-primary/40 bg-primary/10 text-foreground hover:bg-primary/15"
+														: demoStatus?.status === "error"
+															? "border-destructive/40 text-destructive hover:bg-destructive/10"
+															: "border-border/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground"
+												}`}
+											>
+												{demoStatus?.status === "running"
+													? <Loader2 aria-hidden="true" className="size-3 shrink-0 animate-spin" />
+													: <Box aria-hidden="true" className="size-3 shrink-0" />}
+												<span className={demoStatus?.status === "running" ? "max-w-[16ch] truncate" : undefined}>
+													{demoStatus?.status === "running"
+														? (demoStatus.activity || "Building demo…")
+														: demoStatus?.status === "done"
+															? "Open 3D Demo"
+															: demoStatus?.status === "error"
+																? "Retry 3D Demo"
+																: "3D Demo"}
+												</span>
+											</button>
+											<button
+												type="button"
+												data-testid="side-artifact-visual"
+												data-artifact-status={visualStatus?.status ?? "idle"}
+												disabled={visualStatus?.status === "running" || (visualStatus?.status !== "done" && readOnlyReason != null)}
+												aria-label={visualStatus?.status === "done"
+													? "Open Visual"
+													: visualStatus?.status === "running"
+														? "Drawing Visual"
+														: visualStatus?.status === "error"
+															? "Retry Visual"
+															: "Create Visual"}
+												title={visualStatus?.status === "done"
+													? "Open generated visual"
+													: visualStatus?.status === "error"
+														? (visualStatus.error ?? "Visual failed — click to retry")
+														: "Generate a static SVG visual"}
+												onClick={() => onCreateArtifact("visual", message.id)}
+												className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors disabled:cursor-default disabled:opacity-50 ${
+													visualStatus?.status === "done"
+														? "border-primary/40 bg-primary/10 text-foreground hover:bg-primary/15"
+														: visualStatus?.status === "error"
+															? "border-destructive/40 text-destructive hover:bg-destructive/10"
+															: "border-border/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground"
+												}`}
+											>
+												{visualStatus?.status === "running"
+													? <Loader2 aria-hidden="true" className="size-3 shrink-0 animate-spin" />
+													: <ImageIcon aria-hidden="true" className="size-3 shrink-0" />}
+												<span className={visualStatus?.status === "running" ? "max-w-[16ch] truncate" : undefined}>
+													{visualStatus?.status === "running"
+														? (visualStatus.activity || "Drawing visual…")
+														: visualStatus?.status === "done"
+															? "Open Visual"
+															: visualStatus?.status === "error"
+																? "Retry Visual"
+																: "Visual"}
+												</span>
+											</button>
+											<CopyResponseButton getText={() => message.text} />
+										</div>
+										{artifactError && <p role="alert" className="font-ui text-xs text-destructive [overflow-wrap:anywhere]">{artifactError}</p>}
+									</>;
+								})() : (
+									<div className="flex justify-end"><CopyResponseButton getText={() => message.text} /></div>
+								)}
 							</> : null}
 							{message.stopped && <span className="font-ui text-xs text-muted-foreground">Stopped</span>}
 							{message.error && <span role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{isAntigravitySideContinuationUnavailable(message.error)

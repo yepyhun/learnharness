@@ -68,7 +68,8 @@ import { beginTurn, endTurn, isTurnOwner, isTurnRunning } from "./turn-liveness.
 import { claimPreparingTurn, type TurnPreparation } from "./turn-preparation.ts";
 import { chatDeletionReserved, deletionPendingResponse } from "./chat-deletion-reservation.ts";
 import { applyParkedDismissal } from "./dismissal-park.ts";
-import { sideConversationEntries } from "../core/side-chat.ts";
+import { randomUUID } from "node:crypto";
+import { sideConversationEntries, sideSegmentProse } from "../core/side-chat.ts";
 import { sideChats, type SideChatService } from "./side-chat.ts";
 import { createSessionMemory } from "./session-query/evidence.ts";
 import { ANTIGRAVITY_SIDE_CONTEXT_BUDGET_ERROR, SIDE_CONTEXT_BUDGET_ERROR, nativeSideBudget, sideBudgetRetryDrops, sideContextWindow } from "./side-context-budget.ts";
@@ -95,7 +96,7 @@ import {
 	type TurnInput,
 } from "../core/input-events.ts";
 import { buildProbeHandoffSteer, steerDelivered } from "../core/contracts.ts";
-import type { CallUsage, ChatRecord } from "../core/contracts.ts";
+import type { CallUsage, ChatRecord, DemoToolInput, JobRecord, SideChatMessage, SideChatThread, VisualToolInput } from "../core/contracts.ts";
 
 /**
  * One chat turn over the server-owned native record. Framework-free (plain
@@ -1520,4 +1521,272 @@ export async function handleChatInput(
 			}
 		}
 	}
+}
+
+// ─── Side-chat 1-click artifact dispatch (silent delivery, zero LLM calls) ───
+
+export type SideArtifactKind = "demo" | "visual";
+
+export interface DispatchSideArtifactOptions {
+	kind: SideArtifactKind;
+	messageId?: string;
+}
+
+export interface DispatchSideArtifactSuccess {
+	ok: true;
+	jobId: string;
+	kind: SideArtifactKind;
+	title: string;
+	status: "running";
+}
+
+export interface DispatchSideArtifactFailure {
+	ok: false;
+	status: 400 | 404 | 409;
+	error: string;
+	response?: Response;
+}
+
+export type DispatchSideArtifactResult = DispatchSideArtifactSuccess | DispatchSideArtifactFailure;
+
+export interface SideArtifactJobView {
+	id: string;
+	kind: SideArtifactKind;
+	toolCallId: string;
+	status: JobRecord["status"];
+	activity: string;
+	createdAt: string;
+	updatedAt: string;
+	error?: string;
+	result?: unknown;
+}
+
+const SIDE_PLACEHOLDER_ANCHORS = new Set([
+	"This teaching segment and its question.",
+	"This teaching segment and its associated question.",
+]);
+
+function clipText(text: string, max: number): string {
+	const trimmed = text.trim();
+	return trimmed.length > max ? `${trimmed.slice(0, max - 1).trimEnd()}…` : trimmed;
+}
+
+function cleanArtifactTitle(raw: string | undefined): string {
+	if (!raw) return "";
+	const firstLine = raw
+		.replace(/\r\n/g, "\n")
+		.split("\n")
+		.map((line) => line.replace(/^[\s>#*-]+/, "").trim())
+		.find(Boolean) ?? "";
+	const plain = firstLine
+		.replace(/\$\$?([^$]+)\$\$?/g, "$1")
+		.replace(/[`*_~]/g, "")
+		.replace(/\s+/g, " ")
+		.replace(/[?.:!;,]+$/, "")
+		.trim();
+	if (!plain) return "";
+	if (plain.length <= 60) return plain;
+	const cut = plain.slice(0, 59);
+	const boundary = cut.lastIndexOf(" ");
+	return `${(boundary >= 24 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+}
+
+/** Deterministically build `{ title, brief }` for a side-thread artifact job
+ *  from the thread's quotes, target Q&A, and surrounding lesson prose. */
+export function buildSideArtifactSpec(
+	record: Pick<ChatRecord, "title" | "messages">,
+	thread: Pick<SideChatThread, "anchor" | "messages">,
+	opts: DispatchSideArtifactOptions,
+): { title: string; brief: string } {
+	let questionMsg: SideChatMessage | undefined;
+	let answerMsg: SideChatMessage | undefined;
+	const msgs = thread.messages;
+
+	if (opts.messageId) {
+		const idx = msgs.findIndex((m) => m.id === opts.messageId);
+		if (idx >= 0) {
+			const target = msgs[idx]!;
+			if (target.role === "assistant") {
+				answerMsg = target;
+				for (let i = idx - 1; i >= 0; i--) {
+					if (msgs[i]!.role === "user") {
+						questionMsg = msgs[i];
+						break;
+					}
+				}
+			} else {
+				questionMsg = target;
+				for (let i = idx + 1; i < msgs.length; i++) {
+					if (msgs[i]!.role === "assistant" && msgs[i]!.text.trim()) {
+						answerMsg = msgs[i];
+						break;
+					}
+				}
+			}
+		}
+	} else {
+		for (let i = msgs.length - 1; i >= 0; i--) {
+			const m = msgs[i]!;
+			if (!answerMsg && m.role === "assistant" && m.text.trim()) {
+				answerMsg = m;
+			} else if (m.role === "user" && (answerMsg || !questionMsg)) {
+				questionMsg = m;
+				if (answerMsg) break;
+			}
+		}
+	}
+
+	const quoteSet = new Set<string>();
+	const addQuote = (q: string | undefined) => {
+		const trimmed = q?.trim();
+		if (trimmed && !SIDE_PLACEHOLDER_ANCHORS.has(trimmed)) quoteSet.add(trimmed);
+	};
+	for (const q of questionMsg?.quotes ?? []) addQuote(q);
+	if (quoteSet.size === 0) {
+		for (const m of msgs) {
+			for (const q of m.quotes ?? []) addQuote(q);
+		}
+	}
+	addQuote(thread.anchor.blockText);
+	const quotes = [...quoteSet].slice(0, 3);
+
+	const segmentProseRaw = sideSegmentProse(record.messages, thread.anchor.messageId).trim();
+	const segmentProse = SIDE_PLACEHOLDER_ANCHORS.has(segmentProseRaw) ? "" : segmentProseRaw;
+
+	const title =
+		cleanArtifactTitle(questionMsg?.text) ||
+		cleanArtifactTitle(quotes[0]) ||
+		cleanArtifactTitle(answerMsg?.text) ||
+		(record.title && record.title.trim() && record.title.trim().toLowerCase() !== "new session"
+			? cleanArtifactTitle(record.title)
+			: "") ||
+		(opts.kind === "demo" ? "Interactive 3D demo" : "Concept visual");
+
+	const sections: string[] = [];
+	if (opts.kind === "demo") {
+		sections.push(
+			"Build a self-contained interactive teaching demo directly illustrating the concept from the learner's side question and explanation below. " +
+			"Whenever the concept involves 3D space, geometry, optics, waves, vectors, fields, or multi-axis structure, build a rotatable Canvas 2D perspective 3D visualization " +
+			"(mouse/touch drag rotation, zoom, depth sorting, Front/Side/3D view buttons, and live parameter sliders — zero WebGL/Three.js and zero external dependencies). " +
+			"Include clear interactive controls, live numeric readouts, and a clean reset button.",
+		);
+	} else {
+		sections.push(
+			"Author ONE crisp, self-contained static SVG figure directly illustrating the concept from the learner's side question and explanation below. " +
+			"Show exact spatial relationships, proportions, clear legible labels, and key annotations without clutter.",
+		);
+	}
+	if (questionMsg?.text.trim()) {
+		sections.push(`## Learner's side question\n${clipText(questionMsg.text, 600)}`);
+	}
+	if (answerMsg?.text.trim()) {
+		sections.push(`## Side explanation\n${clipText(answerMsg.text, 1400)}`);
+	}
+	if (quotes.length > 0) {
+		sections.push(`## Quoted lesson passage\n${clipText(quotes.join("\n\n---\n\n"), 900)}`);
+	}
+	if (segmentProse && !quotes.some((q) => q === segmentProse)) {
+		sections.push(`## Surrounding lesson context\n${clipText(segmentProse, 1600)}`);
+	}
+
+	return { title, brief: sections.join("\n\n") };
+}
+
+/** Dispatch a silent background `demo` or `visual` job owned by a side thread.
+ *  Never runs an agent loop in side-chat, never mutates `chat.messages`, and
+ *  never wakes the main teacher. */
+export async function dispatchSideArtifactJob(
+	chatId: string,
+	threadId: string,
+	opts: DispatchSideArtifactOptions,
+): Promise<DispatchSideArtifactResult> {
+	if (chatDeletionReserved(chatId)) {
+		return { ok: false, status: 409, error: "This session is being deleted.", response: deletionPendingResponse() };
+	}
+	const saved = stores.chatStore.getChat(chatId);
+	if (!saved) return { ok: false, status: 404, error: "Unknown chat" };
+
+	const sessionKind = await resolveChatSessionKind(saved);
+	if (sessionKind.status === "unavailable") {
+		return {
+			ok: false,
+			status: 409,
+			error: "The saved session kind is unavailable.",
+			response: sessionKindUnavailableResponse(sessionKind),
+		};
+	}
+	if (chatDeletionReserved(chatId)) {
+		return { ok: false, status: 409, error: "This session is being deleted.", response: deletionPendingResponse() };
+	}
+	const record = stores.chatStore.getChat(chatId);
+	if (!record) return { ok: false, status: 404, error: "Unknown chat" };
+	if (!sessionKindStillCurrent(sessionKind, saved, record)) {
+		return sessionKind.status === "native"
+			? { ok: false, status: 409, error: "The saved session changed." }
+			: {
+				ok: false,
+				status: 409,
+				error: "The saved session binding changed or is no longer available.",
+				response: sessionKindUnavailableResponse(sessionKind),
+			};
+	}
+
+	const thread = (record.sideChats ?? []).find((entry) => entry.id === threadId);
+	if (!thread) return { ok: false, status: 404, error: "Unknown side thread" };
+	if (opts.messageId !== undefined && !thread.messages.some((m) => m.id === opts.messageId)) {
+		return { ok: false, status: 404, error: "Unknown side message" };
+	}
+
+	const { title, brief } = buildSideArtifactSpec(record, thread, opts);
+	const input: DemoToolInput | VisualToolInput = opts.kind === "demo" ? { title, brief } : { brief };
+	const toolCallId = `side:${threadId}:${randomUUID().slice(0, 8)}`;
+	const job = stores.jobStore.createJob({
+		kind: opts.kind,
+		chatId,
+		toolCallId,
+		input,
+		activity: opts.kind === "demo" ? "building demo" : "drawing figure",
+	});
+	stores.jobStore.updateJob(job.id, { silentDelivery: true });
+
+	const canUseSession = sessionKind.status === "plugin"
+		? () => !chatDeletionReserved(chatId) && sessionKindStillCurrent(sessionKind, saved, stores.chatStore.getChat(chatId))
+		: undefined;
+	const sessionSignal = sessionKind.status === "plugin" ? sessionKind.signal : undefined;
+	void jobRunner.runJob(job.id, input, canUseSession, sessionSignal);
+
+	return { ok: true, jobId: job.id, kind: opts.kind, title, status: "running" };
+}
+
+function toSideArtifactJobView(job: JobRecord): SideArtifactJobView | null {
+	if (job.kind !== "demo" && job.kind !== "visual") return null;
+	return {
+		id: job.id,
+		kind: job.kind,
+		toolCallId: job.toolCallId,
+		status: job.status,
+		activity: job.activity,
+		createdAt: job.createdAt,
+		updatedAt: job.updatedAt,
+		...(job.error !== undefined ? { error: job.error } : {}),
+		...(job.result !== undefined ? { result: job.result } : {}),
+	};
+}
+
+/** Read a single side-thread artifact job, enforcing `chatId` and `side:<threadId>:` ownership. */
+export function readSideArtifactJob(chatId: string, threadId: string, jobId: string): SideArtifactJobView | null {
+	const job = stores.jobStore.getJob(jobId);
+	if (!job) return null;
+	if (job.chatId !== chatId || !job.toolCallId.startsWith(`side:${threadId}:`)) return null;
+	return toSideArtifactJobView(job);
+}
+
+/** List artifact jobs owned by a specific side thread. */
+export function listSideArtifactJobs(chatId: string, threadId: string): SideArtifactJobView[] {
+	const prefix = `side:${threadId}:`;
+	return stores.jobStore
+		.listJobs(chatId)
+		.filter((job) => job.toolCallId.startsWith(prefix))
+		.map(toSideArtifactJobView)
+		.filter((job): job is SideArtifactJobView => job !== null);
 }

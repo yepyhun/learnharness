@@ -253,7 +253,7 @@ function DemoHeading({ title, children }: { title: string; children: ReactNode }
 function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePending }: {
 	title: string;
 	html: string;
-	dock: DockablePageWidget;
+	dock?: DockablePageWidget;
 	docked: boolean;
 	inverted: boolean;
 	onInvert(next: boolean): void;
@@ -273,7 +273,7 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 			bridgeWindow.current = source;
 			setState(INITIAL_DEMO_BRIDGE_STATE);
 		}
-		dock.restoreFocus(() => {
+		dock?.restoreFocus(() => {
 			if (isInteractionElementVisible(frameRef.current)) {
 				frameRef.current.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 				frameRef.current.focus({ preventScroll: true });
@@ -296,7 +296,7 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 		<div ref={frameRef} tabIndex={-1} data-testid="demo-card" className={docked
 			? "flex min-h-0 min-w-0 flex-1 flex-col outline-none"
 			: "rounded-xl border bg-card p-4 text-card-foreground outline-none"}>
-			{!docked && <DemoHeading title={title}>
+			{!docked && dock && <DemoHeading title={title}>
 				<PageWidgetPin dock={dock} title={title} />
 			</DemoHeading>}
 			{state.error && (
@@ -379,4 +379,85 @@ export function DemoErrorChip({
 			)}
 		</div>
 	);
+}
+
+export { DemoFrame };
+
+export interface SidePanelDemoItem {
+	id: string;
+	title: string;
+	html: string;
+}
+
+interface SideDemoMount {
+	id: string;
+	panelId: string;
+	title: string;
+	html: string;
+	root: HTMLElement;
+	detach(restoreFocus: boolean): void;
+}
+
+function SideDemoFrame({ title, html }: { title: string; html: string }) {
+	const [inverted, setInverted] = useState(false);
+	return <DemoFrame title={title} html={html} docked inverted={inverted} onInvert={setInverted} sourcePending={false} />;
+}
+
+/** Mounts side-created demos directly into the session's right panel without
+ *  writing transcript-backed `native-demo` intents or altering teacher demo
+ *  auto-open behavior. */
+export function useSideDemoRightPanel(pageTarget: PluginSurfaceTarget | undefined) {
+	const mountsRef = useRef<Map<string, SideDemoMount>>(new Map());
+	const [mounts, setMounts] = useState<SideDemoMount[]>([]);
+
+	useLayoutEffect(() => () => {
+		for (const mount of [...mountsRef.current.values()]) mount.detach(false);
+		mountsRef.current.clear();
+		setMounts([]);
+	}, [pageTarget]);
+
+	const openDemo = useCallback((item: SidePanelDemoItem): boolean => {
+		const boundary = findSurfaceBoundary(pageTarget);
+		const panel = boundary?.rightPanel;
+		const slot = panel?.region.querySelector<HTMLElement>("[data-right-panel-mounts]");
+		if (!boundary || !panel || !slot || boundary.signal.aborted || panel.getPageLifetime() !== boundary.signal) return false;
+
+		const existing = mountsRef.current.get(item.id);
+		if (existing) {
+			panel.revealEntry(existing.panelId);
+			return true;
+		}
+
+		const panelId = `side-demo-${item.id}`;
+		const root = slot.ownerDocument.createElement("div");
+		root.className = "relative flex min-h-0 min-w-0 flex-1 flex-col outline-none";
+		root.dataset.rightPanelEntry = "";
+		root.tabIndex = -1;
+
+		const expire = () => detach(false);
+		const detach = (restoreFocus: boolean) => {
+			const current = mountsRef.current.get(item.id);
+			if (!current || current.root !== root) return;
+			mountsRef.current.delete(item.id);
+			boundary.signal.removeEventListener("abort", expire);
+			panel.remove(panelId, restoreFocus);
+			root.remove();
+			setMounts([...mountsRef.current.values()]);
+		};
+
+		slot.append(root);
+		const created: SideDemoMount = { id: item.id, panelId, title: item.title, html: item.html, root, detach };
+		mountsRef.current.set(item.id, created);
+		boundary.signal.addEventListener("abort", expire, { once: true });
+		panel.add({ id: panelId, title: item.title, root, opener: null, close: () => detach(true) });
+		panel.revealEntry(panelId);
+		setMounts([...mountsRef.current.values()]);
+		return true;
+	}, [pageTarget]);
+
+	const portals = mounts.map((mount) =>
+		createPortal(<SideDemoFrame key={mount.id} title={mount.title} html={mount.html} />, mount.root, mount.id),
+	);
+
+	return { openDemo, portals };
 }

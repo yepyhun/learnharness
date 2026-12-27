@@ -43,6 +43,9 @@ export interface JobRecord {
 	 * A failure notice uses error text, never an invented result or learner abort.
 	 * Absent on legacy records: old terminal jobs must never be replayed. */
 	delivery?: { kind: "result" | "abort" | "failure"; status: "pending" | "delivered" };
+	/** Side-owned job: persist terminal status and result directly without
+	 * queueing a main-chat steer or waking the main teacher. */
+	silentDelivery?: true;
 	/** Worker computation only; a pending delivery does not keep it running. */
 	status: JobStatus;
 	/** Latest human-readable activity line, e.g. `web_search: "sigma.js v3"`. */

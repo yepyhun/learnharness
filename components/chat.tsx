@@ -43,6 +43,7 @@ import { ToolPartRenderer, transcriptToolPresentation } from "@/components/plugi
 import { AnsweredCard } from "@/components/answered-card";
 import { MalformedQuestion } from "@/components/malformed-question";
 import { describeSubagentSteer, SubagentSteerCard } from "@/components/artifacts/steer-card";
+import { useSideDemoRightPanel } from "@/components/artifacts/demo-card";
 import { ChatSessionComposer } from "@/components/composer";
 import { rememberDraft, useSavedDraft } from "@/components/saved-draft";
 import { useEnterSubmits } from "@/components/enter-submits";
@@ -71,17 +72,20 @@ import {
 	sideEntryPoints,
 	sideSegmentId,
 	sourceTextJumpId,
+	summarizePlanProgress,
 	textPartMessageId,
 	kbdEventForAction as kbdEventForChat,
 	DISCLOSURE_KINDS,
 	DISCLOSURES,
 	type ChatInput,
 	type ChatSettings,
+	type DemoResult,
 	type LhMessage,
 	type LhViewMessage,
 	type LhViewPart,
 	type ModelSlotName,
 	type PluginTranscriptEntry,
+	type VisualResult,
 } from "@/src/core";
 import { PlanBlock, PlanPopup, SessionPlanPopup, latestTree } from "@/components/plan-block";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
@@ -112,7 +116,7 @@ import { createCiteAction, type CitationEditTarget } from "@/components/citation
 import { CitationActionsContext, type CitationActions } from "@/components/citation-chip";
 import { CitationCommentPopover } from "@/components/citation-comment-popover";
 import { revealCitationSource } from "@/components/citation-source";
-import { createSideQuestionActions, SideThreadBody, SideThreadPanel, SideThreadPopover } from "@/components/side-thread";
+import { createSideQuestionActions, SideThreadBody, SideThreadPanel, SideThreadPopover, type SideArtifactKind, type SideArtifactStatus } from "@/components/side-thread";
 import { useSideThread, buildPluginSideChatOpenArgs, type SideThreadOpenArgs } from "@/components/use-side-thread";
 import { useInlineDecoratorEvents } from "@/components/inline-decorator-events";
 import type { SessionKindAdmission } from "@/components/session-kind-admission";
@@ -1633,6 +1637,12 @@ export function Chat({
 	// The session's live plan (drives the top-bar chip; the marginalia
 	// derives its own from the same transcript).
 	const planTree = useMemo(() => shape === "free" ? null : latestTree(messages), [messages, shape]);
+	const planProgress = useMemo(() => summarizePlanProgress(planTree, messages), [planTree, messages]);
+	const planChipLabel = planProgress
+		? planProgress.currentTitle
+			? `Plan (${planProgress.reached}/${planProgress.total} · ${planProgress.currentTitle})`
+			: `Plan (${planProgress.reached}/${planProgress.total})`
+		: planOpen ? "Close the plan" : "Open the full plan";
 	const planTeachingSteps = useMemo(() => planOpen ? firstTeachingStepByNode(messages) : null, [planOpen, messages]);
 	const planNodeLink = (nodeId: string) => {
 		const step = planTeachingSteps?.get(nodeId);
@@ -1872,7 +1882,7 @@ export function Chat({
 			const list = data.jobs ?? [];
 			for (const j of list) {
 				const prev = jobStatusRef.current.get(j.id);
-				if (prev === "running" && j.status !== "running") {
+				if (prev === "running" && j.status !== "running" && !j.toolCallId.startsWith("side:")) {
 					// A settle — the blob leaves the dock via the store's jobs-changed
 					// announce at this very write (S5); this handler owns the RECORD.
 					// The record is only guaranteed complete when no turn is in
@@ -1940,6 +1950,296 @@ export function Chat({
 		},
 		[],
 	);
+
+	// ── Side-chat 1-click artifact jobs (silent delivery → right panel / figure overlay) ──
+	const { openDemo: openSideDemo, portals: sideDemoPortals } = useSideDemoRightPanel(surfaceTarget);
+	type TrackedSideArtifact = SideArtifactStatus & {
+		threadId: string;
+		messageId: string;
+		demoResult?: DemoResult;
+		visualResult?: VisualResult;
+	};
+	const [sideArtifacts, setSideArtifacts] = useState<Record<string, TrackedSideArtifact>>({});
+	const sideArtifactsRef = useRef(sideArtifacts);
+	sideArtifactsRef.current = sideArtifacts;
+	const pendingSideJobsRef = useRef<Map<string, { key: string; threadId: string; messageId: string; kind: SideArtifactKind; title?: string }>>(new Map());
+	const settlingSideJobsRef = useRef<Set<string>>(new Set());
+	const jobsRef = useRef(jobs);
+	jobsRef.current = jobs;
+	const sideArtifactChatIdRef = useRef(chatId);
+	sideArtifactChatIdRef.current = chatId;
+
+	useEffect(() => {
+		pendingSideJobsRef.current.clear();
+		settlingSideJobsRef.current.clear();
+		setSideArtifacts({});
+	}, [chatId]);
+
+	const settleSideArtifactJob = useCallback(async (jobId: string) => {
+		const pending = pendingSideJobsRef.current.get(jobId);
+		if (!pending || settlingSideJobsRef.current.has(jobId)) return;
+		settlingSideJobsRef.current.add(jobId);
+		const ownerChatId = chatId;
+		try {
+			const res = await fetch(
+				`/api/chats/${encodeURIComponent(ownerChatId)}/side-chats/${encodeURIComponent(pending.threadId)}/artifact?jobId=${encodeURIComponent(jobId)}`,
+				{ cache: "no-store" },
+			);
+			if (sideArtifactChatIdRef.current !== ownerChatId) return;
+			if (!res.ok) {
+				if (res.status === 404) {
+					pendingSideJobsRef.current.delete(jobId);
+					setSideArtifacts((prev) => ({
+						...prev,
+						[pending.key]: {
+							...(prev[pending.key] ?? { threadId: pending.threadId, messageId: pending.messageId, kind: pending.kind }),
+							jobId,
+							status: "error",
+							error: "Artifact job could not be found.",
+						},
+					}));
+				}
+				return;
+			}
+			const payload = (await res.json().catch(() => null)) as {
+				job?: { id: string; kind: SideArtifactKind; status: "running" | "done" | "error"; activity?: string; error?: string; result?: unknown };
+			} | null;
+			const job = payload?.job;
+			if (!job || sideArtifactChatIdRef.current !== ownerChatId) return;
+
+			if (job.status === "running") {
+				if (job.activity) {
+					setSideArtifacts((prev) => {
+						const cur = prev[pending.key];
+						if (!cur || cur.jobId !== jobId || cur.activity === job.activity) return prev;
+						return { ...prev, [pending.key]: { ...cur, activity: job.activity } };
+					});
+				}
+				return;
+			}
+
+			pendingSideJobsRef.current.delete(jobId);
+			if (job.status === "done") {
+				if (job.kind === "demo") {
+					const demo = job.result as DemoResult | undefined;
+					if (demo && typeof demo.html === "string" && demo.html.length > 0) {
+						const demoTitle = (typeof demo.title === "string" && demo.title.trim()) || pending.title || "Interactive demo";
+						setSideArtifacts((prev) => ({
+							...prev,
+							[pending.key]: {
+								threadId: pending.threadId,
+								messageId: pending.messageId,
+								kind: "demo",
+								jobId,
+								status: "done",
+								title: demoTitle,
+								demoResult: demo,
+							},
+						}));
+						openSideDemo({ id: jobId, title: demoTitle, html: demo.html });
+						return;
+					}
+					setSideArtifacts((prev) => ({
+						...prev,
+						[pending.key]: {
+							threadId: pending.threadId,
+							messageId: pending.messageId,
+							kind: "demo",
+							jobId,
+							status: "error",
+							error: demo?.notes ?? "The demo produced no output.",
+						},
+					}));
+					return;
+				}
+				const visual = job.result as VisualResult | undefined;
+				if (visual && typeof visual.svg === "string" && visual.svg.length > 0) {
+					setSideArtifacts((prev) => ({
+						...prev,
+						[pending.key]: {
+							threadId: pending.threadId,
+							messageId: pending.messageId,
+							kind: "visual",
+							jobId,
+							status: "done",
+							title: pending.title,
+							visualResult: visual,
+						},
+					}));
+					setFigureFocus({ svg: visual.svg, inverted: false });
+					return;
+				}
+				setSideArtifacts((prev) => ({
+					...prev,
+					[pending.key]: {
+						threadId: pending.threadId,
+						messageId: pending.messageId,
+						kind: "visual",
+						jobId,
+						status: "error",
+						error: visual?.notes ?? "The visual produced no output.",
+					},
+				}));
+				return;
+			}
+
+			const notes = (job.result as { notes?: string } | undefined)?.notes;
+			const failureReason = job.error || notes || "Could not generate artifact.";
+			setSideArtifacts((prev) => ({
+				...prev,
+				[pending.key]: {
+					threadId: pending.threadId,
+					messageId: pending.messageId,
+					kind: pending.kind,
+					jobId,
+					status: "error",
+					error: failureReason,
+				},
+			}));
+		} catch {
+			/* transient fetch failure — next jobs-changed event or poll retries */
+		} finally {
+			settlingSideJobsRef.current.delete(jobId);
+		}
+	}, [chatId, openSideDemo]);
+
+	useEffect(() => {
+		if (pendingSideJobsRef.current.size === 0) return;
+		for (const [jobId, pending] of [...pendingSideJobsRef.current.entries()]) {
+			const live = jobs.find((j) => j.id === jobId);
+			if (!live) continue;
+			if (live.status === "running") {
+				if (live.activity) {
+					setSideArtifacts((prev) => {
+						const cur = prev[pending.key];
+						if (!cur || cur.jobId !== jobId || cur.activity === live.activity) return prev;
+						return { ...prev, [pending.key]: { ...cur, activity: live.activity } };
+					});
+				}
+			} else {
+				void settleSideArtifactJob(jobId);
+			}
+		}
+	}, [jobs, settleSideArtifactJob]);
+
+	const hasRunningSideArtifacts = useMemo(
+		() => Object.values(sideArtifacts).some((item) => item.status === "running" && Boolean(item.jobId)),
+		[sideArtifacts],
+	);
+	useEffect(() => {
+		if (!hasRunningSideArtifacts) return;
+		const timer = setInterval(() => {
+			for (const jobId of [...pendingSideJobsRef.current.keys()]) {
+				void settleSideArtifactJob(jobId);
+			}
+		}, 1500);
+		return () => clearInterval(timer);
+	}, [hasRunningSideArtifacts, settleSideArtifactJob]);
+
+	const handleCreateSideArtifact = useCallback((kind: SideArtifactKind, messageId: string) => {
+		const threadId = sideThreadStateRef.current?.threadId;
+		if (!threadId) return;
+		const key = `${threadId}:${messageId}:${kind}`;
+		const existing = sideArtifactsRef.current[key];
+		if (existing?.status === "running") return;
+		if (existing?.status === "done") {
+			if (kind === "demo" && existing.demoResult?.html) {
+				openSideDemo({
+					id: existing.jobId ?? key,
+					title: existing.demoResult.title || existing.title || "Interactive demo",
+					html: existing.demoResult.html,
+				});
+				return;
+			}
+			if (kind === "visual" && existing.visualResult?.svg) {
+				setFigureFocus({ svg: existing.visualResult.svg, inverted: false });
+				return;
+			}
+		}
+		if (!canStartModelWorkRef.current()) return;
+
+		const ownerChatId = chatId;
+		setSideArtifacts((prev) => ({
+			...prev,
+			[key]: {
+				threadId,
+				messageId,
+				kind,
+				status: "running",
+				activity: kind === "demo" ? "Starting demo…" : "Starting visual…",
+			},
+		}));
+		void (async () => {
+			try {
+				const res = await fetch(
+					`/api/chats/${encodeURIComponent(ownerChatId)}/side-chats/${encodeURIComponent(threadId)}/artifact`,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ kind, messageId }),
+					},
+				);
+				if (sideArtifactChatIdRef.current !== ownerChatId) return;
+				const body = (await res.json().catch(() => null)) as { jobId?: string; title?: string; error?: string } | null;
+				if (!res.ok || !body?.jobId) {
+					setSideArtifacts((prev) => ({
+						...prev,
+						[key]: {
+							threadId,
+							messageId,
+							kind,
+							status: "error",
+							error: body?.error ?? "Could not start artifact job.",
+						},
+					}));
+					return;
+				}
+				const jobId = body.jobId;
+				const title = body.title;
+				pendingSideJobsRef.current.set(jobId, { key, threadId, messageId, kind, title });
+				setSideArtifacts((prev) => ({
+					...prev,
+					[key]: {
+						threadId,
+						messageId,
+						kind,
+						jobId,
+						title,
+						status: "running",
+						activity: kind === "demo" ? "building demo" : "drawing figure",
+					},
+				}));
+				const already = jobsRef.current.find((j) => j.id === jobId);
+				if (already && already.status !== "running") {
+					void settleSideArtifactJob(jobId);
+				}
+			} catch {
+				if (sideArtifactChatIdRef.current !== ownerChatId) return;
+				setSideArtifacts((prev) => ({
+					...prev,
+					[key]: {
+						threadId,
+						messageId,
+						kind,
+						status: "error",
+						error: "Could not reach the server to start the artifact.",
+					},
+				}));
+			}
+		})();
+	}, [chatId, openSideDemo, settleSideArtifactJob]);
+
+	const activeSideThreadId = sideThread.state?.threadId;
+	const activeSideArtifacts = useMemo(() => {
+		if (!activeSideThreadId) return undefined;
+		const map: Record<string, SideArtifactStatus> = {};
+		for (const item of Object.values(sideArtifacts)) {
+			if (item.threadId === activeSideThreadId) {
+				map[`${item.messageId}:${item.kind}`] = item;
+			}
+		}
+		return map;
+	}, [activeSideThreadId, sideArtifacts]);
 
 	// ── Server-initiated turn discovery (push-architecture S3, 2026-10-02) ──
 	// Every turn THIS chat runs is announced on the events channel — the
@@ -2561,10 +2861,11 @@ export function Chat({
 					{/* The plan chip gives access to the full-DAG popup at every width;
 					    the marginalia is the wide-screen glance view. */}
 					{planTree && (
-						<Hint label={planOpen ? "Close the plan" : "Open the full plan"} side="bottom">
+						<Hint label={planChipLabel} side="bottom">
 							<button
 								type="button"
 								data-testid="plan-chip"
+								aria-label={planChipLabel}
 								aria-expanded={planOpen}
 								onClick={(e) => {
 									blurAfterPointerClick(e);
@@ -2577,8 +2878,21 @@ export function Chat({
 										: "border-border/80 text-muted-foreground hover:border-border hover:text-foreground",
 								)}
 							>
-								<WaypointsIcon className="size-3.5 text-primary" aria-hidden />
-								Plan
+								<WaypointsIcon className="size-3.5 shrink-0 text-primary" aria-hidden />
+								{planProgress?.currentTitle ? (
+									<>
+										<span className="tabular-nums">{planProgress.reached}/{planProgress.total}</span>
+										<span aria-hidden="true">·</span>
+										<span className="max-w-[14ch] truncate normal-case sm:max-w-[20ch]">{planProgress.currentTitle}</span>
+									</>
+								) : planProgress ? (
+									<>
+										<span>Plan</span>
+										<span className="tabular-nums opacity-70">{planProgress.reached}/{planProgress.total}</span>
+									</>
+								) : (
+									"Plan"
+								)}
 							</button>
 						</Hint>
 					)}
@@ -2800,6 +3114,8 @@ export function Chat({
 						onFloat={floatSideThread}
 						onClose={closeSideThread}
 						onCurrentStep={goToCurrentSideStep}
+						onCreateArtifact={handleCreateSideArtifact}
+						sideArtifacts={activeSideArtifacts}
 					/>
 				)}
 
@@ -2908,12 +3224,15 @@ export function Chat({
 						onFloat={floatSideThread}
 						onClose={closeSideThread}
 						onCurrentStep={goToCurrentSideStep}
+						onCreateArtifact={handleCreateSideArtifact}
+						sideArtifacts={activeSideArtifacts}
 					/>
 				</SideThreadPanel>
 			)} />
 			{structurePanel.root && createPortal(<SessionStructureTab visible={structurePanel.shown} messages={messages} sideEntries={sideEntries}
 				phaseTimeline={phases} overviewId={overviewId} plan={planTree} filters={structureFilters}
 				onFilters={setStructureFilters} onJump={followStructure} />, structurePanel.root)}
+			{sideDemoPortals}
 		</div>
 		</CitationActionsContext.Provider>
 		</SavedDispatchReturnsContext.Provider>

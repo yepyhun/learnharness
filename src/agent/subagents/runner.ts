@@ -344,6 +344,14 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		// the record and queues the abort steer itself.
 		if (job.status !== "running" || canPublish?.() === false) return;
 		const failed = isSubagentFailure(job.kind, result);
+		if (job.silentDelivery === true) {
+			jobStore.updateJob(jobId, {
+				result,
+				status: failed ? "error" : "done",
+				activity: failed ? "failed" : "finished",
+			});
+			return;
+		}
 		jobStore.updateJob(jobId, {
 			result,
 			status: failed ? "error" : "done",
