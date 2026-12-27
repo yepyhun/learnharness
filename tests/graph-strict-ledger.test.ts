@@ -12,6 +12,7 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
 
 const { LEDGER_FILES } = await import("../config.ts");
 const { graphStore } = await import("../src/store/graph.ts");
+const { graphCoverage } = await import("../src/store/coverage.ts");
 const { chatStore } = await import("../src/store/chats.ts");
 const { deleteSourcesTraces, deleteNodeTraces } = await import("../src/core/graph-deletion.ts");
 const { mergeFindings } = await import("../src/core/graph.ts");
@@ -49,7 +50,7 @@ after(() => {
 });
 
 describe("R2: fail-closed strict ledger reads before destructive graph rewrites", () => {
-	it("tolerant read does not poison ledgerCache on transient non-ENOENT readFileSync error", (t) => {
+	it("tolerant read recovers after transient non-ENOENT readFileSync error", (t) => {
 		graphStore.appendNode(makeNode("n_keep", "c1"));
 		const origRead = fs.readFileSync;
 		let failOnce = true;
@@ -68,13 +69,13 @@ describe("R2: fail-closed strict ledger reads before destructive graph rewrites"
 		assert.equal(recovered[0]?.id, "n_keep");
 	});
 
-	it("strict read throws on malformed JSON, schema-invalid records, and non-ENOENT I/O errors even after tolerant cache hit", (t) => {
+	it("strict read throws on malformed JSON, schema-invalid records, and non-ENOENT I/O errors even after a tolerant read", (t) => {
 		graphStore.appendNode(makeNode("n_ok", "c1"));
 		// Append a corrupt JSON line.
 		fs.appendFileSync(LEDGER_FILES.nodes, "{corrupt json\n", "utf8");
-		// Tolerant read skips the corrupt line and populates cache with hadSkippedLines.
+		// Tolerant read skips the corrupt line.
 		assert.equal(graphStore.readNodes().length, 1);
-		// Strict read must still throw instead of serving the tolerant cached rows.
+		// Strict read must still throw on the corrupt line.
 		assert.throws(() => graphStore.readNodes({ strict: true }));
 
 		// Schema-invalid valid JSON line.
@@ -94,6 +95,26 @@ describe("R2: fail-closed strict ledger reads before destructive graph rewrites"
 		assert.throws(() => graphStore.readNodes({ strict: true }), { code: "EACCES" });
 	});
 
+	it("coverage ledger strict read fails closed on corrupt or unreadable coverage.jsonl", (t) => {
+		graphCoverage.append({ chatId: "c_keep", fp: "fp_1", tokens: 10, foldedAt: "2026-01-01T00:00:00.000Z" });
+		fs.appendFileSync(LEDGER_FILES.coverage, "{corrupt coverage\n", "utf8");
+		const before = fs.readFileSync(LEDGER_FILES.coverage, "utf8");
+		assert.equal(graphCoverage.read().length, 1);
+		assert.throws(() => graphCoverage.read({ strict: true }));
+		assert.throws(() => deleteSourcesTraces({ graphStore, coverage: graphCoverage }, new Set(["c_keep"]), "preserve"));
+		assert.equal(fs.readFileSync(LEDGER_FILES.coverage, "utf8"), before, "corrupt coverage.jsonl must not be rewritten");
+
+		graphCoverage.rewrite([{ chatId: "c_keep", fp: "fp_1", tokens: 10, foldedAt: "2026-01-01T00:00:00.000Z" }]);
+		const origRead = fs.readFileSync;
+		t.mock.method(fs, "readFileSync", ((filePath: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+			if (String(filePath) === LEDGER_FILES.coverage) {
+				throw Object.assign(new Error("locked"), { code: "EBUSY" });
+			}
+			return (origRead as (...args: unknown[]) => unknown)(filePath, ...rest);
+		}) as typeof fs.readFileSync);
+		assert.throws(() => graphCoverage.read({ strict: true }), { code: "EBUSY" });
+	});
+
 	it("deleteSourcesTraces refuses destructive rewrite when nodes.jsonl is unreadable or corrupt, leaving ledger untouched", (t) => {
 		graphStore.appendNode(makeNode("n_survivor", "c_keep"));
 		graphStore.appendNode(makeNode("n_doomed", "c_del"));
@@ -108,7 +129,7 @@ describe("R2: fail-closed strict ledger reads before destructive graph rewrites"
 			return (origRead as (...args: unknown[]) => unknown)(filePath, ...rest);
 		}) as typeof fs.readFileSync);
 
-		assert.throws(() => deleteSourcesTraces(graphStore, new Set(["c_del"]), "delete-nodes"));
+		assert.throws(() => deleteSourcesTraces({ graphStore, coverage: graphCoverage }, new Set(["c_del"]), "purge"));
 		t.mock.restoreAll();
 		assert.equal(fs.readFileSync(LEDGER_FILES.nodes, "utf8"), originalNodesBytes, "nodes.jsonl must not be wiped");
 		assert.equal(graphStore.readNodes().length, 2);
@@ -130,19 +151,19 @@ describe("R2: fail-closed strict ledger reads before destructive graph rewrites"
 			"c2",
 			{ propositions: [], chains: [] },
 			{ links: [] },
-			{ chatStore, graphStore },
+			{ chatStore, graphStore, coverage: graphCoverage },
 			{ foldedAt: "2026-01-02T00:00:00.000Z", coverage: [coverageEntry] },
 		);
 		assert.equal(stats.droppedChains, undefined);
 		assert.equal(fs.readFileSync(LEDGER_FILES.chains, "utf8"), chainsBefore, "corrupt chains ledger is not destructively rewritten");
-		assert.deepEqual(graphStore.readCoverage(), [coverageEntry], "coverage is still recorded so extraction does not loop");
+		assert.deepEqual(graphCoverage.read(), [coverageEntry], "coverage is still recorded so extraction does not loop");
 
 		// Also verify checkpoint path (notes source without coverage array).
 		mergeFindings(
 			"src_1",
 			{ propositions: [], chains: [] },
 			{ links: [] },
-			{ chatStore, graphStore },
+			{ chatStore, graphStore, coverage: graphCoverage },
 			{ foldedAt: "2026-01-03T00:00:00.000Z" },
 		);
 		assert.equal(graphStore.readCheckpoints().some((cp) => cp.chatId === "src_1"), true);

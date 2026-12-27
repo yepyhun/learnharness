@@ -9,14 +9,15 @@ import type { Api, AssistantMessage, ImageContent, JsonValue, Model, StopReason,
 import packageMetadata from "../../../package.json" with { type: "json" };
 import { PATHS } from "../../../config.ts";
 import { buildAgyEnv } from "./env.ts";
+import { ANTIGRAVITY_LEARNER_WRITE_FAILED } from "../../core/contracts/antigravity.ts";
 import { validAntigravityResume, type AntigravityResumeReference } from "../../core/antigravity-resume.ts";
 import { ANTIGRAVITY_TOOL_REQUEST_UNANSWERED } from "../../core/contracts/antigravity.ts";
 import { danglingQuestionOf, nativeAnswerContent, pluginQuestionResultMatches, pluginQuestionCallsOf, toLlmMessages, type LhMessage } from "../../core/native-messages.ts";
-import { readPluginQuestionMessageAnnotation, readPluginQuestionAnswer, readPluginQuestionCancellation, samePluginQuestionOccurrence, pluginQuestionCancellationText, type PluginQuestionAnswer, type PluginQuestionOccurrence, type PluginQuestionSnapshot } from "../../core/plugin-questions.ts";
+import { readPluginQuestionMessageAnnotation, readPluginQuestionAnswer, readPluginQuestionCancellation, samePluginQuestionOccurrence, pluginQuestionCancellationText, type PluginQuestionAnswer, type PluginQuestionOccurrence, type PluginSavedQuestionSnapshot } from "../../core/plugin-questions.ts";
 import type { NativeAnnotatedQuestionAck } from "../plugin-question-tools.ts";
 import { QUESTION_TOOLS } from "../../core/pending.ts";
 import { markUnadmittedUsage } from "../subscription-request-cycle.ts";
-import { AcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts";
+import { AcpClient, type AcpContentBlock, type AcpPromptResult, type AcpSessionUpdate, type AcpUsage } from "./acp-client.ts";
 import { getAntigravityBinary } from "./binary.ts";
 import { selectAcpHistoryHandoff, type AcpHistoryHandoffOptions } from "./handoff.ts";
 import { antigravityRuntimeAllowed, notifyAntigravityModelNotAdvertised } from "./catalog.ts";
@@ -74,14 +75,17 @@ export function acpUsage(usage: AcpUsage): AssistantMessage["usage"] {
 	const cacheRead = usage.cachedReadTokens ?? 0;
 	const cacheWrite = usage.cachedWriteTokens ?? 0;
 	const baseTotal = input + rawOutput + cacheRead + cacheWrite;
-	const validThought = Number.isFinite(thought) && thought > 0;
+	const validThought = typeof usage.thoughtTokens === "number" && Number.isFinite(usage.thoughtTokens) && usage.thoughtTokens > 0;
 	const validRawOutput = Number.isFinite(rawOutput) && rawOutput >= 0;
 	const validBase = Number.isFinite(baseTotal) && usage.totalTokens !== undefined && Number.isFinite(usage.totalTokens);
 	const thoughtExcluded = validThought && validRawOutput && (rawOutput < thought || (validBase && usage.totalTokens === baseTotal + thought));
 	const output = thoughtExcluded ? rawOutput + thought : rawOutput;
+	const reasoning = typeof usage.thoughtTokens === "number" && Number.isFinite(usage.thoughtTokens) && usage.thoughtTokens >= 0
+		? usage.thoughtTokens
+		: undefined;
 	return {
 		input, output, cacheRead, cacheWrite,
-		...(usage.thoughtTokens !== undefined ? { reasoning: usage.thoughtTokens } : {}),
+		...(reasoning !== undefined ? { reasoning } : {}),
 		totalTokens: usage.totalTokens ?? (input + output + cacheRead + cacheWrite),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
@@ -174,7 +178,7 @@ function nativeProjection(messages: readonly AgentMessage[]) {
  * annotations and orphaned/duplicate bound results instead of accepting a v3 hash. */
 function annotatedBindings(messages: readonly AgentMessage[]): unknown[] {
 	const bindings: unknown[] = [];
-	const poses: PluginQuestionSnapshot[] = [];
+	const poses: PluginSavedQuestionSnapshot[] = [];
 	const answered = new Set<string>();
 	for (const [index, message] of canonicalMessages(messages).entries()) {
 		const saved = message as LhMessage;
@@ -291,7 +295,7 @@ export function verifyAcpExternalInputOccurrence(messages: readonly AgentMessage
 /** Exact host-authored learner result or truthful host cancellation. The
  * appended model content must be the corresponding canonical result, not an
  * arbitrary string paired with otherwise valid private occurrence metadata. */
-function validAnnotatedResult(message: LhMessage, snapshot: PluginQuestionSnapshot): boolean {
+function validAnnotatedResult(message: LhMessage, snapshot: PluginSavedQuestionSnapshot): boolean {
 	try {
 		if (message.role !== "toolResult" || !message.lhQuestionOccurrence || !samePluginQuestionOccurrence(message.lhQuestionOccurrence, snapshot.occurrence) || !pluginQuestionResultMatches(message, snapshot.occurrence, { status: "posed", snapshot })) return false;
 		const cancelled = readPluginQuestionCancellation(message.details, snapshot);
@@ -308,7 +312,7 @@ function beforeTrailingPlanBlocks(messages: readonly AgentMessage[]): readonly A
 	while (end > 0 && messages[end - 1]?.role === "custom" && (messages[end - 1] as LhMessage & { customType?: string }).customType === "plan-block") end--;
 	return messages.slice(0, end);
 }
-function finalAnnotatedQuestion(prefix: readonly AgentMessage[]): PluginQuestionSnapshot | undefined {
+function finalAnnotatedQuestion(prefix: readonly AgentMessage[]): PluginSavedQuestionSnapshot | undefined {
 	const pending = pluginQuestionCallsOf(prefix as LhMessage[]).filter(call => call.status === "answerable" || call.status === "unreadable");
 	if (!pending.length) return;
 	const snapshot = pending[0]?.snapshot;
@@ -395,7 +399,7 @@ function synchronizedDelta(prefix: AgentMessage[], delta: AgentMessage[], pendin
 	const results = delta.filter(message => message.role === "toolResult");
 	const last = withoutFailedAssistants(prefix).at(-1);
 	const declaresExternalCall = last?.role === "assistant" && last.content.some(block => block.type === "toolCall" && externalNames.includes(block.name));
-	let annotated: PluginQuestionSnapshot | undefined;
+	let annotated: PluginSavedQuestionSnapshot | undefined;
 	try { annotated = finalAnnotatedQuestion(prefix); } catch { return null; }
 	if (annotated) {
 		if (pendingQuestion || pendingExternalInput || declaresExternalCall || results.length !== 1 || !validAnnotatedResult(results[0] as LhMessage, annotated)) return null;
@@ -418,7 +422,25 @@ function synchronizedDelta(prefix: AgentMessage[], delta: AgentMessage[], pendin
 	return hasAcpPromptContent(buildAcpPromptBlocks(delta)) ? delta : null;
 }
 
+export interface AcpWorkAuthority {
+	assertCurrent(): void;
+	signal?: AbortSignal;
+}
+
+function assertAcpWorkCurrent(authority?: AcpWorkAuthority): void {
+	authority?.signal?.throwIfAborted();
+	authority?.assertCurrent();
+}
+
 export interface AcpFrontendOptions {
+	/** Host-owned background work only; never supplied to an admitted learner turn. */
+	authority?: AcpWorkAuthority;
+	/** A foreground run can make a new automatic request after its learner prompt. */
+	steerAuthority?: AcpWorkAuthority & { isAutomatic(message: AgentMessage): boolean };
+	/** Foreground prefix, if a later automatic prompt superseded a learner prompt. */
+	onAuthorityLost?: (foregroundPrefix?: readonly AgentMessage[]) => void;
+	/** Session-wide consumption gate, changed at stdin (not at receipt). */
+	onPromptAuthorityChanged?: (guarded: boolean) => void;
 	/** Unique live/candidate ownership key (service instance + record, for managed agents). */
 	chatId?: string;
 	/** Host-only durable binding identity. Must name the same actual record across
@@ -431,7 +453,7 @@ export interface AcpFrontendOptions {
 	resume?: AntigravityResumeReference;
 	invalidateResume?: () => void;
 	normalizeAssistant?: (message: AssistantMessage) => AssistantMessage;
-	onPromptDispatched?: (messages: readonly AgentMessage[]) => void;
+	onPromptDispatched?: (messages: readonly AgentMessage[], guarded: boolean, foregroundPrefix?: readonly AgentMessage[]) => void;
 	/** Managed plugin host's declared input tools, not plugin-supplied predicates. */
 	externalInputToolNames?: readonly string[];
 	/** Main tutoring host only: a successful turn must have visible text or an
@@ -440,6 +462,10 @@ export interface AcpFrontendOptions {
 	/** Main teaching host's exact ledger-owned annotated question tools. */
 	annotatedQuestionToolNames?: readonly string[];
 	attestAnnotatedQuestionAck?: (assistant: AssistantMessage, call: ToolCall, result: unknown) => NativeAnnotatedQuestionAck | undefined;
+	/** Bound practice only: give the host ledger the exact terminating MCP ACK
+	 * after delivery and synchronized retirement. The ledger may decline it. */
+	confirmPracticeTargetAck?(assistant: AssistantMessage, call: ToolCall, message: ToolResultMessage): void;
+	confirmSelectedPracticeAck?(assistant: AssistantMessage, call: ToolCall, message: ToolResultMessage, terminating: boolean): void;
 	/** Supplied only by the host's explicit answer operation. */
 	pendingExternalInput?: AcpPendingExternalInput;
 	/** Saved prepared arguments for that occurrence, not newly executed preparation. */
@@ -474,6 +500,25 @@ export interface AcpFrontendOptions {
 }
 
 type Listener = (event: AgentEvent, signal: AbortSignal) => void | Promise<void>;
+export class AcpLearnerWriteError extends Error {
+	readonly failure: AssistantMessage;
+	constructor(readonly input: readonly AgentMessage[], model: Model<Api>) {
+		super(ANTIGRAVITY_LEARNER_WRITE_FAILED);
+		const failure = createAssistantSnapshot(model);
+		failure.stopReason = "error";
+		failure.errorMessage = this.message;
+		markUnadmittedUsage(failure.usage);
+		this.failure = failure;
+	}
+}
+
+type AcpPromptWrite = Readonly<{
+	origin: "foreground" | "automatic";
+	source: readonly AgentMessage[];
+	authority?: AcpWorkAuthority;
+	prefix?: readonly AgentMessage[];
+}>;
+
 type AcpTurnPhase = "idle" | "prompting" | "steering" | "in_tool" | "settling" | "terminating";
 
 /** Native ACP owns model scheduling. The wrapper uses only Pi's public state,
@@ -506,8 +551,56 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 	const drain = (queue: AgentMessage[], mode: "all" | "one-at-a-time") => queue.splice(0, mode === "all" ? queue.length : 1);
 	const context = (): AgentContext => ({ messages: [...state.messages], tools: [...state.tools] });
 
-	const run = async (input: AgentMessage[], signal: AbortSignal, registerSteer: (callback: () => void) => void) => {
-		const initialCount = state.messages.length;
+	const run = async (input: AgentMessage[], controller: AbortController, registerSteer: (callback: () => void) => void) => {
+		const signal = controller.signal;
+		let authority = opts.authority;
+		let revoked = false;
+		let candidate: ResumeCandidate | undefined;
+		const initialMessages = [...state.messages];
+		let foregroundPrefix: readonly AgentMessage[] | undefined;
+		let pendingJoin: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+		let failedLearnerWrite: AcpLearnerWriteError | undefined;
+		const steerAuthority = opts.steerAuthority;
+		const checkSteer = () => assertAcpWorkCurrent(steerAuthority);
+		const maySteer = () => { try { checkSteer(); return true; } catch { return false; } };
+		const isLearnerSteer = (message: AgentMessage) => message.role === "user" && hasAcpPromptContent(buildAcpPromptBlocks([message]));
+		const systemPromptBlocks = (messages: readonly AgentMessage[]): AcpContentBlock[] =>
+			messages.flatMap(message => {
+				if (message.role !== "system") return [];
+				return typeof message.content === "string"
+					? [{ type: "text" as const, text: message.content }]
+					: message.content;
+			});
+		const isSystemReminder = (message: AgentMessage) => message.role === "system" && hasAcpPromptContent(systemPromptBlocks([message]));
+		const isAutomaticCargo = (message: AgentMessage) => !!steerAuthority && message.role !== "system" && steerAuthority.isAutomatic(message);
+		const isForegroundSteer = (message: AgentMessage) => isLearnerSteer(message) || isSystemReminder(message);
+		const revoke = () => {
+			// The transport may already have handed a learner's bytes to AGY.
+			// Wait for that receipt before deciding whether there is a join.
+			if (revoked || pendingJoin) return;
+			revoked = true;
+			if (chatId && candidate && candidates.get(chatId) === candidate) candidates.delete(chatId);
+			state.messages = [...(foregroundPrefix ?? initialMessages)];
+			streamingMessage = undefined;
+			controller.abort();
+			opts.onAuthorityLost?.(foregroundPrefix);
+		};
+		const assertCurrent = () => {
+			if (!authority) return;
+			try {
+				if (revoked) throw new DOMException("Saved session work was revoked", "AbortError");
+				assertAcpWorkCurrent(authority);
+			} catch (error) { revoke(); throw error; }
+		};
+		const assertDispatch = () => { signal.throwIfAborted(); assertCurrent(); };
+		const hasAuthority = () => { try { assertCurrent(); return true; } catch { return false; } };
+		const armAuthority = (next: AcpWorkAuthority | undefined) => {
+			authority?.signal?.removeEventListener("abort", revoke);
+			authority = next;
+			authority?.signal?.addEventListener("abort", revoke, { once: true });
+		};
+		armAuthority(authority);
+		const initialCount = initialMessages.length;
 		let model = state.model as Model<Api>;
 		let level = state.thinkingLevel;
 		let live: LiveAcpChatSession | undefined;
@@ -519,12 +612,16 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		let pendingQuestion: PendingQuestion | undefined;
 		let externalAck: AcpPendingExternalInput | undefined;
 		let annotatedAck: ResumeCandidate["annotatedAck"];
+		let practiceAck: { assistant: AssistantMessage; call: ToolCall; message: ToolResultMessage; delivered: boolean } | undefined;
+		let ordinaryPracticeAck: { assistant: AssistantMessage; call: ToolCall; message: ToolResultMessage } | undefined;
 		let appStopped = false;
 		let lateWork = false;
 		let turnOpen = false;
 		let dispatched = false;
+		let latestWrite: AcpPromptWrite | undefined;
 		let promptAdmitted = false;
-		let candidate: ResumeCandidate | undefined;
+		let foregroundWritten = false;
+		const steerReady = () => !failedLearnerWrite && steering.length > 0 && (!foregroundWritten || steering.some(isForegroundSteer));
 		let retired: boolean | undefined;
 		let claimedWorkspace: string | undefined;
 		let workspaceMayHaveWriter = false;
@@ -549,12 +646,17 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		let latestWirePrompt: symbol | undefined;
 		const wirePending = new Set<symbol>();
 		const serialize = <T>(work: () => Promise<T>): Promise<T> => {
-			const task = updateTail.then(work);
-			updateTail = task.then(() => {}, error => { updateError = error; live?.client.close(); });
+			const task = updateTail.then(async () => {
+				if (pendingJoin) await pendingJoin.promise;
+				assertCurrent();
+				return work();
+			});
+			updateTail = task.then(() => {}, error => { updateError = error; if (!revoked) live?.client.close(); });
 			return task;
 		};
 		const promptUsages: AcpUsage[] = [];
 		const emit = async (event: AgentEvent, recordEnd = true) => {
+			if (event.type !== "agent_end") assertCurrent();
 			switch (event.type) {
 				case "message_start": case "message_update": streamingMessage = event.message; break;
 				case "message_end": streamingMessage = undefined; if (recordEnd) state.messages.push(event.message); break;
@@ -562,7 +664,11 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 				case "tool_execution_end": pendingToolCalls.delete(event.toolCallId); break;
 				case "turn_end": if (event.message.role === "assistant" && event.message.stopReason === "error") errorMessage = event.message.errorMessage; break;
 			}
-			for (const listener of listeners) await listener(event, signal);
+			for (const listener of listeners) {
+				if (event.type !== "agent_end") assertCurrent();
+				await listener(event.type === "agent_end" && !hasAuthority() ? { type: "agent_end", messages: [] } : event, signal);
+			}
+			if (event.type !== "agent_end") assertCurrent();
 		};
 		const append = async (message: AgentMessage) => { await emit({ type: "message_start", message }); await emit({ type: "message_end", message }); };
 		const startTurn = async () => { if (!turnOpen) { turnOpen = true; await emit({ type: "turn_start" }); } };
@@ -597,14 +703,21 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		};
 		const finishTurn = async (assistant: AssistantMessage, toolResults: ToolResultMessage[] = []) => {
 			const turn = { message: assistant, toolResults, context: context(), newMessages: state.messages.slice(initialCount) };
+			assertCurrent();
 			const decision = await base.finishTurn?.(turn, signal);
+			assertCurrent();
 			await emit({ type: "turn_end", message: assistant, toolResults });
 			turnOpen = false;
 			return decision;
 		};
 		const release = () => { releasePermit?.(); releasePermit = undefined; };
 		const permitSignal = AbortSignal.any([signal, connection.signal]);
-		const acquire = async () => { if (!releasePermit && acquireRequest) releasePermit = await acquireRequest(permitSignal); permitSignal.throwIfAborted(); };
+		const acquire = async () => {
+			assertCurrent();
+			if (!releasePermit && acquireRequest) releasePermit = await acquireRequest(permitSignal);
+			permitSignal.throwIfAborted();
+			assertCurrent();
+		};
 		const cancel = () => {
 			if (!live) return;
 			live.client.notify("session/cancel", { sessionId: live.sessionId });
@@ -612,82 +725,212 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		};
 		const onAbort = () => { release(); cancel(); void live?.mcp?.endTurn(); };
 		signal.addEventListener("abort", onAbort, { once: true });
-		const applyPreparation = async (instructions: AgentMessage[] = []) => {
+		const applyPreparation = async (instructions: readonly AgentMessage[] = []) => {
+			assertCurrent();
 			const nextContext = context();
 			nextContext.messages.push(...instructions);
 			const prepared = await base.prepareRequest?.({ context: nextContext, model, thinkingLevel: level }, signal);
+			assertCurrent();
 			if (prepared?.context) {
-				state.messages = prepared.context.messages;
+				const transient = new Set(instructions);
+				state.messages = transient.size ? prepared.context.messages.filter(message => !transient.has(message)) : prepared.context.messages;
 				if (prepared.context.tools) state.tools = prepared.context.tools;
 			}
 			if (prepared?.model) model = prepared.model;
 			if (prepared?.thinkingLevel) level = prepared.thinkingLevel;
 			signal.throwIfAborted();
 		};
-		const sendPrompt = (blocks: AcpContentBlock[]) => {
+		const sendPrompt = (buildPrompt: () => { blocks: AcpContentBlock[]; source: readonly AgentMessage[] }, writeAuthority: AcpWorkAuthority | undefined, unguardedPrefix?: readonly AgentMessage[], beforeLearner?: AgentMessage[]) => {
 			if (!live) throw new Error("Missing ACP session");
-			unapprovedToolRequest = false;
-			dispatched = true;
-			const source = [...state.messages];
-			const wirePrompt = latestWirePrompt = Symbol();
-			wirePending.add(wirePrompt);
-			const request = live.client.request<AcpPromptResult>("session/prompt", { sessionId: live.sessionId, prompt: ensureNonEmptyAcpPrompt(blocks) }, {
-				onSent: () => { promptAdmitted = true; opts.onPromptDispatched?.(source); },
+			const { client, sessionId } = live;
+			const wirePrompt = Symbol();
+			let write: AcpPromptWrite;
+			let source: readonly AgentMessage[];
+			const previous = latest;
+			let join: typeof pendingJoin;
+			let rollback: (() => void) | undefined;
+			let refusedAutomatic: { error: unknown } | undefined;
+			const completeJoin = (sent: boolean) => {
+				if (!join || pendingJoin !== join) return;
+				pendingJoin = undefined;
+				try {
+					if (sent) {
+						foregroundWritten = true;
+						foregroundPrefix = undefined;
+						armAuthority(undefined);
+						opts.onPromptAuthorityChanged?.(false);
+					} else {
+						// The learner's local failure is separate from the guarded
+						// prompt. Roll its staging out of native context and let the
+						// still-current owner settle its own work, if the pipe lives.
+						failedLearnerWrite = new AcpLearnerWriteError(write.source.filter(isLearnerSteer), model);
+						if (beforeLearner) state.messages = beforeLearner;
+						// Apply deferred revocation under the old guard. Only a
+						// revoked owner may be cut off because the join failed.
+						if (!hasAuthority()) client.close();
+					}
+				} finally { join.resolve(); }
+			};
+			const request = client.request<AcpPromptResult>("session/prompt", () => {
+				const prompt = buildPrompt();
+				source = steerAuthority || opts.historyHandoff ? prompt.source : state.messages;
+				return { sessionId, prompt: ensureNonEmptyAcpPrompt(prompt.blocks) };
+			}, {
+				assertDispatch: () => {
+					assertDispatch();
+					try { assertAcpWorkCurrent(writeAuthority); }
+					catch (error) {
+						if (!authority && unguardedPrefix) refusedAutomatic = { error };
+						throw error;
+					}
+				},
+				keepConnectionOnWriteFailure: () => !!join && pendingJoin === join,
+				onWriting: () => {
+					const prior = { authority, foregroundPrefix, latestWrite, promptAdmitted, dispatched, foregroundWritten, latestWirePrompt, unapprovedToolRequest };
+					latestWirePrompt = wirePrompt;
+					wirePending.add(wirePrompt);
+					unapprovedToolRequest = false;
+					// Q285: the runtime does not identify which prompt produced a
+					// session event. Hold ambiguous consumption until delivery of
+					// the learner's write is known, without disarming the old guard.
+					if (steerAuthority && authority && !writeAuthority) join = pendingJoin = Promise.withResolvers<void>();
+					else {
+						foregroundPrefix = writeAuthority ? (authority ? foregroundPrefix : unguardedPrefix) : undefined;
+						armAuthority(writeAuthority);
+						if (steerAuthority && !writeAuthority) foregroundWritten = true;
+						opts.onPromptAuthorityChanged?.(!!writeAuthority);
+					}
+					// This receipt never acknowledges an earlier guarded marker.
+					write = { origin: writeAuthority ? "automatic" : "foreground", source: [...source], authority: writeAuthority, prefix: writeAuthority ? foregroundPrefix : undefined };
+					latestWrite = write;
+					promptAdmitted = false;
+					dispatched = true;
+					return rollback = () => {
+						foregroundPrefix = prior.foregroundPrefix;
+						armAuthority(prior.authority);
+						if (join && previous) latest = previous;
+						latestWrite = prior.latestWrite;
+						promptAdmitted = prior.promptAdmitted;
+						dispatched = prior.dispatched;
+						foregroundWritten = prior.foregroundWritten;
+						latestWirePrompt = prior.latestWirePrompt;
+						unapprovedToolRequest = prior.unapprovedToolRequest;
+						wirePending.delete(wirePrompt);
+						completeJoin(false);
+						opts.onPromptAuthorityChanged?.(!!prior.authority);
+					};
+				},
+				onSent: () => {
+					completeJoin(true);
+					if (write === latestWrite) promptAdmitted = true;
+					try { assertAcpWorkCurrent(write.authority); } catch { return; }
+					opts.onPromptDispatched?.(write.source, write.origin === "automatic", write.prefix);
+				},
 				onResponseReceived: () => { wirePending.delete(wirePrompt); },
 			}).then(async result => {
+				if (pendingJoin) await pendingJoin.promise;
 				// Superseded prompt responses do not end the run; their usage, if
 				// actually reported, is still accounted for once per response.
 				if (result?.usage) { promptUsages.push(result.usage); onUsage?.(acpUsage(result.usage), `${model.provider}:${model.id}`); }
+				assertCurrent();
 				await base.onProviderStreamEvent?.({ stopReason: result?.stopReason, usage: result?.usage }, model);
+				assertCurrent();
 				return result;
+			}, error => {
+				// A connection error can reject before the stdin callback runs.
+				if (join && pendingJoin === join) rollback?.();
+				throw error;
 			});
-			latest = request;
+			if (refusedAutomatic) {
+				// A refused new automatic write must not become the latest prompt
+				// or terminate the still-admitted foreground request.
+				void request.catch(() => {});
+				throw refusedAutomatic.error;
+			}
+			if (!failedLearnerWrite || !previous) latest = request;
 			outstanding.add(request);
 			const forget = () => { outstanding.delete(request); wirePending.delete(wirePrompt); };
 			void request.then(forget, forget);
 			return request;
 		};
+		const withOptionalCargo = (cargo: readonly AgentMessage[], messages: readonly AgentMessage[], blocks: AcpContentBlock[], build = buildAcpPromptBlocks) => {
+			const ids = new Set(cargo.map(message => (message as LhMessage).id).filter(Boolean));
+			const isCargo = (message: AgentMessage) => cargo.includes(message) || (message.role === "custom" && ids.has((message as LhMessage).id));
+			return () => {
+				// Setup, MCP discovery and permit acquisition can all yield.
+				// A revoked marker must not be sent or recorded as learner input.
+				if (!cargo.length || maySteer()) return { blocks, source: messages };
+				state.messages = state.messages.filter(message => !isCargo(message));
+				const source = messages.filter(message => !isCargo(message));
+				return { blocks: build(source), source };
+			};
+		};
 		const queueNextMessages = async (assistant: AssistantMessage, toolResults: ToolResultMessage[]) => {
-			const next = await base.prepareNextTurnWithContext?.({ message: assistant, toolResults, context: context(), newMessages: state.messages.slice(initialCount) }, signal) ?? await base.prepareNextTurn?.(signal);
+			const prospective = context();
+			if (foregroundWritten) prospective.messages.push(...steering);
+			let next = await base.prepareNextTurnWithContext?.({ message: assistant, toolResults, context: prospective, newMessages: state.messages.slice(initialCount) }, signal);
+			assertCurrent();
+			if (!next) next = await base.prepareNextTurn?.(signal);
+			assertCurrent();
 			if (next?.context || next?.model || next?.thinkingLevel) throw new Error("Antigravity cannot replace a live native session context");
 			if (next?.messages) steering.push(...next.messages);
 		};
 		const scheduleSteer = () => {
-			if (!latest || !steering.length || steeringTask || currentPhase() !== "prompting" || appStopped || signal.aborted || updateError) return;
+			if (!latest || !steerReady() || steeringTask || currentPhase() !== "prompting" || appStopped || signal.aborted || updateError) return;
 			setPhase("steering");
 			steeringTask = serialize(async () => {
-				if (currentPhase() !== "steering" || appStopped || signal.aborted) return;
+				if (currentPhase() !== "steering" || appStopped || signal.aborted || !steerReady()) return;
 				if (current) {
 					const decision = await finishTurn(await flushAssistant("stop"));
 					if (decision?.action === "end") { appStopped = true; cancel(); return; }
 				}
-				if (currentPhase() !== "steering" || appStopped || signal.aborted) return;
-				const messages = drain(steering, base.steeringMode);
+				if (currentPhase() !== "steering" || appStopped || signal.aborted || !steerReady()) return;
+				// Bound learner runs don't write another automatic-only prompt. The
+				// existing registry keeps undelivered work for an idle wake; this
+				// live copy can still ride a learner steer before settlement.
+				let messages = foregroundWritten && base.steeringMode !== "all"
+					? steering.splice(steering.findIndex(isForegroundSteer), 1)
+					: drain(steering, base.steeringMode);
+				// Pending host cargo cannot turn into a new request merely because
+				// an earlier learner prompt started with valid admission.
+				if (steerAuthority && !maySteer()) messages = messages.filter(message => !isAutomaticCargo(message));
 				if (!messages.length) return;
 				const instructions = messages.filter(message => message.role === "system");
-				const canonical = messages.filter(message => message.role !== "system");
+				const canonicalSteers = messages.filter(message => message.role !== "system");
+				const reminderBlocks = systemPromptBlocks(instructions);
+				const hasReminder = hasAcpPromptContent(reminderBlocks);
+				let automaticOnly = !!steerAuthority && !canonicalSteers.some(isLearnerSteer) && !hasReminder;
+				const before = state.messages.slice();
 				let committed = false;
 				let failed = false;
 				try {
-					const before = state.messages.length;
+					if (automaticOnly) checkSteer();
 					const nextContext = context();
-					nextContext.messages.push(...canonical, ...instructions);
+					nextContext.messages.push(...canonicalSteers, ...instructions);
+					assertCurrent();
 					const prepared = await base.prepareRequest?.({ context: nextContext, model, thinkingLevel: level }, signal);
+					assertCurrent();
 					signal.throwIfAborted();
 					if (currentPhase() !== "steering" || appStopped || signal.aborted) return;
 					const nextModel = prepared?.model ?? model;
 					const nextLevel = prepared?.thinkingLevel ?? level;
 					if (live && (nextModel.id !== live.modelId || nextLevel !== live.thinkingLevel)) throw new Error("Antigravity cannot change a model during a running prompt");
-					const preparedMessages = prepared?.context ? prepared.context.messages : [...state.messages, ...canonical];
-					const blocks = buildAcpPromptBlocks(preparedMessages.slice(before));
-					// ACP has no mid-session system role. Carry the host reminder only
-					// on this prompt, outside the canonical conversation and resume hash.
-					for (const { content } of instructions) {
-						if (typeof content === "string") blocks.push({ type: "text", text: content });
-						else blocks.push(...content);
-					}
+					const transient = new Set<AgentMessage>(instructions);
+					const preparedMessages = prepared?.context
+						? (transient.size ? prepared.context.messages.filter(message => !transient.has(message)) : prepared.context.messages)
+						: [...before, ...canonicalSteers];
+					const delta = preparedMessages.slice(before.length);
+					const cargo = steerAuthority ? delta.filter(isAutomaticCargo) : [];
+					const hasLearner = delta.some(isLearnerSteer);
+					automaticOnly = !!steerAuthority && !hasLearner && !hasReminder;
+					if (foregroundWritten && automaticOnly) return;
+					// ACP has no mid-session system role. Carry transient host reminders
+					// only on this prompt, outside canonical history and resume hashes.
+					const buildDeltaBlocks = (source: readonly AgentMessage[]) => [...buildAcpPromptBlocks(source), ...reminderBlocks];
+					const blocks = buildDeltaBlocks(delta);
 					if (hasAcpPromptContent(blocks)) {
 						await acquire();
+						if (automaticOnly) checkSteer();
 						if (currentPhase() !== "steering" || appStopped || signal.aborted) {
 							if (currentPhase() === "in_tool" || currentPhase() === "terminating" || signal.aborted || appStopped) release();
 							return;
@@ -699,26 +942,33 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					// already-emitted steer messages, and emit's assertCurrent() never
 					// runs while sendPrompt holds an unsettled pendingJoin.
 					const hasPrompt = hasAcpPromptContent(blocks);
-					const promptBlocks = hasPrompt ? ensureNonEmptyAcpPrompt(blocks) : undefined;
 					if (prepared?.context) {
-						state.messages = prepared.context.messages;
+						state.messages = preparedMessages;
 						if (prepared.context.tools) state.tools = prepared.context.tools;
 					} else {
-						state.messages.push(...canonical);
+						state.messages.push(...canonicalSteers);
 					}
 					model = nextModel;
 					level = nextLevel;
 					committed = true;
-					for (const message of canonical) {
+					for (const message of canonicalSteers) {
+						if (isAutomaticCargo(message)) continue;
 						await emit({ type: "message_start", message });
 						await emit({ type: "message_end", message }, false);
 					}
-					if (promptBlocks && !signal.aborted && !appStopped && currentPhase() !== "terminating" && !uncertain && !updateError) {
-						promptAdmitted = false;
+					if (hasPrompt && !signal.aborted && !appStopped && currentPhase() !== "terminating" && !uncertain && !updateError) {
+						const writeAuthority = steerAuthority
+							? (automaticOnly ? steerAuthority : hasLearner ? undefined : authority)
+							: authority;
+						const prompt = withOptionalCargo(automaticOnly ? [] : cargo, delta, blocks, buildDeltaBlocks);
 						if (currentPhase() === "steering") setPhase("prompting");
-						sendPrompt(promptBlocks);
+						sendPrompt(prompt, writeAuthority, automaticOnly ? before : undefined, hasLearner ? before : undefined);
 					}
 				} catch (error) {
+					if (!authority && automaticOnly && !maySteer()) {
+						state.messages = before;
+						return; // permit the already-sent learner prompt to settle
+					}
 					failed = true;
 					throw error;
 				} finally {
@@ -734,9 +984,17 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		registerSteer(scheduleSteer);
 		try {
 			await emit({ type: "agent_start" });
-			for (const message of [...input, ...drain(steering, base.steeringMode)]) await append(message);
+			const queued = drain(steering, base.steeringMode);
+			const firstCargo = new Set(steerAuthority && !opts.authority ? queued.filter(isAutomaticCargo) : []);
+			// Prequeued cargo rides the first learner write, never its own prompt.
+			// Stage it for context validation without publishing it as accepted input.
+			for (const message of [...input, ...queued]) {
+				if (!firstCargo.has(message)) await append(message);
+				else if (maySteer()) state.messages.push(message);
+			}
 			const resumeRef = resumeReference ?? (chatId && !opts.invalidateResume ? ephemeralReferences.get(chatId) : undefined);
 			const invalidate = (durableAlreadyInvalidated = false) => {
+				assertCurrent();
 				// Durable invalidation must succeed before any native mutation.
 				// A staged durable answer consumes that reference atomically with
 				// the accepted occurrence, never in a second store write.
@@ -776,11 +1034,18 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 				const cargo = buildAcpPromptBlocks(input);
 				if (!opts.sidePromptContext) return [...history, ...cargo];
 				const { after } = opts.sidePromptContext;
-				if (!chatId || !opts.resumeOwner || !opts.invalidateResume || tools.length || opts.pendingExternalInput || opts.beforeExternalInputMutation || input.length !== 1 || input[0]?.role !== "user" || !hasAcpPromptContent(cargo)) throw new Error("Antigravity side context requires one new side-thread question and an exact native owner");
+				const delta = canonicalMessages(input);
+				if (!chatId || !opts.resumeOwner || !opts.invalidateResume || tools.length || opts.pendingExternalInput || opts.beforeExternalInputMutation || delta.length !== 1 || delta[0]?.role !== "user" || !hasAcpPromptContent(cargo)) throw new Error("Antigravity side context requires one new side-thread question and an exact native owner");
 				return [...history, ...(legacySideBefore ? [{ type: "text" as const, text: legacySideBefore }] : []), ...cargo, ...(after ? [{ type: "text" as const, text: after }] : [])];
 			};
+			// Archive blocks are wire context, never live-input receipts. Keep
+			// the chosen archive even when the last write gate drops live cargo.
+			const promptPlan = (source: readonly AgentMessage[], history?: AcpContentBlock[], legacySideBefore?: string) => {
+				const render = (messages: readonly AgentMessage[]) => prompt(messages, history, legacySideBefore);
+				return { source, blocks: render(source), render };
+			};
 			const archive = (start: number) => canonical.slice(start, handoff?.inputStart).filter((_message, index) => !handoff?.omitHistoryIndices?.has(start + index));
-			const replayPrompt = (history: readonly AgentMessage[], input: readonly AgentMessage[], options: AcpHistoryHandoffOptions = {}, extraCargo?: AcpContentBlock[]): AcpContentBlock[] | undefined => {
+			const handoffBlocks = (history: readonly AgentMessage[], input: readonly AgentMessage[], options: AcpHistoryHandoffOptions = {}, extraCargo?: readonly AcpContentBlock[]): AcpContentBlock[] | undefined => {
 				const results = input.filter(message => message.role === "toolResult");
 				const pastCalls = new Set(history.flatMap(message => message.role === "assistant" ? message.content.flatMap(block => block.type === "toolCall" ? [block.id] : []) : []));
 				const batch = handoff?.requiredBatch;
@@ -819,12 +1084,12 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					if (bounded) throw new LessonReplayRefusal("The required Antigravity handoff context does not fit or its pending input is no longer available. Switch this lesson to another provider to continue.");
 					return;
 				}
-				const mergedCargo = extraCargo?.length ? [...cargo, ...extraCargo] : cargo;
-				const blocks = prompt(input, mergedCargo);
+				const combined = extraCargo?.length ? [...cargo, ...extraCargo] : cargo;
+				const blocks = prompt(input, combined);
 				if (bounded && promptTextBytes(blocks) > ANTIGRAVITY_MAX_PROMPT_BYTES) throw new LessonReplayRefusal(REPLAY_TOO_LARGE);
-				return blocks;
+				return combined;
 			};
-			let resumeBlocks: AcpContentBlock[] | undefined;
+			let resumePlan: ReturnType<typeof promptPlan> | undefined;
 			if (resumeOwner && validAntigravityResume(resumeRef, canonical.length) && (!handoff || handoff.inputStart >= resumeRef.messageCount)) {
 				const prefix = canonical.slice(0, resumeRef.messageCount);
 				if (fingerprintMatches(resumeOwner, resumeRef, config, prefix)) {
@@ -835,7 +1100,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						const pure = synchronizedDelta(prefix, delta, pending, externalNames, opts.pendingExternalInput);
 						if (pure) {
 							if (!handoff && opts.sidePromptContext?.before) throw new Error("Antigravity side context requires one new side-thread question and an exact native owner");
-							resumeBlocks = prompt(pure);
+							resumePlan = promptPlan(pure);
 						}
 					} else if (handoff && !opts.pendingExternalInput && !delta.some(isCompaction)) {
 						const currentInput = withoutFailedAssistants(canonical.slice(handoff.inputStart));
@@ -852,17 +1117,18 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 							&& !currentInput.some(message => message.role === "assistant")
 							&& synchronizedDelta(prefix, boundary, pending, externalNames)) {
 							const requiredResults = new Set(boundary.filter(message => message.role === "toolResult"));
-							resumeBlocks = replayPrompt(archive(prefix.length), currentInput, { applyCompaction: false, requiredResults });
+							const history = handoffBlocks(archive(prefix.length), currentInput, { applyCompaction: false, requiredResults });
+							if (history) resumePlan = promptPlan(currentInput, history);
 						}
 					}
 				}
 			}
-			const freshBlocks = async () => {
+			const freshPlan = async () => {
 				if (!handoff) {
 					if (resumeRef) { invalidate(); throw new Error("Antigravity saved session does not match this chat or its current context"); }
 					if (opts.pendingExternalInput) throw new Error("Antigravity cannot answer an external input without a synchronized native session");
 					if (canonical.some(message => message.role === "assistant" || message.role === "toolResult" || isCompaction(message))) throw new Error("Antigravity cannot continue this history without a synchronized native session");
-					return prompt(canonical, [], opts.sidePromptContext?.before);
+					return promptPlan(state.messages, [], opts.sidePromptContext?.before);
 				}
 				const history = archive(0);
 				const currentTail = canonical.slice(handoff.inputStart);
@@ -877,11 +1143,17 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					preparedInput = { message: owner, contentIndex, arguments: opts.preparedExternalInput };
 				}
 				const freshImages = opts.sidePromptContext?.freshImages ? await opts.sidePromptContext.freshImages() : undefined;
-				const blocks = replayPrompt(history, currentInput, { compactionTail: currentTail, lessonContext: opts.sidePromptContext?.before, ...opts.sidePromptContext?.freshLesson?.(), preparedInput }, freshImages);
-				if (!blocks) throw new Error("The required Antigravity handoff context does not fit or its pending input is no longer available");
-				return blocks;
+				if (opts.sidePromptContext?.freshImages) assertDispatch();
+				const cargo = handoffBlocks(
+					history,
+					currentInput,
+					{ compactionTail: currentTail, lessonContext: opts.sidePromptContext?.before, ...opts.sidePromptContext?.freshLesson?.(), preparedInput },
+					freshImages,
+				);
+				if (!cargo) throw new Error("The required Antigravity handoff context does not fit or its pending input is no longer available");
+				return promptPlan(currentInput, cargo);
 			};
-			let blocks = resumeBlocks ?? await freshBlocks();
+			let firstPlan = resumePlan ?? await freshPlan();
 			let mutationStarted = false;
 			const openSession = async (target?: AntigravityResumeReference): Promise<LiveAcpChatSession> => {
 				if (chatId && (await retiringSessions.get(chatId) === false || liveChatSessions.has(chatId))) throw new Error("The previous Antigravity process did not stop; its session cannot be safely resumed");
@@ -914,6 +1186,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					if (chatId && (liveChatSessions.has(chatId) || retiringSessions.has(chatId))) throw new Error(RETIREMENT_FAILED);
 					const env = buildAgyEnv();
 					if (!mutationStarted) {
+						assertDispatch();
 						// Registration/occurrence and current reference checks immediately
 						// precede the host acceptance. No await through consumption and spawn.
 						let durableAnswerAccepted = false;
@@ -929,11 +1202,14 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						invalidate(durableAnswerAccepted);
 						mutationStarted = true;
 					}
+					assertDispatch();
 					const child = runAcp([...ACP_ARGS], { cwd: tempDir, env });
 					if (!child) throw new Error(AntigravityError.NotInstalled);
 					workspaceMayHaveWriter = true;
-					client = new AcpClient(child, undefined, runAcp === defaultRunAcp && process.platform !== "win32");
-					const initialized = await client.request<{ agentCapabilities?: { mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { resume?: object; close?: object } } }>("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: packageMetadata.name, version: packageMetadata.version } }, { signal, timeoutMs: 90_000 });
+					// Setup cannot grant permission. If setup is revoked, even its
+					// ordinary denial can only cancel while the writer retires.
+					client = new AcpClient(child, () => ({ allowed: false, isCurrent: () => !signal.aborted && hasAuthority() }), runAcp === defaultRunAcp && process.platform !== "win32");
+					const initialized = await client.request<{ agentCapabilities?: { mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { resume?: object; close?: object } } }>("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: packageMetadata.name, version: packageMetadata.version } }, { signal, timeoutMs: 90_000, assertDispatch });
 					assertAntigravityRuntime(initialized);
 					if (mcp && initialized.agentCapabilities?.mcpCapabilities?.http !== true) throw new Error("Antigravity does not advertise HTTP MCP support");
 					if (chatId && !isRecord(initialized.agentCapabilities?.sessionCapabilities?.resume)) throw new Error("Antigravity does not advertise native session resume");
@@ -947,7 +1223,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						// Resume restores native history and reconnects the current MCP
 						// registry. We verify the host binding, not hidden CLI history.
 						let restored: Record<string, unknown>;
-						try { restored = await client.request<Record<string, unknown>>("session/resume", { ...setup, sessionId: target.sessionId }, { signal, timeoutMs: 90_000 }); }
+						try { restored = await client.request<Record<string, unknown>>("session/resume", { ...setup, sessionId: target.sessionId }, { signal, timeoutMs: 90_000, assertDispatch }); }
 						catch (error) {
 							if (signal.aborted) throw error;
 							throw new NativeResumeUnavailable("Antigravity could not resume the saved session");
@@ -955,7 +1231,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						if (!validResumeResponse(restored, target.sessionId)) throw new NativeResumeUnavailable("Antigravity did not confirm the restored session");
 						created = { ...restored, sessionId: target.sessionId };
 					} else {
-						created = await client.request<{ sessionId?: string }>("session/new", setup, { signal, timeoutMs: 90_000 });
+						created = await client.request<{ sessionId?: string }>("session/new", setup, { signal, timeoutMs: 90_000, assertDispatch });
 					}
 					if (typeof created?.sessionId !== "string" || !created.sessionId) throw new Error("agy acp returned no session id");
 					if (chatId && (created.sessionId.length > 1024 || /[\u0000-\u001f\u007f]/.test(created.sessionId))) throw new Error("agy acp returned an invalid session id");
@@ -966,11 +1242,12 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 						throw new NativeResumeUnavailable("Antigravity did not advertise model options on the restored session");
 					}
 					try {
-						await selectAntigravityModel(client, created, model.id, level, { signal });
+						await selectAntigravityModel(client, created, model.id, level, { signal, assertDispatch });
 					} catch (error) {
 						if (!target && error instanceof AntigravityModelNotAdvertisedError) notifyAntigravityModelNotAdvertised();
 						throw error;
 					}
+					assertCurrent();
 					// A fresh native setup must complete authenticated discovery of
 					// this run's exact registry before any prompt can be admitted.
 					await mcp?.waitForToolList(signal);
@@ -982,36 +1259,48 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 				}
 			};
 			try {
-				live = await openSession(resumeBlocks ? resumeRef : undefined);
+				live = await openSession(resumePlan ? resumeRef : undefined);
 			} catch (error) {
 				// Only a confirmed-retired, pre-prompt resume attempt can fall
 				// back. New process, fresh bearer, at most one prompt dispatch.
 				if (!handoff || !(error instanceof NativeResumeUnavailable) || signal.aborted) throw error;
-				blocks = await freshBlocks();
+				assertDispatch();
+				firstPlan = await freshPlan();
 				live = await openSession();
 			}
 			if (chatId) liveChatSessions.set(chatId, live);
 			detachClose = live.client.onClose(() => connection.abort());
 			if (agyDiagnosticEnabled()) actionDiagnostics = createAgyActionDiagnostics(tools.map(tool => `mcp_${ACP_MCP_SERVER_NAME}_${tool.name}`));
 			live.client.setPermissionHandler(params => {
-				if (dispatched && params.sessionId === live?.sessionId) actionDiagnostics?.observe(params.toolCall);
-				if (!live || !dispatched || currentPhase() === "terminating" || uncertain || appStopped || signal.aborted || params.sessionId !== live.sessionId) return false;
-				const allowed = isLearnHarnessPermissionRequest(params, tools);
-				// ACP does not identify which prompt sent the request when a steer
-				// overlaps the replaced prompt. Omit the specific notice if ambiguous.
-				if (!allowed && latestWirePrompt && wirePending.size === 1 && wirePending.has(latestWirePrompt) && isRecord(params.toolCall)) unapprovedToolRequest = true;
-				return allowed;
+				// No request-specific identity when two prompts overlap. Check
+				// attribution at receipt, before a pending learner write can settle.
+				const wirePrompt = !pendingJoin && latestWirePrompt && wirePending.size === 1 && wirePending.has(latestWirePrompt) ? latestWirePrompt : undefined;
+				const decide = () => {
+					if (!live || !hasAuthority()) return undefined;
+					const writer = live, owner = authority, prompt = latestWrite;
+					if (dispatched && params.sessionId === writer.sessionId) actionDiagnostics?.observe(params.toolCall);
+					const canAllow = () => dispatched && currentPhase() !== "terminating" && !uncertain && !appStopped && !signal.aborted && params.sessionId === writer.sessionId;
+					const eligible = canAllow();
+					const allowed = eligible && isLearnHarnessPermissionRequest(params, tools);
+					if (eligible && !allowed && wirePrompt && latestWirePrompt === wirePrompt && isRecord(params.toolCall)) unapprovedToolRequest = true;
+					return { allowed, isCurrent: () =>
+						live === writer && !writer.invalidated && (!chatId || liveChatSessions.get(chatId) === writer) &&
+						authority === owner && latestWrite === prompt && !pendingJoin && hasAuthority() &&
+						!signal.aborted && !connection.signal.aborted && (!allowed || canAllow()),
+					};
+				};
+				return pendingJoin ? pendingJoin.promise.then(decide) : decide();
 			});
 			signal.throwIfAborted();
-			unsubscribe = live.client.onUpdate((update, sessionId) => {
-				if (sessionId !== live?.sessionId || !dispatched || uncertain) return;
+			const acceptUpdate = (update: AcpSessionUpdate, sessionId?: string) => {
+				if (sessionId !== live?.sessionId || !dispatched || uncertain || !hasAuthority()) return;
 				if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") actionDiagnostics?.observe(update);
 				if (currentPhase() === "terminating") {
 					if (["agent_message_chunk", "agent_thought_chunk", "tool_call"].includes(update.sessionUpdate)) lateWork = true;
 					return;
 				}
 				if (base.onProviderStreamEvent && ["usage_update", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update.sessionUpdate)) {
-					void serialize(async () => { await base.onProviderStreamEvent?.(update, model); }).catch(() => {});
+					void serialize(async () => { await base.onProviderStreamEvent?.(update, model); assertCurrent(); }).catch(() => {});
 				}
 				if (update.sessionUpdate === "usage_update") {
 					if (typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0) contextWindow = update.size;
@@ -1045,12 +1334,19 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 				}).catch(() => {}); };
 				if (currentPhase() === "in_tool") bufferedUpdates.push(accept);
 				else accept();
+			};
+			unsubscribe = live.client.onUpdate((update, sessionId) => {
+				if (pendingJoin) void pendingJoin.promise.then(() => acceptUpdate(update, sessionId));
+				else acceptUpdate(update, sessionId);
 			});
 			await acquire();
 			live.mcp?.beginTurn(tools, {
+				waitForAuthority: () => pendingJoin?.promise,
+				assertCurrent,
 				beforeToolCall: base.beforeToolCall,
 				afterToolCall: base.afterToolCall,
 				onToolStart: toolCall => {
+					ordinaryPracticeAck = undefined;
 					if (currentPhase() !== "terminating") setPhase("in_tool");
 					release();
 					return serialize(async () => {
@@ -1089,21 +1385,24 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 							if (proof && resultDigest && result.terminate === true && sameExternalInput(message, proof.occurrence) && sameExternalInput(finalExternalCall(canonicalMessages(state.messages).slice(0, -1), annotatedNames), proof.occurrence) && hash(message) === resultDigest) annotatedAck = { proof, resultDigest };
 							else lateWork = true; // Never omit a lookalike or unproven ACK.
 						}
+						if ((opts.confirmPracticeTargetAck || opts.confirmSelectedPracticeAck) && assistant && !isError) practiceAck = { assistant, call: toolCall, message, delivered: false };
 						return true;
 					}
 					if (proof) throw new Error(UNSYNCHRONIZED_END); // A real pose must stop, not continue the native prompt.
 					if (!signal.aborted && !uncertain) {
-						if (assistant) await queueNextMessages(assistant, [message]);
+						if (assistant && (!foregroundWritten || steerReady())) await queueNextMessages(assistant, [message]);
 						// Validate the prospective post-tool context and run worker
 						// preparation before AGY can consume the host result. New
 						// context messages still require an explicit steer prompt;
 						// this is not an exact native model-request boundary.
 						const nextContext = context();
-						nextContext.messages.push(...steering);
+						if (steerReady()) nextContext.messages.push(...steering);
 						const prepared = await base.prepareRequest?.({ context: nextContext, model, thinkingLevel: level }, signal);
+						assertCurrent();
 						if (prepared?.context || prepared?.model || prepared?.thinkingLevel) throw new Error("Antigravity cannot replace a live native session context");
 						await acquire();
 					}
+					if (opts.confirmSelectedPracticeAck && assistant && !isError) ordinaryPracticeAck = { assistant, call: toolCall, message };
 					return false;
 				}),
 				onTransportFailure: error => {
@@ -1112,24 +1411,44 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					setPhase("terminating");
 					bufferedUpdates.length = 0;
 					connection.abort();
-					live?.client.close();
+					if (!revoked) live?.client.close();
 				},
 				onToolResponse: sent => {
 					if (currentPhase() === "in_tool") setPhase("prompting");
-					if (!sent || uncertain || signal.aborted) { bufferedUpdates.length = 0; return; }
+					const ack = ordinaryPracticeAck;
+					ordinaryPracticeAck = undefined;
+					if (!sent || uncertain || signal.aborted || !hasAuthority()) { bufferedUpdates.length = 0; return; }
+					if (ack) opts.confirmSelectedPracticeAck?.(ack.assistant, ack.call, ack.message, false);
 					for (const accept of bufferedUpdates.splice(0)) accept();
 					scheduleSteer();
 				},
-				onStop: () => { if (currentPhase() === "in_tool") setPhase("prompting"); cancel(); },
+				onStop: () => {
+					if (currentPhase() === "in_tool") setPhase("prompting");
+					// MCP calls this only after the terminating response finishes.
+					if (practiceAck) practiceAck.delivered = true;
+					cancel();
+				},
 			});
+			const firstPrompt = withOptionalCargo([...firstCargo], firstPlan.source, firstPlan.blocks, firstPlan.render);
+			// Only learner input parked for this turn can promote this write.
+			// Archived/saved learner text is neither a steer nor proof of a join.
+			const keyOf = (message: AgentMessage) => (message as LhMessage).id || message;
+			const queuedLearner = opts.authority && steerAuthority && (() => {
+				const prior = new Set([...initialMessages, ...input].map(keyOf));
+				const learners = new Set(queued.filter(isLearnerSteer).map(keyOf));
+				return firstPlan.source.some(message => isLearnerSteer(message) && learners.has(keyOf(message)) && !prior.has(keyOf(message)));
+			})();
 			setPhase("prompting");
-			sendPrompt(blocks);
+			sendPrompt(firstPrompt, queuedLearner ? undefined : opts.authority);
 			scheduleSteer();
 			let result: AcpPromptResult;
 			for (;;) {
 				const request = latest!;
 				try { result = await request; }
 				catch (error) {
+					// An older guarded request cannot end a learner join while
+					// its receipt is pending or after that join has succeeded.
+					if (request !== latest && (pendingJoin || failedLearnerWrite || (opts.authority && foregroundWritten))) continue;
 					if (!appStopped) throw error;
 					// A host stop tool may already have durably committed its effect.
 					// That is not proof AGY confirmed the terminal prompt response.
@@ -1147,11 +1466,13 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					if (currentPhase() === "settling") setPhase("prompting");
 					continue;
 				}
-				// The tutor may request a single follow-up after a prose-only
-				// answer. Decide while ACP can still accept it on this session.
-				const canRecover = opts.requireVisibleReply && base.prepareNextTurnWithContext && currentPhase() === "settling" && !uncertain && !outstanding.size &&
-					current?.content.some(block => block.type === "text" && block.text.trim());
-				if (currentPhase() === "settling" && !appStopped && !signal.aborted && (canRecover || steering.length || followUps.length) && acpStopReason(result?.stopReason) === "stop") {
+				// The host may request a continuation after a prose-only
+				// answer (via finishTurn returning "continue" or queueing
+				// steering). Decide while ACP can still accept a prompt on
+				// this session.
+				const canRecover = !failedLearnerWrite && opts.requireVisibleReply && Boolean(base.finishTurn) && currentPhase() === "settling" && !uncertain && !outstanding.size &&
+					Boolean(current?.content.some(block => block.type === "text" && block.text.trim()));
+				if (currentPhase() === "settling" && !failedLearnerWrite && !appStopped && !signal.aborted && (canRecover || steerReady() || followUps.length) && acpStopReason(result?.stopReason) === "stop") {
 					const settled = await serialize(async () => {
 						const assistant = current ? await flushAssistant("stop", undefined, result?.usage) : undefined;
 						const decision = assistant ? await finishTurn(assistant) : undefined;
@@ -1161,8 +1482,8 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					const { assistant, decision } = settled;
 					if (decision?.action === "end") { appStopped = true; break; }
 					if (assistant && decision?.action === "continue") await queueNextMessages(assistant, []);
-					if (!steering.length) steering.push(...drain(followUps, base.followUpMode));
-					if (steering.length && currentPhase() === "settling" && !appStopped && !signal.aborted) {
+					if (!steerReady()) steering.push(...drain(followUps, base.followUpMode));
+					if (steerReady() && currentPhase() === "settling" && !appStopped && !signal.aborted) {
 						setPhase("prompting");
 						scheduleSteer();
 						while (steeringTask) await steeringTask;
@@ -1210,6 +1531,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 			retired = await live.cleanup();
 			if (!retired) { uncertain = true; throw new Error(RETIREMENT_FAILED); }
 			const requireSynchronizedEnd = () => {
+				assertCurrent();
 				if (!chatId) return;
 				if (signal.aborted) { uncertain = true; throw new Error("Request was aborted"); }
 				if (!successfulNativeEnd || !closeAcknowledged || uncertain || lateWork || updateError || live?.invalidated || liveChatSessions.get(chatId) !== live || (appStopped && result?.stopReason !== "cancelled" && result?.stopReason !== "end_turn")) {
@@ -1217,6 +1539,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					throw new Error(UNSYNCHRONIZED_END);
 				}
 			};
+			assertCurrent();
 			if (signal.aborted) reason = "aborted";
 			// A successful close/retirement is necessary, not sufficient. Any
 			// known work outside the synchronized transcript forbids success.
@@ -1262,26 +1585,45 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 			retired ??= await live?.cleanup();
 			if (retired === false || (chatId && appStopped)) uncertain = true;
 			const failure = retired === false ? new Error(RETIREMENT_FAILED) : updateError ?? error;
-			if (!dispatched && !signal.aborted && failure instanceof LessonReplayRefusal) opts.historyHandoff?.onReplayRefused?.(failure);
-			if (!appStopped || signal.aborted || uncertain) await finishTurn(await flushAssistant(signal.aborted ? "aborted" : "error", failure instanceof Error ? failure.message : String(failure)));
+			if (!dispatched && !signal.aborted && failure instanceof LessonReplayRefusal && hasAuthority()) opts.historyHandoff?.onReplayRefused?.(failure);
+			if (failedLearnerWrite) {
+				// A lost transport can't settle a guarded prompt. Keep only a
+				// previously admitted foreground prefix, never its partial output.
+				state.messages = [...(foregroundPrefix ?? initialMessages)];
+			} else if (hasAuthority() && (!appStopped || signal.aborted || uncertain)) {
+				try { await finishTurn(await flushAssistant(signal.aborted ? "aborted" : "error", failure instanceof Error ? failure.message : String(failure))); }
+				catch (settlementError) { if (!revoked) throw settlementError; }
+			}
 		} finally {
 			release();
 			clearTimeout(cancelTimer);
 			signal.removeEventListener("abort", onAbort);
 			detachClose?.();
-			live?.client.setPermissionHandler(() => false);
+			live?.client.setPermissionHandler(() => undefined);
 			// A successful path already has bounded retirement proof. Do not
 			// yield between its last authority check and candidate publication.
 			retired ??= await live?.cleanup();
 			unsubscribe?.();
 			if (chatId && live && liveChatSessions.get(chatId) === live) {
 				liveChatSessions.delete(chatId);
-				if (retired && candidate) candidates.set(chatId, candidate);
+				if (retired && candidate && hasAuthority()) {
+					candidates.set(chatId, candidate);
+					// Prove native delivery without changing the resume projection.
+					// Common host settlement decides whether to stamp this exact ACK.
+					if (!signal.aborted && practiceAck?.delivered && state.messages.at(-1) === practiceAck.message) {
+						opts.confirmPracticeTargetAck?.(practiceAck.assistant, practiceAck.call, practiceAck.message);
+						opts.confirmSelectedPracticeAck?.(practiceAck.assistant, practiceAck.call, practiceAck.message, true);
+					}
+				}
 			}
+			hasAuthority();
 			if (claimedWorkspace && !workspaceMayHaveWriter) claimedWorkspaces.delete(claimedWorkspace);
-			if (actionDiagnostics) agyDiagnostic("acp.turn", { ...actionDiagnostics.summary(), toolStarts, candidate: !!candidate, retired: retired ?? false });
+			if (actionDiagnostics) agyDiagnostic("acp.turn", { ...actionDiagnostics.summary(), toolStarts, candidate: !!candidate && !revoked, retired: retired ?? false });
 		}
-		await emit({ type: "agent_end", messages: state.messages.slice(initialCount) });
+		try {
+			if (failedLearnerWrite) throw failedLearnerWrite;
+			await emit({ type: "agent_end", messages: revoked ? [] : state.messages.slice(initialCount) });
+		} finally { hasAuthority(); armAuthority(undefined); }
 	};
 
 	function start(input: AgentMessage[] = []): Promise<void> {
@@ -1290,7 +1632,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 		const currentRun = { controller, done: Promise.resolve(), steer: () => {} };
 		active = currentRun;
 		errorMessage = undefined;
-		currentRun.done = Promise.resolve().then(() => run(input, controller.signal, callback => { currentRun.steer = callback; })).finally(() => {
+		currentRun.done = Promise.resolve().then(() => run(input, controller, callback => { currentRun.steer = callback; })).finally(() => {
 			active = undefined;
 			streamingMessage = undefined;
 			pendingToolCalls.clear();

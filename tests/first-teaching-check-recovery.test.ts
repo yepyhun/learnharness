@@ -2543,3 +2543,108 @@ describe("hasRequiredUnvisitedPlanNodes & closing/optional exemption — integra
 		assert.equal(endsInFailedTurn(saved.messages), false);
 	});
 });
+
+describe("plugin teaching session kind compatibility (#1745)", () => {
+	it("disables check recovery when phaseTools filters out quiz/explain even if raw tools had them", async () => {
+		const run = scripted([
+			...planInitSteps(PLAN_MERMAID, "plan-filtered-tools"),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat = createConfiguredChat("Test: filtered phaseTools disables recovery");
+		const factory = teacherFactory(run.engine, chat.id, () => {}, {
+			sessionKind: { id: "fixture:no-checks", tools: { teacher: { quiz: false, explain: false } } },
+		});
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Start." }, factory);
+
+		assert.equal(run.dispatchCount, 3, "no recovery continuation when filtered phaseTools has no quiz/explain tool");
+		assert.equal(hasUnresolvedQuestion(chatStore.getChat(chat.id)!.messages), false);
+	});
+
+	it("skips check recovery for custom plugin teaching kinds with custom prompts.teacher (first-turn and mid-plan)", async () => {
+		const run = scripted([
+			...planInitSteps(PLAN_MERMAID, "plan-custom-prompt"),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat = createConfiguredChat("Test: custom prompts.teacher skips first-turn recovery");
+		const factory = teacherFactory(run.engine, chat.id, () => {}, {
+			sessionKind: {
+				id: "fixture:socratic",
+				prompts: { teacher: "Guide the learner with open dialogue without mandatory per-step quizzes." },
+			},
+		});
+
+		await turn(run.engine, chat.id, { type: "text", text: "Teach me." }, factory);
+		await turn(run.engine, chat.id, { type: "text", text: "Let's begin." }, factory);
+
+		assert.equal(run.dispatchCount, 3, "custom prompts.teacher must not be forced into native check recovery");
+		assert.equal(hasUnresolvedQuestion(chatStore.getChat(chat.id)!.messages), false);
+
+		// Mid-plan answer under custom prompts.teacher also skips recovery
+		const midRun = scripted([
+			...planInitSteps(PLAN_MERMAID, "plan-custom-prompt-mid"),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-cp-1" })], { stopReason: "toolUse" }),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat2 = createConfiguredChat("Test: custom prompts.teacher skips mid-plan recovery");
+		const factory2 = teacherFactory(midRun.engine, chat2.id, () => {}, {
+			sessionKind: {
+				id: "fixture:socratic",
+				prompts: { teacher: "Guide the learner with open dialogue." },
+			},
+		});
+		await turn(midRun.engine, chat2.id, { type: "text", text: "Teach me." }, factory2);
+		await turn(midRun.engine, chat2.id, { type: "text", text: "Start." }, factory2);
+		await turn(
+			midRun.engine,
+			chat2.id,
+			{ type: "answer", toolCallId: "chk-cp-1", answer: gradedAnswer("chk-cp-1") },
+			factory2,
+		);
+		assert.equal(midRun.dispatchCount, 4, "custom prompts.teacher must not trigger mid-plan recovery");
+	});
+
+	it("skips check recovery for plugin teaching kinds with selected quizTypes while preserving native teach recovery", async () => {
+		const selectedRun = scripted([
+			...planInitSteps(PLAN_MERMAID, "plan-selected-quiz"),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+		]);
+		const chat = createConfiguredChat("Test: selected quizTypes skips recovery");
+		const factory = teacherFactory(selectedRun.engine, chat.id, () => {}, {
+			sessionKind: {
+				id: "fixture:vocab-lesson",
+				selected: {
+					id: "fixture:vocab-lesson",
+					localId: "vocab-lesson",
+					pluginId: "fixture",
+					label: "Vocab Lesson",
+					shape: "teaching",
+					quizTypes: ["vocab_check"],
+					prompts: { prober: "Probe vocab.", teacher: "Teach vocab." },
+					tools: { prober: {}, teacher: {} },
+				},
+			},
+		});
+
+		await turn(selectedRun.engine, chat.id, { type: "text", text: "Teach me vocab." }, factory);
+		await turn(selectedRun.engine, chat.id, { type: "text", text: "Go ahead." }, factory);
+		assert.equal(selectedRun.dispatchCount, 3, "selected quizTypes kind must not be forced into native check recovery");
+
+		// Native teach kind still recovers normally
+		const nativeRun = scripted([
+			...planInitSteps(PLAN_MERMAID, "plan-native-teach"),
+			() => fauxAssistantMessage(SUBSTANTIAL_PROSE),
+			() => fauxAssistantMessage([fauxToolCall("quiz", QUIZ_INPUT, { id: "chk-native-rec" })], { stopReason: "toolUse" }),
+		]);
+		const chat2 = createConfiguredChat("Test: native teach kind keeps recovery");
+		const factory2 = teacherFactory(nativeRun.engine, chat2.id, () => {}, {
+			sessionKind: { id: "teach" },
+		});
+		await turn(nativeRun.engine, chat2.id, { type: "text", text: "Teach me." }, factory2);
+		await turn(nativeRun.engine, chat2.id, { type: "text", text: "Start." }, factory2);
+		assert.equal(nativeRun.dispatchCount, 4, "native teach session still recovers missing opening check");
+		assert.match(nativeRun.histories[3]!, /delivered the opening teaching step after the plan/);
+		assert.equal(hasUnresolvedQuestion(chatStore.getChat(chat2.id)!.messages), true);
+	});
+});

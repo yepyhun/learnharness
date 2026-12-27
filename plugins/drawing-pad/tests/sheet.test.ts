@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { it } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { PluginButtonProps, PluginFrontendContext } from "learnharness-plugin-api";
 import { exportSheet } from "../src/capture.ts";
 import { exportBounds } from "../src/geometry.ts";
@@ -11,7 +8,7 @@ import { Sheets } from "../src/state.ts";
 import type { Stroke } from "../src/strokes.ts";
 
 interface DrawOp {
-  op: "clearRect" | "fillRect" | "drawImage" | "stroke" | "fill" | "moveTo" | "lineTo" | "arc";
+  op: "clearRect" | "fillRect" | "drawImage" | "stroke" | "fill" | "moveTo" | "lineTo" | "arc" | "setTransform";
   args: unknown[];
   fillStyle?: string;
 }
@@ -28,7 +25,7 @@ class FakeContext2D {
   constructor(readonly canvas: FakeCanvas) {}
   isContextLost() { return this.contextLost; }
   resetTransform() {}
-  setTransform() {}
+  setTransform(...args: number[]) { this.ops.push({ op: "setTransform", args }); }
   clearRect(x: number, y: number, w: number, h: number) { this.ops.push({ op: "clearRect", args: [x, y, w, h] }); }
   fillRect(x: number, y: number, w: number, h: number) { this.ops.push({ op: "fillRect", args: [x, y, w, h], fillStyle: this.fillStyle }); }
   drawImage(...args: unknown[]) { this.ops.push({ op: "drawImage", args }); }
@@ -60,10 +57,13 @@ class FakeElement {
   listeners = new Map<string, Set<(event: unknown) => void>>();
   clientWidth = 800;
   clientHeight = 600;
+  ownerDocument?: { documentElement: FakeElement };
   private _src = "";
   private capturedPointers = new Set<number>();
 
-  constructor(readonly tagName: string) {}
+  constructor(readonly tagName: string, ownerDocument?: { documentElement: FakeElement }) {
+    this.ownerDocument = ownerDocument;
+  }
   get src() { return this._src; }
   set src(value: string) { this._src = value; this.attributes.set("src", value); }
   append(...nodes: FakeElement[]) {
@@ -97,6 +97,21 @@ class FakeElement {
   setPointerCapture(id: number) { this.capturedPointers.add(id); }
   hasPointerCapture(id: number) { return this.capturedPointers.has(id); }
   releasePointerCapture(id: number) { this.capturedPointers.delete(id); }
+  contains(node: FakeElement | null): boolean {
+    for (let cur: FakeElement | undefined = node ?? undefined; cur; cur = cur.parent) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
+  closest(selector: string): FakeElement | null {
+    const attrs = [...selector.matchAll(/\[([^\]=]+)\]/g)].map(m => m[1]!);
+    for (let cur: FakeElement | undefined = this; cur; cur = cur.parent) {
+      for (const attr of attrs) {
+        if ((attr === "hidden" && cur.hidden) || cur.attributes.has(attr)) return cur;
+      }
+    }
+    return null;
+  }
   findByClass(name: string): FakeElement | undefined {
     if (this.className === name) return this;
     for (const child of this.children) {
@@ -133,17 +148,22 @@ function withFakeBrowser<T>(fn: (env: {
     window: globalThis.window,
     Image: globalThis.Image,
     ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
     HTMLElement: globalThis.HTMLElement,
+    getComputedStyle: globalThis.getComputedStyle,
   };
+  const docEl = new FakeElement("html");
   const fakeDoc = {
+    documentElement: docEl,
     createElement(tag: string) {
-      if (tag === "canvas") { const c = new FakeCanvas(); createdCanvases.push(c); return c; }
-      return new FakeElement(tag);
+      if (tag === "canvas") { const c = new FakeCanvas(); c.ownerDocument = fakeDoc; createdCanvases.push(c); return c; }
+      return new FakeElement(tag, fakeDoc);
     },
     activeElement: null,
   };
+  docEl.ownerDocument = fakeDoc;
   class FakeImage {
     src = "";
     constructor() { imageCalls.push(this); }
@@ -153,12 +173,18 @@ function withFakeBrowser<T>(fn: (env: {
     observe() {}
     disconnect() {}
   }
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
   Object.assign(globalThis, {
     document: fakeDoc,
     window: { devicePixelRatio: 1 },
     Image: FakeImage,
     ResizeObserver: FakeResizeObserver,
+    MutationObserver: FakeMutationObserver,
     HTMLElement: FakeElement,
+    getComputedStyle: () => ({ fontSize: "16px", backgroundColor: "#141414" }),
     requestAnimationFrame(cb: () => void) { const id = ++frameId; frames.set(id, cb); return id; },
     cancelAnimationFrame(id: number) { frames.delete(id); },
   });
@@ -185,7 +211,7 @@ function pointer(overrides: Partial<{
   };
 }
 
-it("exportSheet skips reference Image decode/draw and crops ink+24px when hideBackground=true, and draws reference when false (D1a/D1b)", async () => {
+it("exportSheet crops around arrow shaft and wings, respecting showQuestion", async () => {
   await withFakeBrowser(async ({ createdCanvases, imageCalls }) => {
     const sheets = new Sheets(() => {}, () => {});
     const state = sheets.session("p", "practice");
@@ -196,7 +222,20 @@ it("exportSheet skips reference Image decode/draw and crops ink+24px when hideBa
     const stroke: Stroke = { tool: "arrow", points: [{ x: 10, y: 10, pressure: 0.5 }, { x: 60, y: 10, pressure: 0.5 }] };
     sheets.update(state, [stroke]);
 
-    // hideBackground: false -> decodes & draws reference Image with union bounds
+    // Default showQuestion=false -> skips reference Image decode and crops around arrow+wings+24px
+    const blankExport = await exportSheet(sheets.capture(state)!, new AbortController().signal);
+    assert.ok(blankExport.data.length > 0);
+    assert.equal(imageCalls.length, 0, "must not decode reference Image when showQuestion is false");
+    const blankCombined = createdCanvases.at(-1)!;
+    const inkOnlyBounds = exportBounds(0, 0, [stroke])!;
+    assert.equal(blankCombined.width, Math.round(inkOnlyBounds.width * 0.5));
+    assert.equal(blankCombined.height, Math.round(inkOnlyBounds.height * 0.5));
+    assert.equal(blankCombined.ctx.ops.filter(o => o.op === "drawImage").length, 1, "draws ink canvas only");
+
+    // showQuestion=true -> decodes & draws reference Image with union bounds including wings
+    sheets.setShowQuestion(true);
+    imageCalls.length = 0;
+    createdCanvases.length = 0;
     const withRef = await exportSheet(sheets.capture(state)!, new AbortController().signal);
     assert.ok(withRef.data.length > 0);
     assert.equal(imageCalls.length, 1);
@@ -206,38 +245,16 @@ it("exportSheet skips reference Image decode/draw and crops ink+24px when hideBa
     assert.equal(refCombined.width, Math.round(refBounds.width * 0.5));
     assert.equal(refCombined.height, Math.round(refBounds.height * 0.5));
     assert.equal(refCombined.ctx.ops.filter(o => o.op === "drawImage").length, 2, "draws ref image + ink canvas");
-
-    // hideBackground: true -> Image 0x, fillStyle === backgroundColor, ink+24px crop only
-    sheets.toggleBlank(state);
-    imageCalls.length = 0;
-    createdCanvases.length = 0;
-    const blankExport = await exportSheet(sheets.capture(state)!, new AbortController().signal);
-    assert.ok(blankExport.data.length > 0);
-    assert.equal(imageCalls.length, 0, "must not decode reference Image when Blank is active");
-    const blankCombined = createdCanvases.at(-1)!;
-    const inkOnlyBounds = exportBounds(0, 0, [stroke])!;
-    assert.equal(blankCombined.width, Math.round(inkOnlyBounds.width * 0.5));
-    assert.equal(blankCombined.height, Math.round(inkOnlyBounds.height * 0.5));
-    assert.equal(blankCombined.ctx.ops.find(o => o.op === "fillRect")?.fillStyle, "#141414");
-    assert.equal(blankCombined.ctx.ops.filter(o => o.op === "drawImage").length, 1, "draws ink canvas only");
-
-    // D1b: palette switch while Blank active updates backgroundColor in export and still uses 0 Image calls
-    sheets.setPalette("#000000", "light", new Map([[state, { id: state.draft!.id, background: "data:image/png;base64,light", backgroundColor: "#ffffff" }]]));
-    imageCalls.length = 0;
-    createdCanvases.length = 0;
-    await exportSheet(sheets.capture(state)!, new AbortController().signal);
-    assert.equal(imageCalls.length, 0);
-    assert.equal(createdCanvases.at(-1)!.ctx.ops.find(o => o.op === "fillRect")?.fillStyle, "#ffffff");
   });
 });
 
-it("mountSheet: Blank button order/visibility/title, 0 camera jump, Shift-line & Arrow preview/commit/cancel, and freehand 0-full-repaint economy", async () => {
+it("mountSheet: minimal toolbar with Arrow, Shift-line & Arrow preview/commit/cancel at 100% and 200% zoom, and freehand 0-full-repaint economy", async () => {
   await withFakeBrowser(async ({ flushFrames }) => {
     const sheets = new Sheets(() => {}, () => {});
     const state = sheets.session("p", "practice");
     sheets.create(state, {
-      background: "data:image/png;base64,ref", backgroundColor: "#141414",
-      width: 400, height: 200, pixelRatio: 1, palette: "dark",
+      background: "", backgroundColor: "#141414",
+      width: 0, height: 0, pixelRatio: 1, palette: "dark",
     });
 
     const mountedButtons = new Map<string, { target: FakeElement; props: PluginButtonProps; updates: Partial<PluginButtonProps>[] }>();
@@ -260,37 +277,20 @@ it("mountSheet: Blank button order/visibility/title, 0 camera jump, Shift-line &
 
     try {
       const toolbar = container.findByClass("drawing-pad-tools")!;
-      const bg = container.findByClass("drawing-pad-background")!;
+      const zoomControls = container.findByClass("drawing-pad-zoom")!;
       const canvas = container.findByClass("drawing-pad-ink") as FakeCanvas;
 
-      // Button DOM order: Pen, Arrow, Eraser, Hand, Undo, Clear, Blank (Blank after Clear!)
-      assert.deepEqual(toolbar.children.map(child => child.dataset.tool), ["Pen", "Arrow", "Eraser", "Hand", "Undo", "Clear", "Blank"]);
+      // Button DOM order: Pen, Arrow, Eraser, Hand, Undo, Clear (no Blank button)
+      assert.deepEqual(toolbar.children.map(child => child.dataset.tool), ["Pen", "Arrow", "Eraser", "Hand", "Undo", "Clear"]);
+      assert.deepEqual(zoomControls.children.map(child => child.dataset.tool), ["Zoom out", "100%", "Zoom in"]);
       assert.equal(mountedButtons.get("Arrow")!.props.iconOnly, true);
       assert.equal(mountedButtons.get("Arrow")!.props.size, "icon-sm");
-      assert.equal(mountedButtons.get("Blank")!.props.size, "sm");
-      assert.equal(mountedButtons.get("Blank")!.target.hidden, false);
-      assert.equal(mountedButtons.get("Blank")!.props.disabled, false);
-      assert.equal(mountedButtons.get("Blank")!.props.title, "Blank sheet");
-      assert.equal(bg.hidden, false);
-
-      // Toggle Blank: background hides, title flips, viewOrigin (bg left/top) does NOT jump
-      const leftBefore = bg.style.left, topBefore = bg.style.top;
-      mountedButtons.get("Blank")!.props.onClick();
-      assert.equal(bg.hidden, true);
-      assert.equal(bg.style.left, leftBefore);
-      assert.equal(bg.style.top, topBefore);
-      assert.equal(mountedButtons.get("Blank")!.props.variant, "secondary");
-      assert.equal(mountedButtons.get("Blank")!.props.title, "Show reference");
-      mountedButtons.get("Blank")!.props.onClick();
-      assert.equal(bg.hidden, false);
-      assert.equal(mountedButtons.get("Blank")!.props.variant, "outline");
-      assert.equal(mountedButtons.get("Blank")!.props.title, "Blank sheet");
 
       // Select Arrow: toolbar aria-label updates
       mountedButtons.get("Arrow")!.props.onClick();
       assert.equal(toolbar.getAttribute("aria-label"), "Drawing tools. Arrow selected.");
 
-      // D2: Arrow short click (<4px) discards with 0 committed strokes & 0 ghost ink
+      // Arrow short click (<4 world units) discards with 0 committed strokes & 0 ghost ink
       canvas.ctx.ops.length = 0;
       canvas.dispatch("pointerdown", pointer({ clientX: 200, clientY: 200 }));
       assert.equal(canvas.ctx.ops.filter(o => o.op === "fill" || o.op === "stroke").length, 0, "no premature dot on Arrow pointerdown");
@@ -303,7 +303,7 @@ it("mountSheet: Blank button order/visibility/title, 0 camera jump, Shift-line &
       const lastClearAfterShort = canvas.ctx.ops.findLastIndex(o => o.op === "clearRect");
       assert.equal(canvas.ctx.ops.slice(lastClearAfterShort + 1).filter(o => o.op === "stroke" || o.op === "fill").length, 0, "0 ghost ink after short arrow discard");
 
-      // D2: Arrow pointercancel discards preview & releases locks
+      // Arrow pointercancel discards preview & releases locks
       canvas.ctx.ops.length = 0;
       canvas.dispatch("pointerdown", pointer({ clientX: 200, clientY: 200 }));
       canvas.dispatch("pointermove", pointer({ clientX: 320, clientY: 200 }));
@@ -315,14 +315,14 @@ it("mountSheet: Blank button order/visibility/title, 0 camera jump, Shift-line &
       const lastClearAfterCancel = canvas.ctx.ops.findLastIndex(o => o.op === "clearRect");
       assert.equal(canvas.ctx.ops.slice(lastClearAfterCancel + 1).filter(o => o.op === "stroke" || o.op === "fill").length, 0, "0 ghost ink after Arrow cancel");
 
-      // Valid Arrow drag (>=4px) commits 2-pt arrow stroke
-      canvas.dispatch("pointerdown", pointer({ clientX: 200, clientY: 200 }));
-      canvas.dispatch("pointermove", pointer({ clientX: 260, clientY: 210 }));
+      // Valid Arrow drag (>=4 world units) commits 2-pt arrow stroke
+      canvas.dispatch("pointerdown", pointer({ clientX: 400, clientY: 300 }));
+      canvas.dispatch("pointermove", pointer({ clientX: 460, clientY: 310 }));
       flushFrames();
-      canvas.dispatch("pointerup", pointer({ clientX: 300, clientY: 200, buttons: 0 }));
+      canvas.dispatch("pointerup", pointer({ clientX: 500, clientY: 300, buttons: 0 }));
       assert.equal(state.draft!.strokes.length, 1);
       assert.equal(state.draft!.strokes[0]!.tool, "arrow");
-      assert.equal(state.draft!.strokes[0]!.points.length, 2);
+      assert.deepEqual(state.draft!.strokes[0]!.points.map(({ x, y }) => [x, y]), [[0, 0], [100, 0]]);
 
       // Shift+Pen: no dot on pointerdown, preview on move, pointercancel discards, pointerup commits 2-pt pen line
       mountedButtons.get("Pen")!.props.onClick();
@@ -335,43 +335,50 @@ it("mountSheet: Blank button order/visibility/title, 0 camera jump, Shift-line &
       canvas.dispatch("pointercancel", pointer({ clientX: 250, clientY: 100, buttons: 0, shiftKey: true }));
       assert.equal(state.draft!.strokes.length, 1, "Shift+Pen cancel discards stroke");
 
-      canvas.dispatch("pointerdown", pointer({ clientX: 100, clientY: 120, shiftKey: true }));
-      canvas.dispatch("pointermove", pointer({ clientX: 150, clientY: 130, shiftKey: true }));
+      canvas.dispatch("pointerdown", pointer({ clientX: 400, clientY: 320, shiftKey: true }));
+      canvas.dispatch("pointermove", pointer({ clientX: 450, clientY: 330, shiftKey: true }));
       flushFrames();
-      canvas.dispatch("pointerup", pointer({ clientX: 220, clientY: 120, buttons: 0, shiftKey: true }));
+      canvas.dispatch("pointerup", pointer({ clientX: 520, clientY: 320, buttons: 0, shiftKey: true }));
       assert.equal(state.draft!.strokes.length, 2);
       assert.equal(state.draft!.strokes[1]!.tool, "pen");
-      assert.equal(state.draft!.strokes[1]!.points.length, 2);
+      assert.deepEqual(state.draft!.strokes[1]!.points.map(({ x, y }) => [x, y]), [[0, 20], [120, 20]]);
 
-      // Freehand Pen preserves 0-full-repaint incremental economy
-      const clearsBeforeFreehand = canvas.ctx.ops.filter(o => o.op === "clearRect").length;
-      canvas.dispatch("pointerdown", pointer({ clientX: 150, clientY: 300 }));
-      canvas.dispatch("pointermove", pointer({ clientX: 170, clientY: 310 }));
-      canvas.dispatch("pointermove", pointer({ clientX: 190, clientY: 320 }));
-      canvas.dispatch("pointerup", pointer({ clientX: 210, clientY: 330, buttons: 0 }));
-      assert.equal(canvas.ctx.ops.filter(o => o.op === "clearRect").length, clearsBeforeFreehand, "freehand Pen causes 0 full repaints");
+      // Zoom to 200%: Arrow preview and commit convert screen coords through zoom and paint with zoom transform
+      sheets.setCamera(state, { x: 0, y: 0 }, 2);
+      flushFrames();
+      mountedButtons.get("Arrow")!.props.onClick();
+      canvas.ctx.ops.length = 0;
+      canvas.dispatch("pointerdown", pointer({ clientX: 400, clientY: 300 }));
+      canvas.dispatch("pointermove", pointer({ clientX: 520, clientY: 300 }));
+      flushFrames();
+      const previewTransform = canvas.ctx.ops.findLast(o => o.op === "setTransform");
+      assert.deepEqual(previewTransform?.args.slice(0, 4), [2, 0, 0, 2], "arrow preview paints with 2x zoom transform");
+      canvas.dispatch("pointerup", pointer({ clientX: 600, clientY: 340, buttons: 0 }));
       assert.equal(state.draft!.strokes.length, 3);
-      assert.equal(state.draft!.strokes[2]!.points.length, 4);
+      assert.equal(state.draft!.strokes[2]!.tool, "arrow");
+      assert.deepEqual(state.draft!.strokes[2]!.points.map(({ x, y }) => [x, y]), [[0, 0], [100, 20]]);
 
-      // Blank button hides and disables when sheet has no reference background
-      sheets.create(state, { background: "", backgroundColor: "#141414", width: 0, height: 0, pixelRatio: 1, palette: "dark" });
-      assert.equal(mountedButtons.get("Blank")!.target.hidden, true);
-      assert.equal(mountedButtons.get("Blank")!.props.disabled, true);
+      // Zoomed Shift+Pen commits world coords scaled by zoom
+      mountedButtons.get("Pen")!.props.onClick();
+      canvas.dispatch("pointerdown", pointer({ clientX: 400, clientY: 300, shiftKey: true }));
+      canvas.dispatch("pointermove", pointer({ clientX: 480, clientY: 300, shiftKey: true }));
+      flushFrames();
+      canvas.dispatch("pointerup", pointer({ clientX: 480, clientY: 380, buttons: 0, shiftKey: true }));
+      assert.equal(state.draft!.strokes.length, 4);
+      assert.equal(state.draft!.strokes[3]!.tool, "pen");
+      assert.deepEqual(state.draft!.strokes[3]!.points.map(({ x, y }) => [x, y]), [[0, 0], [40, 40]]);
+
+      // Freehand Pen preserves 0-full-repaint incremental economy even while zoomed
+      const clearsBeforeFreehand = canvas.ctx.ops.filter(o => o.op === "clearRect").length;
+      canvas.dispatch("pointerdown", pointer({ clientX: 420, clientY: 320 }));
+      canvas.dispatch("pointermove", pointer({ clientX: 440, clientY: 340 }));
+      canvas.dispatch("pointermove", pointer({ clientX: 460, clientY: 360 }));
+      canvas.dispatch("pointerup", pointer({ clientX: 480, clientY: 380, buttons: 0 }));
+      assert.equal(canvas.ctx.ops.filter(o => o.op === "clearRect").length, clearsBeforeFreehand, "freehand Pen causes 0 full repaints");
+      assert.equal(state.draft!.strokes.length, 5);
+      assert.equal(state.draft!.strokes[4]!.points.length, 4);
     } finally {
       sheet.dispose();
     }
   });
-});
-
-it("styles.css replaces overflow-x:auto with wrap, hides span[hidden], and enforces Emil motion rules", () => {
-  const cssPath = path.join(fileURLToPath(new URL("../src/styles.css", import.meta.url)));
-  const css = fs.readFileSync(cssPath, "utf8");
-  assert.doesNotMatch(css, /overflow-x:\s*auto/);
-  assert.match(css, /flex-wrap:\s*wrap/);
-  assert.match(css, /align-content:\s*flex-start/);
-  assert.match(css, /\.drawing-pad-tools\s*>\s*span\[hidden\]\s*\{\s*display:\s*none;/);
-  assert.match(css, /transition:\s*none/);
-  assert.match(css, /:not\(:disabled\):active[\s\S]*transform:\s*scale\(0\.97\)/);
-  assert.match(css, /@media\s*\(hover:\s*hover\)/);
-  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
 });

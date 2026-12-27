@@ -49,8 +49,10 @@ import {
 import { SubscriptionRequestCycle, usageWasAdmitted } from "../src/agent/subscription-request-cycle.ts";
 import { createTeacherAgent } from "../src/agent/teacher-agent.ts";
 import { runPiTurn } from "../src/server/pi/ui-stream.ts";
+import { CLAUDE_CODE_API } from "../src/agent/claude-code/constants.ts";
 import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { createClaudeCodeStreamFunction, type RunClaude } from "../src/agent/claude-code/stream.ts";
+import { createClaudeCodeStreamFunction, type ClaudeStreamOptions, type RunClaude } from "../src/agent/claude-code/stream.ts";
+import { guardSavedWorkStream } from "../src/agent/saved-work-consumption.ts";
 import { retryDrops } from "../src/core/input-events.ts";
 import { newMessageId, newUserMessage, type LhMessage } from "../src/core/native-messages.ts";
 
@@ -1955,5 +1957,232 @@ test("PROV-4: interactive paused-iterator return retires parked child, nested wa
 			assert.equal(getEventListeners(controller.signal, "abort").length, 0, `round ${i + 1} stateless toolUse must leave 0 abort listeners`);
 		}
 		assert.equal(clock.activeCount, 0);
+	}
+});
+
+test("WatchdogStream cascades abort to parked Claude child when WorkerRequestStream or guardSavedWorkStream revokes authority on toolUse", { timeout: 10_000 }, async (t) => {
+	const heldRead = { id: "toolu_revoked_handoff", name: "read", arguments: { path: "notes.md" } };
+	const toolUseLines = [
+		streamEvent({ type: "message_start", message: { usage: {} } }),
+		streamEvent({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: heldRead.id, name: "mcp__learnharness__read", input: {} } }),
+		streamEvent({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(heldRead.arguments) } }),
+		streamEvent({ type: "content_block_stop", index: 0 }),
+		streamEvent({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} }),
+		streamEvent({ type: "message_stop" }),
+	];
+
+	// Part A: WorkerRequestStream declines handoff because assertDispatch was revoked
+	// right before finish(). WatchdogStream must cascade callerSignal abort inward on
+	// post-completion end() so the parked Claude child exits instead of leaking.
+	{
+		const clock = new FakeClock();
+		const { runClaude, children } = createFakeClaudeRun(t, [...toolUseLines, callTool(heldRead), HOLD]);
+		const watchedClaude = streamWatchdog(createClaudeCodeStreamFunction(runClaude), {
+			firstEventTimeoutMs: 1000,
+			idleEventTimeoutMs: 500,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+		let checks = 0;
+		// First check is in WorkerRequestStream.start() (admitted); second check is
+		// in WorkerRequestStream.finish() via savedWorkAvailable() (revoked!).
+		const assertDispatch = () => {
+			checks++;
+			if (checks >= 2) throw new DOMException("Session revoked", "AbortError");
+		};
+		const scope = createWorkerRequestScope(watchedClaude, undefined, assertDispatch);
+		t.after(() => scope.close());
+
+		const stream = scope.streamFn(
+			claudeModel(),
+			normalizeContext({ messages: [HI], tools: [READ_TOOL] }),
+			{ sessionId: `${SESSION_ID}-revoked-worker` },
+		);
+		const events = await collect(stream);
+		assert.equal(events.at(-1)?.type, "done");
+		assert.equal(children.length, 1);
+		assert.ok(checks >= 2, "expected WorkerRequestStream to re-check assertDispatch on handoff");
+		await waitForExit(children[0]!);
+		assert.equal(clock.activeCount, 0);
+	}
+
+	// Part B: guardSavedWorkStream wrapping WatchdogStream directly revokes authority
+	// as the terminal done event arrives; explicit source.end() retires the parked child.
+	{
+		const clock = new FakeClock();
+		const { runClaude, children } = createFakeClaudeRun(t, [...toolUseLines, callTool(heldRead), HOLD]);
+		const watchedClaude = streamWatchdog(createClaudeCodeStreamFunction(runClaude), {
+			firstEventTimeoutMs: 1000,
+			idleEventTimeoutMs: 500,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+		});
+		let revoked = false;
+		const guarded = guardSavedWorkStream(watchedClaude, () => {
+			if (revoked) throw new DOMException("Session revoked", "AbortError");
+		});
+		const controller = new AbortController();
+		const stream = guarded(
+			claudeModel(),
+			normalizeContext({ messages: [HI], tools: [READ_TOOL] }),
+			{ sessionId: `${SESSION_ID}-revoked-guard`, signal: controller.signal },
+		);
+		await assert.rejects(async () => {
+			for await (const event of stream) {
+				if (event.type === "done") revoked = true;
+			}
+		}, { name: "AbortError" });
+		assert.equal(children.length, 1);
+		await waitForExit(children[0]!);
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+		assert.equal(clock.activeCount, 0);
+	}
+});
+
+test("piEngineForSpec preserves #1745 dispatch authority (fetch, Codex SSE, Bedrock sessionSignal, Claude assertDispatch) through streamWatchdog", async (t) => {
+	// Part A: HTTP provider fetch guard + Codex transportPolicy
+	{
+		const providerId = "watchdog-authority-codex-fixture";
+		const faux = createFauxCore({});
+		const modelEntry = { ...faux.getModel(), api: "openai-codex-responses" as Api, provider: providerId, id: "codex-fixture" };
+		const seenTransports: Array<unknown> = [];
+		let fetchRevoked = false;
+		let innerFetchCalls = 0;
+		const streamImpl: StreamFunction = (_m, _c, options) => {
+			seenTransports.push((options as SimpleStreamOptions & { transport?: unknown })?.transport);
+			const s = new AssistantMessageEventStream();
+			const doneMsg = makeMessage({ provider: providerId, model: modelEntry.id, content: [{ type: "text", text: "ok" }] });
+			void (async () => {
+				try {
+					await options?.fetch?.("https://example.invalid/v1/responses", {});
+					s.push({ type: "done", reason: "stop", message: doneMsg });
+					s.end();
+				} catch (err) {
+					const errMsg = makeMessage({
+						provider: providerId,
+						model: modelEntry.id,
+						stopReason: "error",
+						errorMessage: err instanceof Error ? err.message : String(err),
+					});
+					s.push({ type: "error", reason: "error", error: errMsg });
+					s.end();
+				}
+			})();
+			return s;
+		};
+		piModels().setProvider(createProvider({
+			id: providerId,
+			models: [modelEntry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream: streamImpl, streamSimple: streamImpl },
+		}));
+		t.after(() => piModels().deleteProvider(providerId));
+
+		const assertDispatch = () => {
+			if (fetchRevoked) throw new DOMException("Revoked", "AbortError");
+		};
+		const savedEngine = piEngineForSpec({ provider: providerId, id: modelEntry.id }, true, undefined, undefined, assertDispatch, undefined, "saved-binding");
+		assert.equal(savedEngine.assertDispatch, assertDispatch);
+		const callerFetch = (async () => {
+			innerFetchCalls++;
+			return new Response("ok");
+		}) as typeof fetch;
+
+		const okRes = await savedEngine.streamFn(savedEngine.model, CONTEXT, { fetch: callerFetch }).result();
+		assert.equal(okRes.stopReason, "stop");
+		assert.equal(innerFetchCalls, 1);
+		assert.equal(seenTransports.at(-1), "sse");
+
+		fetchRevoked = true;
+		const revokedRes = await savedEngine.streamFn(savedEngine.model, CONTEXT, { fetch: callerFetch }).result();
+		assert.equal(revokedRes.stopReason, "error");
+		assert.equal(innerFetchCalls, 1, "revoked assertDispatch must block caller fetch");
+
+		fetchRevoked = false;
+		const nativeEngine = piEngineForSpec({ provider: providerId, id: modelEntry.id }, true, undefined, undefined, assertDispatch, undefined, "native");
+		const nativeRes = await nativeEngine.streamFn(nativeEngine.model, CONTEXT, { fetch: callerFetch }).result();
+		assert.equal(nativeRes.stopReason, "stop");
+		assert.equal(seenTransports.at(-1), undefined, "native transportPolicy must not force SSE");
+	}
+
+	// Part B: Bedrock sessionSignal aborts inner WatchdogStream signal synchronously + onPayload invokes assertDispatch
+	{
+		const providerId = "watchdog-authority-bedrock-fixture";
+		const faux = createFauxCore({});
+		const modelEntry = { ...faux.getModel(), api: "bedrock-converse-stream" as Api, provider: providerId, id: "bedrock-fixture" };
+		let innerSignal!: AbortSignal;
+		let onPayloadChecked = false;
+		const streamImpl: StreamFunction = (_m, _c, options) => {
+			innerSignal = options!.signal!;
+			const s = new AssistantMessageEventStream();
+			void (async () => {
+				try {
+					await options?.onPayload?.({ hello: "world" }, modelEntry);
+					onPayloadChecked = true;
+				} catch {
+					// ignored if revoked
+				}
+			})();
+			return s;
+		};
+		piModels().setProvider(createProvider({
+			id: providerId,
+			models: [modelEntry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream: streamImpl, streamSimple: streamImpl },
+		}));
+		t.after(() => piModels().deleteProvider(providerId));
+
+		const sessionController = new AbortController();
+		let payloadChecks = 0;
+		const engine = piEngineForSpec(
+			{ provider: providerId, id: modelEntry.id },
+			true,
+			undefined,
+			undefined,
+			() => { payloadChecks++; },
+			sessionController.signal,
+		);
+		const stream = engine.streamFn(engine.model, CONTEXT, {});
+		await tick();
+		assert.equal(onPayloadChecked, true);
+		assert.equal(payloadChecks, 1);
+		assert.equal(innerSignal.aborted, false);
+
+		sessionController.abort();
+		assert.equal(innerSignal.aborted, true, "aborting Bedrock sessionSignal must synchronously abort inner signal through WatchdogStream");
+		const res = await stream.result();
+		assert.equal(res.stopReason, "aborted");
+	}
+
+	// Part C: Claude Code api receives assertDispatch through WatchdogStream
+	{
+		const providerId = "watchdog-authority-claude-fixture";
+		const faux = createFauxCore({});
+		const modelEntry = { ...faux.getModel(), api: CLAUDE_CODE_API as Api, provider: providerId, id: "claude-fixture" };
+		let receivedAssertDispatch: (() => void) | undefined;
+		const streamImpl: StreamFunction = (_m, _c, options) => {
+			receivedAssertDispatch = (options as ClaudeStreamOptions | undefined)?.assertDispatch;
+			const s = new AssistantMessageEventStream();
+			const doneMsg = makeMessage({ provider: providerId, model: modelEntry.id, content: [{ type: "text", text: "ok" }] });
+			setImmediate(() => {
+				s.push({ type: "done", reason: "stop", message: doneMsg });
+				s.end();
+			});
+			return s;
+		};
+		piModels().setProvider(createProvider({
+			id: providerId,
+			models: [modelEntry],
+			auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+			api: { stream: streamImpl, streamSimple: streamImpl },
+		}));
+		t.after(() => piModels().deleteProvider(providerId));
+
+		const assertDispatch = () => {};
+		const engine = piEngineForSpec({ provider: providerId, id: modelEntry.id }, true, undefined, undefined, assertDispatch);
+		const res = await engine.streamFn(engine.model, CONTEXT, {}).result();
+		assert.equal(res.stopReason, "stop");
+		assert.equal(receivedAssertDispatch, assertDispatch);
 	}
 });

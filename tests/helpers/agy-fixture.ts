@@ -9,7 +9,11 @@ import { after, mock } from "node:test";
 export function installAgyFixture(bin: string, script: string) {
 	const windows = process.platform === "win32";
 	const executable = join(bin, windows ? "agy.exe" : "agy");
-	writeFileSync(executable, "", { mode: 0o700 });
+	writeFileSync(
+		executable,
+		windows ? "" : `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`,
+		{ mode: 0o700 },
+	);
 	const oldPath = process.env.PATH;
 	const oldBinary = process.env.LH_AGY_BINARY;
 	delete process.env.LH_AGY_BINARY;

@@ -29,7 +29,7 @@ import {
 	problemInputForConclude,
 	SEND_TO_USER_TOOL,
 	userFacingTextOf,
-	pluginQuestionResultMatches,
+	pluginQuestionResultMatches, selectedPracticeHistoryOf, isSelectedPracticeSubmission,
 } from "./native-messages.ts";
 import { readPluginQuestionMessageAnnotation, readPluginQuestionAnswer, readPluginQuestionCancellation } from "./plugin-questions.ts";
 import { readPluginProblemSnapshot, readPluginProblemSubmission, pluginProblemById } from "./plugin-problems.ts";
@@ -55,6 +55,7 @@ export interface MarkdownContext {
 	answeredInputs?: ReadonlyMap<ToolResultMessage, Record<string, unknown>>;
 	/** Clean amend_conclude fold keyed by target conclude call id. */
 	concludeAmendments?: ReadonlyMap<string, ConcludeAmendment>;
+	selectedPractice?: NonNullable<ReturnType<typeof selectedPracticeHistoryOf>>;
 }
 
 function markdownContext(messages: ReadonlyArray<LhMessage>, learnerRecord?: boolean): MarkdownContext {
@@ -84,6 +85,7 @@ function markdownContext(messages: ReadonlyArray<LhMessage>, learnerRecord?: boo
 		failedOutputCalls: failedOutputCallIds(messages),
 		learnerRecord,
 		answeredInputs,
+		selectedPractice: selectedPracticeHistoryOf(messages) ?? undefined,
 		concludeAmendments: concludeAmendmentsOf(messages),
 	};
 }
@@ -375,9 +377,12 @@ export function messageMarkdown(
 	const anchor = (anchors ? ` · ${mid}` : "") + (learnerRecord ? ` · ${formattedTime(message.timestamp)}` : "");
 	const parts: string[] = [];
 
-	if (message.role === "custom" && message.customType === "plugin-problem-submission") {
-		const submitted = readPluginProblemSubmission(message.details);
-		if (submitted) parts.push(`### Learner${anchor}\n\n\`\`\`json\n${JSON.stringify({ submission: submitted.submission, thinking: submitted.thinking, ...(submitted.processing ? { processing: submitted.processing } : {}) }, null, 2)}\n\`\`\``);
+	if (message.role === "custom" && message.customType === "selected-practice-dismissed") {
+		if (ctx?.selectedPractice?.dismissals.has(ctx.messages.indexOf(message))) parts.push(`### Dismissed${anchor}\n\nThe learner dismissed the problem.`);
+	} else if (message.role === "custom" && message.customType === "plugin-problem-submission") {
+		const selected = isSelectedPracticeSubmission(message, ctx?.selectedPractice ?? null);
+		const submitted = selected ? ctx?.selectedPractice?.admittedAttempts.get(ctx.messages.indexOf(message))?.data : readPluginProblemSubmission(message.details);
+		if (submitted) parts.push(`### Learner${anchor}\n\n\`\`\`json\n${JSON.stringify({ submission: submitted.submission, thinking: submitted.thinking, ...(!selected && submitted.processing ? { processing: submitted.processing } : {}) }, null, 2)}\n\`\`\``);
 	} else if (learnerRecord && message.role === "custom" && message.customType === "practice-thinking") {
 		const text = (message.details as { text?: unknown } | null)?.text;
 		if (typeof text === "string" && text.trim()) parts.push(`### Learner (notes on the problem)${anchor}\n\n${quotedMarkdown(text)}`);
@@ -399,6 +404,10 @@ export function messageMarkdown(
 	} else if (role === "toolResult") {
 		const result = message as ToolResultMessage;
 		if (result.isError || result.toolName === SEND_TO_USER_TOOL || result.toolName === PRACTICE_AMEND_CONCLUDE_TOOL) return null; // retry context, output ack, or folded amendment, not separate evidence
+		if (message.lhPracticePose || message.lhPracticeClose) {
+			const visible = ctx?.selectedPractice?.publicResults.get(ctx.messages.indexOf(message));
+			return visible ? `### ${visible.kind}${anchor}\n\n${citationsToReadableText(visible.statement)}` : null;
+		}
 		const { heading, body } = toolResultBody(result, ctx);
 		const rendered = learnerRecord
 			? body.map(line => typeof line === "string" ? citationsToReadableText(line) : quotedMarkdown(line.quotedText, line.preserveTabStops)).join("\n\n")

@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ChatRecord, ChatSummary, GraphChain, GraphNode, NotesSource, SessionCheckpoint, CoverageEntry } from "../src/core/contracts.ts";
 import { getGraph, mergeFindings } from "../src/core/graph.ts";
-import type { ChatStore, GraphStore, SourceOrganizationStore } from "../src/core/ports.ts";
+import type { ChatStore, CoverageLedger, GraphStore, SourceOrganizationStore } from "../src/core/ports.ts";
 import { emptySourceOrganization, placeChatInFolder, type SourceOrganization } from "../src/core/source-organization.ts";
 import { createExtractionPipeline } from "../src/agent/subagents/extraction.ts";
 import { prepareAuditorReview, type AuditorCandidateBatch } from "../src/agent/tools/graph.ts";
@@ -63,8 +63,6 @@ function makeMemoryStores(initialOrg: SourceOrganization = emptySourceOrganizati
 		readChains: () => chains.map((c) => structuredClone(c)),
 		appendCheckpoint: (cp) => { checkpoints.push(structuredClone(cp)); },
 		readCheckpoints: () => checkpoints.map((cp) => structuredClone(cp)),
-		appendCoverage: (e) => { coverage.push(structuredClone(e)); },
-		readCoverage: () => coverage.map((e) => structuredClone(e)),
 		upsertSource: (s) => { sources.set(s.id, { ...s, extractions: sources.get(s.id)?.extractions ?? [] }); },
 		readSources: () => [...sources.values()],
 		deleteSources: (ids) => [...ids].reduce((count, id) => count + Number(sources.delete(id)), 0),
@@ -74,9 +72,14 @@ function makeMemoryStores(initialOrg: SourceOrganization = emptySourceOrganizati
 		rewriteLedgers: (next) => {
 			if (next.nodes) { nodes.length = 0; nodes.push(...next.nodes); }
 			if (next.chains) { chains.length = 0; chains.push(...next.chains); }
-			if (next.coverage) { coverage.length = 0; coverage.push(...next.coverage); }
 			if (next.checkpoints) { checkpoints.length = 0; checkpoints.push(...next.checkpoints); }
 		},
+	};
+
+	const coverageLedger: CoverageLedger = {
+		read: () => coverage.map((e) => structuredClone(e)),
+		append: (e) => { coverage.push(structuredClone(e)); },
+		rewrite: (entries) => { coverage.length = 0; coverage.push(...entries.map((e) => structuredClone(e))); },
 	};
 
 	const sourceOrganizationStore: SourceOrganizationStore = {
@@ -97,6 +100,7 @@ function makeMemoryStores(initialOrg: SourceOrganization = emptySourceOrganizati
 		sources,
 		chatStore,
 		graphStore,
+		coverage: coverageLedger,
 		sourceOrganizationStore,
 		getOrg: () => org,
 		setOrg: (next: SourceOrganization) => { org = structuredClone(next); },
@@ -183,6 +187,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const bioPipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Proton gradient", statement: "Proton gradients power ATP synthase across membranes.", aliases: [], messageId: "m2" }],
@@ -196,7 +201,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		assert.equal(bioStats.nodes, 0, "same root folder subtree links to existing Bio node");
 		assert.ok(bioAuditorPrompt.includes("n_bio_grad"), "same root folder receives Bio candidate");
 
-		// 3. Physics chat MUST NOT see Bio node, and attempting to link to n_bio_grad is refused by validateAuditLinks
+		// 3. Physics chat MUST NOT see Bio node, and attempting to link to n_bio_grad is refused by validateScopedAuditLinks
 		let physAuditorPrompt = "";
 		const fauxPhysAuditor = createFauxCore({});
 		let physAuditorTurns = 0;
@@ -216,6 +221,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const physPipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Potential gradient", statement: "Potential gradients drive ATP synthesis across membranes.", aliases: [], messageId: "m3" }],
@@ -224,7 +230,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 			auditor: { model: fauxPhysAuditor.getModel(), streamFn: fauxPhysAuditor.streamSimple },
 		});
 		const physStats = await physPipe.runExtraction(physChat.id);
-		assert.equal(physAuditorTurns, 2, "validateAuditLinks rejected out-of-scope linkTo and forced retry");
+		assert.equal(physAuditorTurns, 2, "validateScopedAuditLinks rejected out-of-scope linkTo and forced retry");
 		assert.ok(!physAuditorPrompt.includes("n_bio_grad"), "Physics auditor never receives Bio candidates");
 		assert.equal(physStats.nodes, 1, "Physics creates its own isolated node");
 
@@ -233,7 +239,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 			physChat.id,
 			{ propositions: [{ id: "p2", name: "Direct guard", statement: "Attempted out-of-scope merge.", aliases: [] }], chains: [] },
 			{ links: [{ id: "p2", linkTo: "n_bio_grad" }] },
-			{ chatStore: env.chatStore, graphStore: env.graphStore },
+			{ chatStore: env.chatStore, graphStore: env.graphStore, coverage: env.coverage },
 			{ foldedAt: "2026-10-30T00:00:00Z", allowedLinkNodeIds: new Set() },
 		);
 		assert.equal(directStats.nodes, 1, "mergeFindings step 1 refuses out-of-scope linkTo and creates a new node");
@@ -339,6 +345,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const pipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Entropy", statement: "Entropy increases in isolated systems.", aliases: [], messageId: "m2" }],
@@ -383,6 +390,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const pipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Osmosis", statement: "Osmosis balances solute concentration.", aliases: [], messageId: "m2" }],
@@ -396,7 +404,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		});
 		const stats = await pipe.runExtraction(c2.id);
 		assert.equal(env.getOrgReads(), 1, "sourceOrganizationStore.read() called exactly once inside withAuditLock");
-		assert.equal(stats.nodes, 0, "snapshot taken at lock entry stayed consistent through validateAuditLinks and mergeFindings");
+		assert.equal(stats.nodes, 0, "snapshot taken at lock entry stayed consistent through validateScopedAuditLinks and mergeFindings");
 	});
 
 	it("corrupt/newer source-organization.json logs a warning and restricts linking strictly to the source's own previous nodes (0 crash, 0 cross-subject merge)", async () => {
@@ -452,6 +460,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 			const pipe = createExtractionPipeline({
 				chatStore: env.chatStore,
 				graphStore: env.graphStore,
+				coverage: env.coverage,
 				sourceOrganizationStore: env.sourceOrganizationStore,
 				extractor: scriptedEngine("submit_findings", {
 					propositions: [
@@ -525,6 +534,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const bp2Pipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Nernst potential", statement: "Nernst potential sets ion equilibrium.", aliases: [], messageId: "m_bp2" }],
@@ -541,6 +551,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const bp1Pipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p_flux", name: "Equilibrium flux", statement: "Net flux vanishes at equilibrium potential.", aliases: [], messageId: "m_bp1" }],
@@ -579,6 +590,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const physPipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Enzyme kinetics", statement: "Enzymes lower activation energy without altering equilibrium.", aliases: [] }],
@@ -605,6 +617,7 @@ describe("folder-scoped graph audit & merge isolation", () => {
 		const bioPipe = createExtractionPipeline({
 			chatStore: env.chatStore,
 			graphStore: env.graphStore,
+			coverage: env.coverage,
 			sourceOrganizationStore: env.sourceOrganizationStore,
 			extractor: scriptedEngine("submit_findings", {
 				propositions: [{ id: "p1", name: "Enzyme kinetics", statement: "Enzymes lower activation energy without altering equilibrium.", aliases: [] }],

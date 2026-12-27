@@ -23,6 +23,7 @@
 
 import { emit } from "../core/events.ts";
 import { clearTurnFailureNotice, runningTurn, unregisterTurn } from "./turn-runs.ts";
+import { chatDeletionReserved } from "./chat-deletion-reservation.ts";
 
 interface TurnOwner {
 	token: object;
@@ -61,7 +62,7 @@ export function beginTurn(
 	owner?: object,
 	options?: { preparing?: boolean },
 ): boolean {
-	if (isTurnRunning(chatId)) return false;
+	if (chatDeletionReserved(chatId) || isTurnRunning(chatId)) return false;
 	clearTurnFailureNotice(chatId);
 	if (owner) owners().set(chatId, { token: owner, preparing: options?.preparing === true });
 	else owners().delete(chatId);

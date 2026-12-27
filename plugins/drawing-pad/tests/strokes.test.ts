@@ -201,7 +201,7 @@ it("never returns the input history array", () => {
   const history = [pen([point(0)]), pen([point(50)])];
   assert.notEqual(visibleStrokes(history), history); assert.notEqual(visibleStrokes([...history]), history);
 });
-it("computes arrowhead wings at +/-pi/6 and rejects 0-length or non-finite inputs (D2)", () => {
+it("computes arrowhead wings at +/-pi/6 and rejects 0-length or non-finite inputs", () => {
   assert.equal(isInkStroke(pen([point(0)])), true);
   assert.equal(isInkStroke(arrow([point(0), point(50)])), true);
   assert.equal(isInkStroke(erase([point(0)])), false);
@@ -239,7 +239,7 @@ it("strokeSegments preserves pen i=0 dot, 1-point arrow dot, and 2-point arrow w
   assert.deepEqual(segs[2]![0], p1);
   assert.deepEqual(strokeSegments(arrow([p0, p0])), [[p0, p0]]);
 });
-it("erasing only an arrowhead wing removes the arrow while preserving other strokes, Undo and Clear (D3)", () => {
+it("erasing only an arrowhead wing removes the arrow while preserving other strokes, Undo and Clear", () => {
   const freehand = pen([point(0, 100), point(40, 120), point(80, 100)]);
   const shiftLine = pen([point(0, 200), point(100, 200)]);
   const arr = arrow([point(0, 0), point(100, 0)]);

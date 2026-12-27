@@ -116,6 +116,7 @@ export interface AuditorCandidateBatch {
 export interface AuditorReviewScope {
 	allowedNodeIds?: ReadonlySet<string>;
 	allowedSessionIds?: ReadonlySet<string>;
+	assertCurrent?: () => void;
 }
 
 interface CandidateLookup {
@@ -131,11 +132,13 @@ interface CandidateLookup {
 export function prepareAuditorReview(
 	ctx: GraphToolContext,
 	propositions: readonly CandidateProposition[] = [],
-	scope?: AuditorReviewScope,
+	scopeOrAssert?: AuditorReviewScope | (() => void),
 ): {
 	initialCandidates: AuditorCandidateBatch;
 	tools: Record<string, AgentTool<any>>;
 } {
+	const scope = typeof scopeOrAssert === "function" ? { assertCurrent: scopeOrAssert } : scopeOrAssert;
+	const assertCurrent = scope?.assertCurrent;
 	const deps = {
 		chatStore: ctx.chatStore,
 		graphStore: ctx.graphStore,
@@ -154,6 +157,7 @@ export function prepareAuditorReview(
 	const continuations = new Map<string, CandidateRequest>();
 	const tokens = new Map<string, string>();
 	function lookup(requests: readonly CandidateLookup[]): AuditorCandidateBatch {
+		assertCurrent?.();
 		const queries = requests.map((request): CandidateRequest => {
 			if (request.cursor === undefined) return { id: request.id, hints: request.hints ? [...request.hints] : undefined };
 			if (request.hints !== undefined) throw new Error("A continuation already fixes its query. Omit hints, or omit cursor to start a new search.");
@@ -205,6 +209,7 @@ export function prepareAuditorReview(
 				"Each line: name, kind, proposition count, id. Use the id with list_propositions to see what a session covered.",
 			parameters: Type.Object({}),
 			execute: serverExecute("list_sessions", Type.Object({}), async (): Promise<string> => {
+				assertCurrent?.();
 				const allSessions = graphSessionIndex(deps);
 				const sessions = scope?.allowedSessionIds
 					? allSessions.filter((s) => scope.allowedSessionIds!.has(s.id))
@@ -225,6 +230,7 @@ export function prepareAuditorReview(
 				"(deciding whether a new proposition is really one of these).",
 			parameters: listPropositionsInput,
 			execute: serverExecute("list_propositions", listPropositionsInput, async ({ session }): Promise<string> => {
+				assertCurrent?.();
 				if (scope?.allowedSessionIds && !scope.allowedSessionIds.has(session)) {
 					return `No propositions born in session "${session}". Call list_sessions for the current ids.`;
 				}

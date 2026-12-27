@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { serverExecute } from "../tool-execute.ts";
 import { pdfExtract, pdfInfo, pdfSearch, type PdfOutlineEntry } from "../subagents/pdf-ops.ts";
-import { readBoundedBytes, safeFetch } from "./safe-fetch.ts";
+import { safeFetch } from "./safe-fetch.ts";
 
 /**
  * PDF reading tools for the RESEARCHER sub-agent (owner design B,
@@ -77,7 +77,7 @@ export interface PdfFetchSummary {
 	outline?: PdfOutlineEntry[];
 }
 
-export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> {
+export function createPdfReadTools(dir: string, assertCurrent?: () => void): Record<string, AgentTool<any>> {
 	const pdfFetchInput = Type.Object({
 		url: Type.String({ description: "The PDF URL to download" }),
 	});
@@ -113,6 +113,7 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 					return `web_fetch_pdf failed: invalid URL "${url}"`;
 				}
 				try {
+					assertCurrent?.();
 					const resp = await safeFetch(url, {
 						headers: {
 							"User-Agent": USER_AGENT,
@@ -125,18 +126,24 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 					if (!/application\/pdf/i.test(contentType) && !/\.pdf(\?|$)/i.test(parsedPathname(url))) {
 						throw new Error(`Not a PDF (content-type ${contentType.split(";")[0] || "unknown"})`);
 					}
-					const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES, "PDF too large (over 25 MB)");
+					const declared = Number(resp.headers.get("content-length") ?? 0);
+					if (declared > MAX_PDF_BYTES) throw new Error("PDF too large (over 25 MB)");
+					const bytes = new Uint8Array(await resp.arrayBuffer());
 					if (bytes.length === 0) throw new Error("Empty response");
 					if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF too large (over 25 MB)");
 					const filePath = path.join(/* turbopackIgnore: true */ dir, pdfFileName(url));
+					assertCurrent?.();
 					await fs.writeFile(filePath, bytes);
+					assertCurrent?.();
 					let info: Awaited<ReturnType<typeof pdfInfo>>;
 					try {
 						info = await pdfInfo(filePath);
 					} catch {
 						await fs.rm(filePath, { force: true });
+						assertCurrent?.();
 						throw new Error("The download is not a readable PDF");
 					}
+					assertCurrent?.();
 					const summary: PdfFetchSummary = {
 						path: filePath,
 						url,
@@ -163,7 +170,9 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_info failed: path must stay inside this job's download dir`;
 				try {
+					assertCurrent?.();
 					const info = await pdfInfo(scoped);
+					assertCurrent?.();
 					return {
 						page_count: info.page_count,
 						mean_text_length: info.mean_text_length,
@@ -189,6 +198,7 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_extract failed: path must stay inside this job's download dir`;
 				try {
+					assertCurrent?.();
 					return await pdfExtract(scoped, pages);
 				} catch (err) {
 					return `pdf_extract failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -205,6 +215,7 @@ export function createPdfReadTools(dir: string): Record<string, AgentTool<any>> 
 				const scoped = scopedPath(dir, filePath);
 				if (!scoped) return `pdf_search failed: path must stay inside this job's download dir`;
 				try {
+					assertCurrent?.();
 					const { hits } = await pdfSearch(scoped, query, { literal: true });
 					return { hits };
 				} catch (err) {

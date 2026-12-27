@@ -65,14 +65,15 @@ export function ensureNonEmptyAcpPrompt(blocks: readonly AcpContentBlock[]): Acp
 }
 
 export function toAcpPromptBlocks(messages: readonly Message[]): AcpContentBlock[] {
-	if (messages.length === 1 && messages[0]?.role === "user") {
+	const nonSystem = messages.filter(message => message.role !== "system");
+	if (nonSystem.length === 1 && nonSystem[0]?.role === "user") {
 		const blocks: AcpContentBlock[] = [];
-		appendUserContent(blocks, messages[0].content);
+		appendUserContent(blocks, nonSystem[0].content);
 		return hasAcpPromptContent(blocks) ? blocks : [];
 	}
 
 	const blocks: AcpContentBlock[] = [];
-	for (const message of messages) {
+	for (const message of nonSystem) {
 		if (message.role === "user") {
 			const userBlocks: AcpContentBlock[] = [];
 			appendUserContent(userBlocks, message.content);

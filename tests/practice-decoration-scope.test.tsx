@@ -387,7 +387,7 @@ describe("Practice transcript per-message inline decoration scoping (mounted Cha
 				timestamp: 20,
 			}),
 			newThinkingMessage("call_p2", "Suppose e and f are both identity elements."),
-			...sendToUserStep("msg_hint", "call_h1", "Good setup — avoid thinking about Gradient here; multiply e and f directly.", 30),
+			assistantText("msg_hint", "Good setup — avoid thinking about Gradient here; multiply e and f directly.", 30),
 		];
 
 		// Verify projectView genuinely groups msg_round2_debrief and msg_p2 into the SAME assistant LhViewMessage!
@@ -568,6 +568,123 @@ describe("Practice transcript per-message inline decoration scoping (mounted Cha
 			assert.equal(spansIn('[data-testid="problem-card"]').length, 0, "ProblemCard remains practice:prompt");
 		} finally {
 			await fixture?.close();
+			if (savedObserver) Object.defineProperty(globalThis, "ResizeObserver", savedObserver);
+			else Reflect.deleteProperty(globalThis, "ResizeObserver");
+		}
+	});
+
+	it("scopes plugin practice-shaped sessions by shape, skips teaching/practice decorators in free sessions, and blocks openSideChat when read-only", async () => {
+		const initialMessages: LhMessage[] = [
+			assistantText("msg_before", "Settled note about Bijection.", 1),
+			...nativePose("call_p1", "Show that a Monoid identity is unique.", {
+				messageId: "msg_pose",
+				prefixText: "Hint mentioning Functor.",
+				timestamp: 10,
+			}),
+			assistantText("msg_hint", "Another hint mentioning Gradient.", 20),
+		];
+		const seenScopes: string[] = [];
+		const savedObserver = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+		Object.assign(globalThis, { ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
+
+		const mountSession = async (
+			chatId: string,
+			props: { kind: `${string}:${string}`; initialShape: "practice" | "free"; initialKindUnavailable?: string },
+		) => {
+			let openSideChat!: (options?: { sourceMessageId?: string; draft?: string }) => boolean;
+			const f = await mountPluginChrome(
+				{
+					activate(ctx) {
+						openSideChat = (options) => ctx.app.openSideChat(options);
+						ctx.registerInlineDecorator({
+							id: "all-scopes",
+							scopes: ["teaching:settled", "practice:settled"],
+							match(text, context) {
+								seenScopes.push(context.scope);
+								const out: Array<{ start: number; end: number; key: string }> = [];
+								for (const term of ["Bijection", "Functor", "Gradient"]) {
+									const idx = text.indexOf(term);
+									if (idx >= 0) out.push({ start: idx, end: idx + term.length, key: term.toLowerCase() });
+								}
+								return out;
+							},
+						});
+					},
+				},
+				<Chat chatId={chatId} title="Plugin session" initialMessages={initialMessages} {...props} />,
+				{
+					pathname: `/chat/${chatId}`,
+					prepareDom: (dom) => prepareChatDom(dom, `/chat/${chatId}`),
+					fetch: async (input) => {
+						const url = String(input);
+						if (url === "/api/models") return Response.json({ providers: [], models: [], slots: {} });
+						if (url === "/api/settings") return Response.json({});
+						if (url === `/api/chats/${chatId}`) {
+							return Response.json({
+								id: chatId,
+								kind: props.kind,
+								kindShape: props.initialShape,
+								...(props.initialKindUnavailable ? { kindUnavailable: props.initialKindUnavailable } : {}),
+								messages: initialMessages,
+								turnInFlight: false,
+							});
+						}
+						if (url === `/api/chats/${chatId}/side-chats`) return Response.json({ threads: [], answering: {} });
+						if (url === `/api/jobs?chatId=${chatId}`) return Response.json({ jobs: [], turnInFlight: false });
+						if (url === `/api/chats/${chatId}/stream`) {
+							return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+						}
+						return Response.json({});
+					},
+				},
+			);
+			await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+			return { f, openSideChat };
+		};
+
+		try {
+			// 1. Plugin practice-shaped session shields active pose/hints under practice:prompt while decorating earlier prose as practice:settled.
+			const drill = await mountSession("plugin-drill-1", { kind: "lang:drill", initialShape: "practice" });
+			try {
+				const spansIn = (selector: string) => [...drill.f.document.querySelectorAll(`${selector} .lh-plugin-inline-decorator`)];
+				assert.deepEqual(spansIn('[data-source-message-id="msg_before"]').map((s) => s.textContent), ["Bijection"]);
+				assert.equal(spansIn('[data-source-message-id="msg_before"]')[0]!.getAttribute("data-decorator-scope"), "practice:settled");
+				assert.deepEqual(spansIn('[data-source-message-id="msg_pose"]'), [], "plugin practice pose prose must stay shielded");
+				assert.deepEqual(spansIn('[data-source-message-id="msg_hint"]'), [], "plugin practice hint prose must stay shielded");
+				let opened = false;
+				await act(async () => { opened = drill.openSideChat({ sourceMessageId: "msg_before", draft: "Why?" }); });
+				assert.equal(opened, true, "writable plugin practice session allows openSideChat");
+			} finally {
+				await drill.f.close();
+			}
+
+			// 2. Free session does not falsely pass teaching:settled to teaching/practice decorators, while writable openSideChat works.
+			seenScopes.length = 0;
+			const free = await mountSession("plugin-free-1", { kind: "lang:free", initialShape: "free" });
+			try {
+				assert.equal(free.f.document.querySelectorAll(".lh-plugin-inline-decorator").length, 0, "free session must not run teaching/practice decorators");
+				assert.deepEqual(seenScopes, [], "free session must not emit teaching:settled decorator matches");
+				let opened = false;
+				await act(async () => { opened = free.openSideChat({ sourceMessageId: "msg_before", draft: "Clarify?" }); });
+				assert.equal(opened, true, "writable free session allows openSideChat");
+			} finally {
+				await free.f.close();
+			}
+
+			// 3. Read-only unavailable plugin session refuses openSideChat cleanly.
+			const readOnly = await mountSession("plugin-readonly-1", {
+				kind: "lang:drill",
+				initialShape: "practice",
+				initialKindUnavailable: "The owning plugin is disabled.",
+			});
+			try {
+				let opened = true;
+				await act(async () => { opened = readOnly.openSideChat({ sourceMessageId: "msg_before", draft: "Blocked" }); });
+				assert.equal(opened, false, "read-only plugin session must refuse openSideChat");
+			} finally {
+				await readOnly.f.close();
+			}
+		} finally {
 			if (savedObserver) Object.defineProperty(globalThis, "ResizeObserver", savedObserver);
 			else Reflect.deleteProperty(globalThis, "ResizeObserver");
 		}

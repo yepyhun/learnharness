@@ -56,10 +56,10 @@ it("off-screen ink remains eligible regardless of the current viewport", () => {
 });
 it("panning never changes content, revision, resend detection, or acceptance ownership", () => {
   const { sheets, state } = fixture("practice"); sheets.update(state, [stroke()]); const captured = sheets.capture(state)!;
-  const draft = state.draft; sheets.setTool(state, "hand"); sheets.setPan(state, { x: -10000, y: 5000 });
+  const draft = state.draft; sheets.setTool(state, "hand"); sheets.setCamera(state, { x: -10000, y: 5000 });
   assert.equal(state.draft, draft); assert.equal(sheets.signature(state), captured.signature);
   sheets.accepted(captured); assert.equal(sheets.pending(state), false);
-  sheets.setPan(state, { x: 3, y: -40 }); assert.equal(sheets.capture(state)!.sendImage, false);
+  sheets.setCamera(state, { x: 3, y: -40 }); assert.equal(sheets.capture(state)!.sendImage, false);
 });
 it("export scale is frozen per attempt and does not edit ink or force unchanged practice resends", () => {
   const { sheets, state } = fixture("practice"); sheets.update(state, [stroke()]); const captured = sheets.capture(state)!;
@@ -70,16 +70,18 @@ it("export scale is frozen per attempt and does not edit ink or force unchanged 
 });
 it("teaching acceptance still clears after a camera-only change", () => {
   const { sheets, state } = fixture(); sheets.update(state, [stroke()]); const captured = sheets.capture(state)!;
-  sheets.setPan(state, { x: 100, y: -500 }); sheets.accepted(captured);
+  sheets.setCamera(state, { x: 100, y: -500 }); sheets.accepted(captured);
   assert.equal(state.draft!.strokes.length, 0); assert.deepEqual(state.pan, { x: 100, y: -500 });
 });
 it("camera position belongs to each session and resets only with a new sheet/problem", () => {
   const { sheets, state } = fixture("practice"); sheets.observePoses(state, ["p1"], true); sheets.update(state, [stroke()]);
-  sheets.setPan(state, { x: -800, y: 1200 });
-  assert.deepEqual(sheets.session("b", "practice").pan, { x: 0, y: 0 });
+  sheets.setCamera(state, { x: -800, y: 1200 }, 2);
+  assert.deepEqual(sheets.session("b", "practice").pan, { x: 0, y: 0 }); assert.equal(sheets.session("b", "practice").zoom, 1);
+  sheets.setCamera(state, { x: -800, y: 1200 }); assert.equal(state.zoom, 2);
   assert.deepEqual(sheets.session("a", "practice").pan, { x: -800, y: 1200 });
   sheets.setTool(state, "hand"); sheets.observePoses(state, ["p1", "p2"]);
-  assert.deepEqual(state.pan, { x: 0, y: 0 }); assert.equal(state.tool, "pen");
+  assert.deepEqual(state.pan, { x: 0, y: 0 }); assert.equal(state.zoom, 1); assert.equal(state.tool, "pen");
+  sheets.setCamera(state, { x: 1, y: 1 }, .5); sheets.create(state, blank); assert.equal(state.zoom, 1);
 });
 it("color changes recolor all held sheets and count as practice changes", () => {
   const { sheets, state } = fixture("practice"); sheets.update(state, [stroke()]); sheets.accepted(sheets.capture(state)!);
@@ -150,7 +152,7 @@ it("closing a fully erased sheet preserves its undo history", () => {
 it("palette replacement merges into the newest strokes and preserves reference geometry, camera and attempt snapshots", () => {
   const { sheets, state } = fixture(); sheets.update(state, [stroke()]);
   const before = sheets.capture(state)!, old = state.draft!;
-  sheets.setPan(state, { x: 42, y: -17 }); sheets.update(state, [...old.strokes, stroke(80)]);
+  sheets.setCamera(state, { x: 42, y: -17 }); sheets.update(state, [...old.strokes, stroke(80)]);
   sheets.setPalette("#000000", "light", new Map([[state, { id: old.id, background: "light-reference", backgroundColor: "#ffffff" }]]));
   const next = sheets.capture(state)!;
   assert.equal(next.draft.background, "light-reference"); assert.equal(next.color, "#000000");
@@ -213,7 +215,7 @@ it("publishes the reason for every change: ink for strokes, camera for pan, tool
   sheets.create(state, blank); assert.deepEqual(reasons, ["sheet"]); reasons.length = 0;
   for (let i = 0; i < 5; i++) sheets.update(state, [...state.draft!.strokes, stroke(i * 20)]);
   assert.deepEqual(reasons, ["ink", "ink", "ink", "ink", "ink"]); reasons.length = 0;
-  sheets.setPan(state, { x: 5, y: 6 }); assert.deepEqual(reasons, ["camera"]); reasons.length = 0;
+  sheets.setCamera(state, { x: 5, y: 6 }); assert.deepEqual(reasons, ["camera"]); reasons.length = 0;
   sheets.setTool(state, "eraser"); assert.deepEqual(reasons, ["tool"]); reasons.length = 0;
   sheets.undo(state); sheets.clear(state); assert.deepEqual(reasons, ["ink", "ink"]); reasons.length = 0;
   sheets.setColor("#ff0000"); sheets.dropUntouched(state); assert.deepEqual(reasons, ["sheet", "sheet"]);
@@ -232,83 +234,76 @@ it("pending and signatures keep their meaning: undo to the sent drawing, missed 
   assert.equal(sheets.signature(state), signature, "an eraser that misses everything changes nothing"); assert.equal(sheets.pending(state), false);
   sheets.setColor("#ff0000"); assert.notEqual(sheets.signature(state), signature); assert.equal(sheets.pending(state), true);
 });
-it("D1a: toggleBlank hides reference, flips ref/blank signature and pending reversibly, and no-ops without background", () => {
-  const reasons: PublishReason[] = [];
-  const sheets = new Sheets(reason => reasons.push(reason), () => {});
-  const state = sheets.session("p", "practice");
-  sheets.create(state, { ...blank, palette: "dark" });
-  const s1 = stroke(10), s2 = stroke(60);
-  sheets.update(state, [s1, s2]);
-  sheets.setPan(state, { x: 15, y: -25 });
-  const initialSig = sheets.signature(state);
-  assert.match(initialSig, /:dark:ref:/);
+const reference = { label: "Question", question: "Q", options: [], multiple: false };
+const asked = (id: string) => ({ messageId: `m-${id}`, contentIndex: 0, toolCallId: id, toolName: "quiz" });
+const q1 = asked("Q1"), q2 = asked("Q2");
+function questionFixture(kind: "teaching" | "practice" = "teaching") {
+  const sheets = new Sheets(() => {}, () => {}), state = sheets.session("q", kind);
+  sheets.setShowQuestion(true);
+  sheets.create(state, { ...blank, reference, question: q1, palette: "dark" });
+  return { sheets, state };
+}
+it("an accepted teaching submission removes the sent question but keeps its placement and the camera", () => {
+  const { sheets, state } = questionFixture(); sheets.update(state, [stroke()]); sheets.setCamera(state, { x: 3, y: -900 });
   sheets.accepted(sheets.capture(state)!);
-  assert.equal(sheets.pending(state), false);
-
-  reasons.length = 0;
-  const revBefore = state.draft!.revision;
-  sheets.toggleBlank(state);
-  assert.deepEqual(reasons, ["sheet"]);
-  assert.equal(state.draft!.hideBackground, true);
-  assert.equal(state.draft!.revision, revBefore + 1);
-  assert.deepEqual(state.draft!.strokes, [s1, s2]);
-  assert.deepEqual(state.pan, { x: 15, y: -25 });
-  assert.equal(state.draft!.height, blank.height);
-  assert.match(sheets.signature(state), /:dark:blank:/);
-  assert.equal(sheets.pending(state), true);
-  assert.equal(sheets.capture(state)!.sendImage, true);
-
-  sheets.toggleBlank(state);
-  assert.equal(state.draft!.hideBackground, false);
-  assert.equal(sheets.signature(state), initialSig);
-  assert.equal(sheets.pending(state), false);
-
-  const emptyBg = sheets.session("b", "teaching");
-  sheets.create(emptyBg, { ...blank, background: "", width: 0, height: 0 });
-  const draftBefore = emptyBg.draft; reasons.length = 0;
-  sheets.toggleBlank(emptyBg);
-  assert.equal(emptyBg.draft, draftBefore);
-  assert.deepEqual(reasons, []);
+  assert.deepEqual([state.draft!.background, state.draft!.reference, state.draft!.width, state.draft!.height], ["", undefined, 500, 400]);
+  assert.deepEqual(state.pan, { x: 3, y: -900 });
 });
-it("D1b: Blank survives palette switch, restores pending=false on original palette+unblank, and resets on new pose", () => {
-  const sheets = new Sheets(() => {}, () => {});
-  const state = sheets.session("p", "practice");
-  sheets.observePoses(state, ["pose1"], true);
-  sheets.create(state, { ...blank, palette: "dark" });
-  sheets.update(state, [stroke(10), stroke(40)]);
-  sheets.accepted(sheets.capture(state)!);
-  assert.equal(sheets.pending(state), false);
-
-  sheets.toggleBlank(state);
-  assert.equal(state.draft!.hideBackground, true);
-  assert.equal(sheets.pending(state), true);
-
-  const id = state.draft!.id;
-  sheets.setPalette("#000000", "light", new Map([[state, { id, background: "light-ref", backgroundColor: "#ffffff" }]]));
-  assert.equal(state.draft!.hideBackground, true);
-  assert.equal(state.draft!.backgroundColor, "#ffffff");
-  assert.equal(state.draft!.color, "#000000");
-  assert.equal(state.draft!.palette, "light");
-  assert.equal(sheets.pending(state), true);
-
-  sheets.setPalette("#ffffff", "dark", new Map([[state, { id, background: blank.background, backgroundColor: blank.backgroundColor }]]));
-  assert.equal(state.draft!.hideBackground, true);
-  assert.equal(sheets.pending(state), true);
-  sheets.toggleBlank(state);
-  assert.equal(state.draft!.hideBackground, false);
-  assert.equal(sheets.pending(state), false);
-
-  sheets.setTool(state, "arrow");
-  assert.equal(state.tool, "arrow");
-  sheets.observePoses(state, ["pose1", "pose2"]);
-  assert.equal(state.draft, undefined);
-  assert.equal(state.tool, "pen");
+it("answering without ink removes the question; a chat message without ink and a practice acceptance keep it", () => {
+  const answered = questionFixture();
+  answered.sheets.accepted(answered.sheets.capture(answered.state, q1)!, q1);
+  assert.equal(answered.state.draft!.background, "");
+  const chatted = questionFixture();
+  chatted.sheets.accepted(chatted.sheets.capture(chatted.state)!);
+  assert.equal(chatted.state.draft!.background, blank.background);
+  const practice = questionFixture("practice"); practice.sheets.update(practice.state, [stroke()]);
+  practice.sheets.accepted(practice.sheets.capture(practice.state, q1)!, q1);
+  assert.equal(practice.state.draft!.background, blank.background);
 });
-it("D3: mixed pen/line/arrow strokes preserve Clear/Undo pending and ink state", () => {
+it("only the question being answered is included; a plain message carries it in practice, never in teaching", () => {
+  for (const [kind, plain] of [["teaching", false], ["practice", true]] as const) {
+    const { sheets, state } = questionFixture(kind); sheets.update(state, [stroke()]);
+    assert.equal(sheets.capture(state)!.includeQuestion, plain);
+    assert.equal(sheets.capture(state, q1)!.includeQuestion, true);
+    assert.equal(sheets.capture(state, q2)!.includeQuestion, false);
+  }
+});
+it("a question picture arriving late is not an edit: the sent ink still clears and the anchor is unchanged", () => {
+  const sheets = new Sheets(() => {}, () => {}), state = sheets.session("late", "teaching");
+  sheets.setShowQuestion(true);
+  const { id } = sheets.create(state, { ...blank, background: "", width: 0, height: 0, reference, question: q1, palette: "dark" });
+  sheets.update(state, [stroke()]); const captured = sheets.capture(state, q1)!;
+  for (const [draft, palette] of [[id + 1, "dark"], [id, "light"]] as const)
+    sheets.setQuestion(state, draft, palette, { background: "stale", width: 500, height: 400 });
+  assert.equal(state.draft!.background, "");
+  sheets.setQuestion(state, id, "dark", { background: "question", width: 500, height: 400 });
+  assert.equal(state.draft!.background, "question"); assert.equal(state.draft!.anchored, true);
+  sheets.accepted(captured, q1);
+  assert.equal(state.draft!.strokes.length, 0); assert.equal(state.draft!.anchored, true);
+  sheets.setQuestion(state, id, "dark", { background: "question", width: 500, height: 400 });
+  assert.equal(state.draft!.background, "", "an answered question stays gone");
+});
+it("a repaint that started before the question was removed cannot bring it back", () => {
+  const { sheets, state } = questionFixture(); const id = state.draft!.id;
+  sheets.accepted(sheets.capture(state, q1)!, q1);
+  sheets.setPalette("#000000", "light", new Map([[state, { id, background: "light-question", backgroundColor: "#ffffff" }]]));
+  assert.equal(state.draft!.background, ""); assert.equal(state.draft!.backgroundColor, "#ffffff");
+});
+it("a hidden question is left out of submissions while the sheet keeps it and the ink stays put", () => {
+  const { sheets, state } = questionFixture(); sheets.update(state, [stroke()]); const draft = state.draft, pan = state.pan;
+  sheets.setShowQuestion(false);
+  assert.equal(sheets.capture(state, q1)!.includeQuestion, false);
+  assert.equal(state.draft, draft); assert.equal(state.pan, pan);
+  sheets.setShowQuestion(true); assert.equal(sheets.capture(state, q1)!.includeQuestion, true);
+});
+it("mixed pen/line/arrow strokes preserve Clear/Undo pending, ink state, and new-pose tool reset", () => {
   const { sheets, state } = fixture("practice");
+  sheets.observePoses(state, ["pose1"], true);
   const freehand = stroke(10);
   const line: Stroke = { tool: "pen", points: [{ x: 0, y: 50, pressure: .5 }, { x: 100, y: 50, pressure: .5 }] };
   const arr: Stroke = { tool: "arrow", points: [{ x: 0, y: 100, pressure: .5 }, { x: 100, y: 100, pressure: .5 }] };
+  sheets.setTool(state, "arrow");
+  assert.equal(state.tool, "arrow");
   sheets.update(state, [freehand, line, arr]);
   assert.equal(state.draft!.hasInk, true);
   assert.equal(sheets.pending(state), true);
@@ -318,4 +313,7 @@ it("D3: mixed pen/line/arrow strokes preserve Clear/Undo pending and ink state",
   sheets.undo(state);
   assert.equal(state.draft!.hasInk, true);
   assert.equal(sheets.pending(state), true);
+  sheets.observePoses(state, ["pose1", "pose2"]);
+  assert.equal(state.draft, undefined);
+  assert.equal(state.tool, "pen");
 });

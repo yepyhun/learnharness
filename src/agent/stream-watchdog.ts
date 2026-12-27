@@ -501,7 +501,14 @@ class WatchdogStream extends AssistantMessageEventStream {
 
 	override end(message?: AssistantMessage): void {
 		if (this.final) {
-			if (message === undefined && !this.deliveredContinuation) this.retireContinuation?.();
+			if (message === undefined) this.retireContinuation?.();
+			// If an outer owner (e.g. WorkerRequestStream declining continuation
+			// handoff on authority revocation or aborted scope) aborted callerSignal
+			// after normal completion, cascade the abort inward so any un-handed-off
+			// parked child does not leak.
+			if (this.callerSignal?.aborted && !this.innerController.signal.aborted) {
+				this.stopSource(this.callerSignal.reason);
+			}
 			return;
 		}
 		const finalMessage = message ?? this.buildSyntheticMessage("aborted", "Stream closed");

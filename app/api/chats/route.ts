@@ -1,7 +1,6 @@
 import { chainsForSelection, formatChainLine, parseChatFolderTarget, type ChatFolderTarget } from "@/src/core";
-import { newGraphContextMessage, newProbeSkippedMessage, type GraphContextPick } from "@/src/core";
-import { compactionInFlight, createChat, isTurnRunning, listChats, readSettingsRecord, sourceDirectory, SourceOrganizationInputError, stores, titleFromPrompt } from "@/src/server";
-import type { ChatListItem } from "@/src/core";
+import { isPluginSessionKindId, newGraphContextMessage, newProbeSkippedMessage, type ChatListItem, type GraphContextPick } from "@/src/core";
+import { compactionInFlight, createBoundPluginSession, createChat, FolderDeletionPendingError, isTurnRunning, listChats, readSettingsRecord, sourceDirectory, SourceOrganizationInputError, stores, titleFromPrompt } from "@/src/server";
 
 /** The session picker's list: record-derived summaries (phase, pending
  *  question) + live liveness — a running turn marks the session busy
@@ -42,6 +41,9 @@ export async function POST(req: Request) {
 			if (error instanceof SourceOrganizationInputError) {
 				return Response.json({ error: error.message }, { status: 400 });
 			}
+			if (error instanceof FolderDeletionPendingError) {
+				return Response.json({ error: error.message, code: error.code }, { status: error.status });
+			}
 			return Response.json(
 				{ error: error instanceof Error ? error.message : "Could not read source organization." },
 				{ status: 500 },
@@ -51,9 +53,19 @@ export async function POST(req: Request) {
 	const title = typeof body.title === "string" ? body.title : "";
 	// Practice sessions (owner, 2026-10-04): kind "practice" marks the
 	// record — the practice agent + its tools from turn 1, no extraction.
-	const kind = body.kind === "practice" ? ("practice" as const) : undefined;
-	const skipProbing = kind !== "practice" && body.skipProbing === true;
-	const chat = createChat(titleFromPrompt(title || "Untitled session"), kind);
+	// Session kinds (stage B): absent/"teach" → teach, "practice", or an
+	// ACTIVE plugin session kind's full id; anything else is refused.
+	const sessionUnavailable = () => Response.json({ error: "Unknown or unavailable session kind", code: "session-kind-unavailable" }, { status: 400 });
+	const chatTitle = titleFromPrompt(title || "Untitled session");
+	const skipProbing = (body.kind === undefined || body.kind === "teach") && body.skipProbing === true;
+	let chat;
+	if (body.kind === undefined || body.kind === "teach" || body.kind === "practice") {
+		chat = createChat(chatTitle, body.kind === "practice" ? "practice" : undefined);
+	} else {
+		if (!isPluginSessionKindId(body.kind)) return sessionUnavailable();
+		chat = await createBoundPluginSession(body.kind, (kind, binding) => createChat(chatTitle, kind, binding));
+		if (!chat) return sessionUnavailable();
+	}
 	let placedFolderId: string | null = null;
 	if (folderTarget !== null) {
 		try {
@@ -62,6 +74,9 @@ export async function POST(req: Request) {
 			stores.chatStore.deleteChat(chat.id);
 			if (error instanceof SourceOrganizationInputError) {
 				return Response.json({ error: error.message }, { status: 400 });
+			}
+			if (error instanceof FolderDeletionPendingError) {
+				return Response.json({ error: error.message, code: error.code }, { status: error.status });
 			}
 			return Response.json(
 				{ error: error instanceof Error ? error.message : "Could not place chat in folder." },

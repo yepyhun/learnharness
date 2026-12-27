@@ -153,7 +153,7 @@ function sheetFixture() {
   const doc = new FakeDocument();
   const container = doc.createElement("div");
   doc.documentElement.append(container);
-  const originals = ["document", "window", "HTMLElement", "ResizeObserver", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame"]
+  const originals = ["document", "window", "HTMLElement", "ResizeObserver", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle"]
     .map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   let nextFrame = 0;
   const frames = new Map<number, FrameRequestCallback>();
@@ -165,6 +165,7 @@ function sheetFixture() {
     MutationObserver: { configurable: true, value: class { observe() {} disconnect() {} } },
     requestAnimationFrame: { configurable: true, value: (cb: FrameRequestCallback) => { const id = ++nextFrame; frames.set(id, cb); return id; } },
     cancelAnimationFrame: { configurable: true, value: (id: number) => { frames.delete(id); } },
+    getComputedStyle: { configurable: true, value: () => ({ fontSize: "16px" }) },
   });
   const buttonProps = new Map<string, PluginButtonProps>();
   const ctx = {

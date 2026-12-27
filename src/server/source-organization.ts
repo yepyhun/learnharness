@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stores } from "./stores.ts";
+import { requireFolderScopesUnchanged } from "./folder-deletion-scope.ts";
 import type { ChatStore, GraphStore, SourceOrganizationStore } from "../core/ports.ts";
 import { getGraph } from "../core/graph.ts";
 import { sourceFileLabel } from "../core/source-label.ts";
@@ -15,7 +16,10 @@ export function createSourceDirectory(deps: { chatStore: ChatStore; graphStore: 
 	function read(): SourceDirectory {
 		const organization = deps.sourceOrganizationStore.read();
 		const entries = new Map<string, SourceEntry>();
-		for (const c of deps.chatStore.listChats()) entries.set(c.id, { id: c.id, kind: "chat", chatKind: c.kind, label: c.title, createdAt: c.createdAt });
+		for (const c of deps.chatStore.listChats()) entries.set(c.id, {
+			id: c.id, kind: "chat", chatKind: c.kind, label: c.title, createdAt: c.createdAt,
+			...(c.hasRecord === false ? { hasRecord: false } : {}),
+		});
 		for (const s of deps.graphStore.readSources()) entries.set(s.id, {
 			id: s.id, kind: "notes", label: placementOf(organization, s.id)?.name ?? sourceFileLabel(s.filePath),
 			filePath: s.filePath, createdAt: s.importedAt,
@@ -46,6 +50,7 @@ export function createSourceDirectory(deps: { chatStore: ChatStore; graphStore: 
 			const fresh = freshFolder();
 			try { next = applyOrganizationAction(directory.organization, action, new Set(directory.sources.map((s) => s.id)), fresh); }
 			catch (error) { throw new SourceOrganizationInputError((error as Error).message); }
+			requireFolderScopesUnchanged({ ...directory, organization: next });
 			deps.sourceOrganizationStore.write(next);
 			if (action.action === "create-folder") createdFolderId = fresh.id;
 		}
@@ -53,21 +58,26 @@ export function createSourceDirectory(deps: { chatStore: ChatStore; graphStore: 
 	}
 	function validateChatFolderTarget(target: ChatFolderTarget): void {
 		const state = deps.sourceOrganizationStore.read();
-		if ("folderId" in target) {
-			if (target.folderId !== null && !state.folders.some((f) => f.id === target.folderId)) {
-				throw new SourceOrganizationInputError("Folder no longer exists.");
-			}
-			return;
-		}
-		if (!target.folderName.trim()) {
-			throw new SourceOrganizationInputError("Folder name must be a non-empty string.");
-		}
+		const probeId = `chat_probe_${randomUUID()}`;
+		let next;
+		try { next = placeChatInFolder(state, probeId, target, freshFolder); }
+		catch (error) { throw new SourceOrganizationInputError((error as Error).message); }
+		requireFolderScopesUnchanged(() => {
+			const sources = read().sources.filter((source) => source.id !== probeId);
+			sources.push({ id: probeId, kind: "chat", label: "", createdAt: null });
+			return { organization: next, sources };
+		});
 	}
 	function placeChat(chatId: string, target: ChatFolderTarget): string | null {
 		const state = deps.sourceOrganizationStore.read();
 		let next;
 		try { next = placeChatInFolder(state, chatId, target, freshFolder); }
 		catch (error) { throw new SourceOrganizationInputError((error as Error).message); }
+		requireFolderScopesUnchanged(() => {
+			const sources = read().sources.filter((source) => source.id !== chatId);
+			sources.push({ id: chatId, kind: "chat", label: "", createdAt: null });
+			return { organization: next, sources };
+		});
 		deps.sourceOrganizationStore.write(next);
 		return placementOf(next, chatId)?.folderId ?? null;
 	}
@@ -77,6 +87,13 @@ export function createSourceDirectory(deps: { chatStore: ChatStore; graphStore: 
 		if (!state.folders.some((f) => f.id === folderId)) {
 			throw new SourceOrganizationInputError("Folder no longer exists.");
 		}
+		const probeId = `src_probe_${randomUUID()}`;
+		const next = placeImportedSource(state, probeId, "probe.md", freshFolder, folderId);
+		requireFolderScopesUnchanged(() => {
+			const sources = read().sources.filter((source) => source.id !== probeId);
+			sources.push({ id: probeId, kind: "notes", label: "probe.md", filePath: "probe.md", createdAt: null });
+			return { organization: next, sources };
+		});
 	}
 	/** On admission, before source upsert and extraction. The source key is
 	 * the pipeline's unchanged path hash; no source text is stored here. */
@@ -91,6 +108,13 @@ export function createSourceDirectory(deps: { chatStore: ChatStore; graphStore: 
 			return;
 		}
 		const next = placeImportedSource(state, id, filePath, freshFolder, targetFolderId);
+		requireFolderScopesUnchanged(() => {
+			// A first import adds membership even if it reuses an existing
+			// placement (e.g. a previously missing source).
+			const sources = read().sources.filter(source => source.id !== id);
+			sources.push({ id, kind: "notes", label: sourceFileLabel(filePath), filePath, createdAt: null });
+			return { organization: next, sources };
+		});
 		if (next !== state) deps.sourceOrganizationStore.write(next);
 	}
 	return { read, change, registerImport, validateChatFolderTarget, placeChat, validateImportFolder };

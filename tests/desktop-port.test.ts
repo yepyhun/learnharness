@@ -13,10 +13,14 @@ import { runInNewContext } from "node:vm";
 const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
+const desktopPortFile = fileURLToPath(new URL("../electron/desktop-port.cjs", import.meta.url));
+const desktopPortSource = readFileSync(desktopPortFile, "utf8");
 
 type DesktopPortModule = {
 	DEFAULT_DESKTOP_PORT: number;
 	parsePreferredPort: (env?: Record<string, string | undefined>) => number;
+	probePort: (port: number, host?: string) => Promise<number>;
+	hasActiveListener: (port: number, host?: string, timeoutMs?: number) => Promise<boolean>;
 	pickDesktopPort: (options?: {
 		preferredPort?: number;
 		env?: Record<string, string | undefined>;
@@ -25,6 +29,20 @@ type DesktopPortModule = {
 };
 
 const loadDesktopPort = (): DesktopPortModule => mainRequire("./desktop-port.cjs");
+
+function loadDesktopPortWithFakeNet(fakeNet: Record<string, unknown>): DesktopPortModule {
+	const moduleObj: { exports: unknown } = { exports: {} };
+	const context = {
+		require: (id: string) => (id === "node:net" ? fakeNet : mainRequire(id)),
+		module: moduleObj,
+		exports: moduleObj.exports,
+		process,
+		setTimeout,
+		clearTimeout,
+	};
+	runInNewContext(desktopPortSource, context, { filename: desktopPortFile });
+	return moduleObj.exports as DesktopPortModule;
+}
 
 async function holdPort(port = 0, host = "127.0.0.1"): Promise<{ port: number; close: () => Promise<void> }> {
 	const server = net.createServer();
@@ -130,19 +148,163 @@ describe("desktop localhost port selection", () => {
 			await wildcard.close();
 		}
 	});
+
+	it("checks for an active listener before binding the preferred port", async () => {
+		const events: string[] = [];
+		const fakeNet = {
+			connect({ host, port }: { host: string; port: number }) {
+				events.push(`connect:${host}:${port}`);
+				const sock = Object.assign(new EventEmitter(), {
+					setTimeout() {},
+					destroy() {},
+				});
+				queueMicrotask(() => sock.emit("connect"));
+				return sock;
+			},
+			createServer() {
+				const srv = Object.assign(new EventEmitter(), {
+					boundPort: 0,
+					listen(port: number, host: string, cb: () => void) {
+						events.push(`listen:${host}:${port}`);
+						this.boundPort = port === 0 ? 54321 : port;
+						queueMicrotask(cb);
+					},
+					address() {
+						return { port: this.boundPort };
+					},
+					close(cb?: (err?: Error) => void) {
+						queueMicrotask(() => cb?.());
+					},
+				});
+				return srv;
+			},
+		};
+
+		const { pickDesktopPort } = loadDesktopPortWithFakeNet(fakeNet);
+		const picked = await pickDesktopPort({ preferredPort: 43127 });
+		assert.equal(picked, 54321);
+		assert.deepEqual(events, ["connect:127.0.0.1:43127", "listen:127.0.0.1:0"]);
+	});
+
+	it("destroys incoming connections during bind/close so probePort and pickDesktopPort never deadlock", async () => {
+		let destroyedCount = 0;
+		const fakeNet = {
+			connect() {
+				const sock = Object.assign(new EventEmitter(), {
+					setTimeout() {},
+					destroy() {},
+				});
+				queueMicrotask(() => sock.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" })));
+				return sock;
+			},
+			createServer() {
+				let activeConnections = 0;
+				let pendingClose: ((err?: Error) => void) | null = null;
+				const emitter = new EventEmitter();
+				const srv = Object.assign(emitter, {
+					boundPort: 0,
+					listen(port: number, _host: string, cb: () => void) {
+						srv.boundPort = port === 0 ? 55555 : port;
+						// Simulate a client connecting right as the probe socket starts listening.
+						activeConnections += 1;
+						const incoming = {
+							destroy() {
+								destroyedCount += 1;
+								activeConnections -= 1;
+								if (activeConnections === 0 && pendingClose) {
+									const finish = pendingClose;
+									pendingClose = null;
+									queueMicrotask(() => finish());
+								}
+							},
+						};
+						emitter.emit("connection", incoming);
+						queueMicrotask(cb);
+					},
+					address() {
+						return { port: srv.boundPort };
+					},
+					close(cb?: (err?: Error) => void) {
+						if (activeConnections === 0) queueMicrotask(() => cb?.());
+						else pendingClose = cb ?? null;
+					},
+				});
+				return srv;
+			},
+		};
+
+		const { pickDesktopPort, probePort } = loadDesktopPortWithFakeNet(fakeNet);
+		assert.equal(await probePort(43127), 43127);
+		assert.equal(await pickDesktopPort({ preferredPort: 43128 }), 43128);
+		assert.equal(destroyedCount, 2);
+	});
+
+	it("handles AggregateError and repeated socket errors safely in hasActiveListener", async () => {
+		const scenarios: Array<{ errors: unknown[]; expected: boolean }> = [
+			{
+				errors: [
+					new AggregateError(
+						[
+							Object.assign(new Error("v6 refused"), { code: "ECONNREFUSED" }),
+							Object.assign(new Error("v4 refused"), { code: "ECONNREFUSED" }),
+						],
+						"all refused",
+					),
+					Object.assign(new Error("late socket error"), { code: "ECONNRESET" }),
+				],
+				expected: false,
+			},
+			{
+				errors: [
+					new AggregateError(
+						[
+							Object.assign(new Error("v6 refused"), { code: "ECONNREFUSED" }),
+							Object.assign(new Error("v4 timeout"), { code: "ETIMEDOUT" }),
+						],
+						"mixed errors",
+					),
+				],
+				expected: true,
+			},
+			{
+				errors: [new AggregateError([], "empty aggregate")],
+				expected: true,
+			},
+		];
+
+		for (const scenario of scenarios) {
+			const fakeNet = {
+				connect() {
+					const sock = Object.assign(new EventEmitter(), {
+						setTimeout() {},
+						destroy() {},
+					});
+					queueMicrotask(() => {
+						for (const err of scenario.errors) sock.emit("error", err);
+					});
+					return sock;
+				},
+			};
+			const { hasActiveListener } = loadDesktopPortWithFakeNet(fakeNet);
+			assert.equal(await hasActiveListener(43127, "localhost"), scenario.expected);
+		}
+	});
 });
 
 describe("Electron main packaged server port wiring", () => {
 	it("passes the stable picked port to both the spawned server and the window origin", async () => {
 		const preferred = await allocateFreePort();
 		const spawnedPorts: (string | undefined)[] = [];
+		const polledUrls: string[] = [];
 		const loadedUrls: string[] = [];
+		const exitCodes: number[] = [];
 		const app = Object.assign(new EventEmitter(), {
 			setName() {},
 			getPath: () => "/fixture/LearnHarness",
 			setPath() {},
 			requestSingleInstanceLock: () => false,
 			quit() {},
+			exit(code = 0) { exitCodes.push(code); },
 			whenReady: async () => {},
 			isPackaged: false,
 		});
@@ -169,6 +331,7 @@ describe("Electron main packaged server port wiring", () => {
 			Menu: { buildFromTemplate() {}, setApplicationMenu() {} },
 			session: {
 				defaultSession: {
+					resolveProxy: async () => "DIRECT",
 					setPermissionRequestHandler() {},
 					setPermissionCheckHandler() {},
 					webRequest: { onBeforeSendHeaders() {} },
@@ -197,14 +360,22 @@ describe("Electron main packaged server port wiring", () => {
 				}
 				if (id === "node:http") {
 					return {
-						get(_url: string, optionsOrCb: unknown, maybeCb?: (res: { statusCode: number; resume: () => void }) => void) {
+						get(
+							url: string | URL,
+							optionsOrCb: unknown,
+							maybeCb?: (res: { statusCode: number; resume: () => void }) => void,
+						) {
 							const cb = typeof optionsOrCb === "function"
 								? (optionsOrCb as (res: { statusCode: number; resume: () => void }) => void)
 								: maybeCb;
+							polledUrls.push(String(url));
 							queueMicrotask(() => cb?.({ statusCode: 200, resume() {} }));
 							return new EventEmitter();
 						},
 					};
+				}
+				if (id === "./outbound-proxy.cjs") {
+					return { ...mainRequire(id), prepareOutboundProxy: async () => ({ env: {}, close() {} }) };
 				}
 				if (id === "./appearance-chrome.cjs") {
 					return { ...mainRequire(id), readAppearance: () => ({ mode: "dark", background: "#141414" }) };
@@ -236,6 +407,7 @@ describe("Electron main packaged server port wiring", () => {
 			__dirname: dirname(mainFile),
 			AbortController,
 			URL,
+			fetch: globalThis.fetch,
 			console: { log() {} },
 			setTimeout,
 			clearTimeout,
@@ -245,19 +417,110 @@ describe("Electron main packaged server port wiring", () => {
 		runInNewContext(mainSource, context, { filename: mainFile });
 		await (runInNewContext("main()", context) as Promise<void>);
 
+		assert.deepEqual(exitCodes, []);
 		assert.deepEqual(spawnedPorts, [String(preferred)]);
+		assert.deepEqual(polledUrls, [`http://127.0.0.1:${preferred}`]);
 		assert.deepEqual(loadedUrls, [`http://127.0.0.1:${preferred}`]);
 	});
 
-	it("does not probe or pick a desktop port when LH_DEV_URL is set", async () => {
-		let pickCalls = 0;
-		const loadedUrls: string[] = [];
+	it("destroys incoming connections in freePort() so closing never hangs", async () => {
+		let destroyedCount = 0;
 		const app = Object.assign(new EventEmitter(), {
 			setName() {},
 			getPath: () => "/fixture/LearnHarness",
 			setPath() {},
 			requestSingleInstanceLock: () => false,
 			quit() {},
+			exit() {},
+			whenReady: async () => {},
+			isPackaged: false,
+		});
+		const electron = {
+			app,
+			BrowserWindow: class extends EventEmitter {},
+			nativeTheme: { themeSource: "system", shouldUseDarkColors: true, on() {} },
+			ipcMain: Object.assign(new EventEmitter(), { handle() {} }),
+			Menu: { buildFromTemplate() {}, setApplicationMenu() {} },
+			session: {
+				defaultSession: {
+					resolveProxy: async () => "DIRECT",
+					setPermissionRequestHandler() {},
+					setPermissionCheckHandler() {},
+				},
+			},
+			shell: { openExternal() {} },
+			dialog: {},
+		};
+		const context = {
+			require: (id: string) => {
+				if (id === "electron") return electron;
+				if (id === "node:net") {
+					return {
+						createServer() {
+							let activeConnections = 0;
+							let pendingClose: (() => void) | null = null;
+							const emitter = new EventEmitter();
+							return Object.assign(emitter, {
+								listen(_port: number, _host: string, cb: () => void) {
+									activeConnections += 1;
+									emitter.emit("connection", {
+										destroy() {
+											destroyedCount += 1;
+											activeConnections -= 1;
+											if (activeConnections === 0 && pendingClose) {
+												const finish = pendingClose;
+												pendingClose = null;
+												queueMicrotask(finish);
+											}
+										},
+									});
+									queueMicrotask(cb);
+								},
+								address() { return { port: 49999 }; },
+								close(cb?: () => void) {
+									if (activeConnections === 0) queueMicrotask(() => cb?.());
+									else pendingClose = cb ?? null;
+								},
+							});
+						},
+					};
+				}
+				return mainRequire(id);
+			},
+			process: Object.assign(new EventEmitter(), {
+				platform: "linux",
+				argv: [],
+				execPath: "/fixture/electron",
+				resourcesPath: "/fixture/resources",
+				env: {},
+			}),
+			__dirname: dirname(mainFile),
+			AbortController,
+			URL,
+			fetch: globalThis.fetch,
+			console: { log() {} },
+			setTimeout,
+			clearTimeout,
+			setInterval: () => 0,
+		};
+
+		runInNewContext(mainSource, context, { filename: mainFile });
+		const port = await (runInNewContext("freePort()", context) as Promise<number>);
+		assert.equal(port, 49999);
+		assert.equal(destroyedCount, 1);
+	});
+
+	it("does not probe or pick a desktop port when LH_DEV_URL is set", async () => {
+		let pickCalls = 0;
+		const loadedUrls: string[] = [];
+		const exitCodes: number[] = [];
+		const app = Object.assign(new EventEmitter(), {
+			setName() {},
+			getPath: () => "/fixture/LearnHarness",
+			setPath() {},
+			requestSingleInstanceLock: () => false,
+			quit() {},
+			exit(code = 0) { exitCodes.push(code); },
 			whenReady: async () => {},
 			isPackaged: false,
 		});
@@ -282,7 +545,13 @@ describe("Electron main packaged server port wiring", () => {
 			nativeTheme: { themeSource: "system", shouldUseDarkColors: true, on() {} },
 			ipcMain: Object.assign(new EventEmitter(), { handle() {} }),
 			Menu: { buildFromTemplate() {}, setApplicationMenu() {} },
-			session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
+			session: {
+				defaultSession: {
+					resolveProxy: async () => "DIRECT",
+					setPermissionRequestHandler() {},
+					setPermissionCheckHandler() {},
+				},
+			},
 			shell: { openExternal() {} },
 			dialog: {},
 		};
@@ -292,6 +561,9 @@ describe("Electron main packaged server port wiring", () => {
 				if (id === "node:fs") return { existsSync: () => false, mkdirSync() {}, appendFileSync() {} };
 				if (id === "./desktop-port.cjs") {
 					return { pickDesktopPort: async () => { pickCalls++; return 43127; } };
+				}
+				if (id === "./outbound-proxy.cjs") {
+					return { ...mainRequire(id), prepareOutboundProxy: async () => ({ env: {}, close() {} }) };
 				}
 				if (id === "./appearance-chrome.cjs") {
 					return { ...mainRequire(id), readAppearance: () => ({ mode: "dark", background: "#141414" }) };
@@ -311,6 +583,7 @@ describe("Electron main packaged server port wiring", () => {
 			__dirname: dirname(mainFile),
 			AbortController,
 			URL,
+			fetch: globalThis.fetch,
 			console: { log() {} },
 			setTimeout,
 			clearTimeout,
@@ -320,6 +593,7 @@ describe("Electron main packaged server port wiring", () => {
 		runInNewContext(mainSource, context, { filename: mainFile });
 		await (runInNewContext("main()", context) as Promise<void>);
 
+		assert.deepEqual(exitCodes, []);
 		assert.equal(pickCalls, 0);
 		assert.deepEqual(loadedUrls, ["http://localhost:3000"]);
 	});

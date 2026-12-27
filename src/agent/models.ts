@@ -21,8 +21,9 @@ import { capturePreparedBackgroundPayload } from "./background-capture.ts";
 import { chatGPTModel } from "./chatgpt-bridge.ts";
 import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
+import { CLAUDE_CODE_API } from "./claude-code/constants.ts";
 import { createClaudeCodeProvider } from "./claude-code/provider.ts";
-import { streamClaudeCode } from "./claude-code/stream.ts";
+import { streamClaudeCode, type ClaudeStreamOptions } from "./claude-code/stream.ts";
 import { markStreamWatchdogWrapped, streamWatchdog } from "./stream-watchdog.ts";
 import { antigravityModel } from "./antigravity/catalog.ts";
 import { ANTIGRAVITY_PROVIDER } from "./antigravity/constants.ts";
@@ -53,10 +54,18 @@ export const APP_IDENTITY = Object.freeze({
 export interface PiEngine {
 	model: Model<Api>;
 	streamFn: StreamFunction;
+	/** Internal run authority, checked after Pi/worker admission waits. */
+	assertDispatch?: () => void;
+	/** Native ACP uses the same captured source lifetime as the Pi transport. */
+	acpAuthoritySignal?: AbortSignal;
 	/** The initially resolved (config-or-settings, CLAMPED) thinking level.
 	 *  Custom streams re-resolve the original preference per operation. */
 	level?: ThinkingLevel;
 }
+
+/** Saved bindings need the guardable Codex SSE path; native Graph retains
+ * the SDK's transport choice while using the supported dispatch fences. */
+export type DispatchTransportPolicy = "saved-binding" | "native";
 
 export type { ThinkingLevel };
 
@@ -221,7 +230,14 @@ function withGoogleSignatureGuard(
  *  key is resolved by pi-ai itself from the environment per request (the
  *  keys seam reflects file-saved keys into env), so the engine never
  *  hardcodes OpenRouter's. */
-export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (() => boolean) = true, lifecycle?: ChatGPTDispatchLifecycle, cacheRetention?: () => CacheRetention | undefined): PiEngine {
+export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (() => boolean) = true, lifecycle?: ChatGPTDispatchLifecycle, cacheRetention?: () => CacheRetention | undefined, assertDispatch?: () => void, sessionSignal?: AbortSignal, transportPolicy: DispatchTransportPolicy = "saved-binding"): PiEngine {
+	// Subscription adapters can await again after Pi requests a stream. Use
+	// their transport's existing admission hook too, not just the worker gate.
+	const admission = assertDispatch ? {
+		captured: (scope) => lifecycle?.captured(scope),
+		beforeDispatch: (scope) => { assertDispatch(); lifecycle?.beforeDispatch(scope); },
+		noDispatch: (kind) => lifecycle?.noDispatch(kind),
+	} satisfies ChatGPTDispatchLifecycle : lifecycle;
 	const models: Models = piModels();
 	const nativeId = nativeSubscriptionId(spec.provider);
 	const registeredModel = spec.provider === ANTIGRAVITY_PROVIDER ? antigravityModel(spec.id)
@@ -245,16 +261,16 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 		: defaultThinkingLevel(model);
 	// ACP is an independent managed agent, not a Pi API transport. Keep model
 	// metadata for the app's configuration and refuse accidental raw calls.
-	if (model.provider === ANTIGRAVITY_PROVIDER) return { model, level, streamFn: rejectAntigravityStream };
+	if (model.provider === ANTIGRAVITY_PROVIDER) return { model, level, streamFn: rejectAntigravityStream, assertDispatch, acpAuthoritySignal: sessionSignal };
 	const watched = streamWatchdog((requestModel, context, requestOptions) => {
 		if (custom) {
-			return models.streamSimple(requestModel, context, requestOptions);
+			return piModels().streamSimple(requestModel, context, requestOptions);
 		}
 		const purpose = typeof background === "function" ? background : () => background;
 		const stream = spec.provider === "chatgpt"
-			? chatGPTStream(purpose, lifecycle)
+			? chatGPTStream(purpose, admission)
 			: nativeId
-				? nativeSubscriptionStream(models.getProvider(nativeId)!, purpose, lifecycle)
+				? nativeSubscriptionStream(models.getProvider(nativeId)!, purpose, admission)
 				: models.streamSimple.bind(models);
 		return stream(requestModel, context, withGoogleSignatureGuard(requestModel, requestOptions ?? {}));
 	});
@@ -263,6 +279,7 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 	return {
 		model,
 		level,
+		assertDispatch,
 		// The agent loop forwards state.thinkingLevel as `reasoning` (undefined
 		// = off on pi-ai's scale). Built-ins keep the factory clamp; custom
 		// requests re-resolve thinking against their current metadata below.
@@ -273,12 +290,36 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 			// Unset adds NOTHING: native defaults/env and explicit caller options survive.
 			const retention = cacheRetention?.();
 			const requestedReasoning = (options as SimpleStreamOptions | undefined)?.reasoning;
-			const baseOptions = {
+			const baseOptions: ClaudeStreamOptions = {
 				...options,
 				...(retention !== undefined ? { cacheRetention: retention } : {}),
 			};
 			if (options?.signal?.aborted) {
 				return watched(requestModel, context, baseOptions);
+			}
+			if (assertDispatch && spec.provider !== "chatgpt" && !nativeId) {
+				if (requestModel.api === CLAUDE_CODE_API) baseOptions.assertDispatch = assertDispatch;
+				else if (requestModel.api === "bedrock-converse-stream") {
+					// Bedrock uses Smithy, not fetch. Its HTTP handlers check the
+					// linked signal after AWS signing and before each send/retry.
+					if (sessionSignal) baseOptions.signal = options?.signal ? AbortSignal.any([options.signal, sessionSignal]) : sessionSignal;
+					baseOptions.onPayload = async (payload, targetModel) => {
+						const output = await options?.onPayload?.(payload, targetModel);
+						assertDispatch();
+						return output;
+					};
+				} else {
+					// Raw Pi Codex has a WebSocket send after async acquisition
+					// that can't be guarded. Saved bindings use existing SSE instead;
+					// native extraction keeps the unmodified transport selection.
+					if (requestModel.api === "openai-codex-responses" && transportPolicy === "saved-binding") baseOptions.transport = "sse";
+					// Models resolves auth and the SDK builds requests asynchronously.
+					// The HTTP adapters call this again for each actual retry attempt.
+					baseOptions.fetch = (input, init) => {
+						assertDispatch();
+						return (options?.fetch ?? globalThis.fetch)(input, init);
+					};
+				}
 			}
 			if (custom) {
 				// Revalidate before EVERY upstream model operation, including later

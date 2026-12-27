@@ -196,28 +196,36 @@ describe("side entry points", () => {
 });
 
 describe("SideThreadPopover resize handles and overflow", () => {
-	it("uses native FloatingWindow overflow-hidden, zIndex 60, body as first child, and 8 data-floating-resize handles", () => {
+	it("keeps overflow-visible, zIndex 60, body as first child, and border-straddling -1.5 resize handles", () => {
 		const doc = parseHTML(`<html><body>${renderToStaticMarkup(
 			<SideThreadPopover state={state} chatId="chat_1" composer={() => null} {...handlers} />,
 		)}</body></html>`).document;
 		const popover = doc.querySelector<HTMLElement>('[data-testid="side-thread-popover"]')!;
 		assert.ok(popover, "popover must render");
 		const classes = popover.getAttribute("class")!.split(/\s+/);
-		assert.ok(classes.includes("overflow-hidden"), `expected overflow-hidden in: ${classes.join(" ")}`);
+		assert.ok(classes.includes("overflow-visible"), `expected overflow-visible in: ${classes.join(" ")}`);
+		assert.ok(!classes.includes("overflow-hidden"), `must not contain overflow-hidden in: ${classes.join(" ")}`);
 		assert.equal(popover.style.zIndex, "60");
 		assert.equal(popover.firstElementChild?.getAttribute("data-testid"), "side-thread");
 
 		const handles = Array.from(popover.querySelectorAll<HTMLElement>("[data-floating-resize]"));
 		assert.equal(handles.length, 8);
 		const byEdge = new Map(handles.map((el) => [el.getAttribute("data-floating-resize")!, el.getAttribute("class")!.split(/\s+/)]));
-		assert.ok(byEdge.get("n")!.includes("inset-x-3") && byEdge.get("n")!.includes("top-0"));
-		assert.ok(byEdge.get("s")!.includes("inset-x-3") && byEdge.get("s")!.includes("bottom-0"));
-		assert.ok(byEdge.get("w")!.includes("inset-y-3") && byEdge.get("w")!.includes("left-0"));
-		assert.ok(byEdge.get("e")!.includes("inset-y-3") && byEdge.get("e")!.includes("right-0"));
-		assert.ok(byEdge.get("nw")!.includes("left-0") && byEdge.get("nw")!.includes("top-0"));
-		assert.ok(byEdge.get("ne")!.includes("right-0") && byEdge.get("ne")!.includes("top-0"));
-		assert.ok(byEdge.get("sw")!.includes("bottom-0") && byEdge.get("sw")!.includes("left-0"));
-		assert.ok(byEdge.get("se")!.includes("bottom-0") && byEdge.get("se")!.includes("right-0"));
+		const forbidden = new Set(["top-0", "bottom-0", "left-0", "right-0"]);
+		for (const [edge, tokens] of byEdge) {
+			for (const token of tokens) {
+				assert.ok(!forbidden.has(token), `handle ${edge} must not use ${token}`);
+			}
+			assert.ok(tokens.some((t) => t.endsWith("-1.5")), `handle ${edge} must use -1.5 border-straddling offset: ${tokens.join(" ")}`);
+		}
+		assert.ok(byEdge.get("n")!.includes("inset-x-1.5") && byEdge.get("n")!.includes("-top-1.5"));
+		assert.ok(byEdge.get("s")!.includes("inset-x-1.5") && byEdge.get("s")!.includes("-bottom-1.5"));
+		assert.ok(byEdge.get("w")!.includes("inset-y-1.5") && byEdge.get("w")!.includes("-left-1.5"));
+		assert.ok(byEdge.get("e")!.includes("inset-y-1.5") && byEdge.get("e")!.includes("-right-1.5"));
+		assert.ok(byEdge.get("nw")!.includes("-left-1.5") && byEdge.get("nw")!.includes("-top-1.5"));
+		assert.ok(byEdge.get("ne")!.includes("-right-1.5") && byEdge.get("ne")!.includes("-top-1.5"));
+		assert.ok(byEdge.get("sw")!.includes("-bottom-1.5") && byEdge.get("sw")!.includes("-left-1.5"));
+		assert.ok(byEdge.get("se")!.includes("-bottom-1.5") && byEdge.get("se")!.includes("-right-1.5"));
 	});
 });
 
@@ -567,5 +575,30 @@ describe("SideThreadPopover pointer capture and drag/resize cleanup", () => {
 			resizeHandle.dispatchEvent(pointerEvent(dom.window, "pointerup", { isPrimary: true, pointerId: 9, clientX: 520, clientY: 200 }));
 		});
 		assert.equal(resizeListeners.activeCount(), 0, "tracked pointerup must clean up listeners");
+	}));
+
+	it("ends active drag and releases pointer capture on window blur while keeping data-lh-floating-window", async () => withPopoverDom(async ({ dom, counts }) => {
+		const popover = dom.document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]')!;
+		const header = dom.document.querySelector<HTMLElement>('[data-testid="side-thread-header"]')!;
+		const listeners = trackPointerListeners(header);
+
+		assert.equal(popover.getAttribute("data-lh-floating-window"), "", "floating window marker must be preserved");
+		await act(async () => {
+			header.dispatchEvent(pointerEvent(dom.window, "pointerdown", { isPrimary: true, button: 0, pointerId: 4, clientX: 150, clientY: 120 }));
+			header.dispatchEvent(pointerEvent(dom.window, "pointermove", { isPrimary: true, pointerId: 4, clientX: 180, clientY: 150 }));
+		});
+		assert.deepEqual(counts.capturedCalls, [4]);
+		assert.equal(popover.style.left, "130px");
+
+		await act(async () => {
+			dom.window.dispatchEvent(new dom.window.Event("blur"));
+		});
+		assert.equal(listeners.activeCount(), 0, "window blur must remove drag listeners");
+		assert.deepEqual(counts.releasedCalls, [4], "window blur must release pointer capture");
+
+		await act(async () => {
+			header.dispatchEvent(pointerEvent(dom.window, "pointermove", { isPrimary: true, pointerId: 4, clientX: 300, clientY: 300 }));
+		});
+		assert.equal(popover.style.left, "130px", "pointermove after window blur must not move popover");
 	}));
 });

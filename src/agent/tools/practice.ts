@@ -15,7 +15,7 @@
  */
 
 import { Type, type Static } from "typebox";
-import { practiceProblemInputSchema } from "../../core/practice-problems.ts";
+import { practiceProblemInputSchema, practiceTargetParameters } from "../../core/practice-problems.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { resolveTargetId } from "../../core/chains.ts";
 import { readTool } from "./read.ts";
@@ -26,10 +26,12 @@ import { jobTools, type JobToolContext } from "./jobs.ts";
 import { proberGraphTools, type GraphToolContext } from "./graph.ts";
 import { createShowImageTool } from "./show-image.ts";
 import type { ChatStore } from "../../core/ports.ts";
-import { activeProblemOf, amendableConcludeCallIdOf } from "../../core/native-messages.ts";
+import { activeProblemOf, activeProblemOccurrenceOf, amendableConcludeCallIdOf } from "../../core/native-messages.ts";
+import type { SelectedPracticePoseAck } from "../../core/plugin-practice.ts";
 import type { LhMessage } from "../../core/native-messages.ts";
 import { amendConcludeResult, concludeResult, invalidInputResult, problemResult } from "../tool-execute.ts";
 import { healEncodedArguments, healToolRecord } from "./heal.ts";
+import { omitEmptyPracticeTarget, type PracticeTargetLedger } from "../practice-targets.ts";
 
 
 /** The record-reading context the gates need (the plan-tools idiom). */
@@ -61,6 +63,8 @@ export interface PracticeToolContext {
  *  this closure — the intra-turn truth the record cannot hold yet. */
 export interface PracticeGate {
 	problemActive: boolean;
+	/** A selected pose stops the turn. Until saved it has no closable occurrence. */
+	selected?: SelectedPracticePoseAck | true;
 	lastConcludeCallId?: string | null;
 }
 
@@ -69,10 +73,13 @@ export interface PracticeGate {
 export function createPracticeGate(ctx: PracticeToolContext): PracticeGate {
 	const record = ctx.chatStore.getChat(ctx.chatId);
 	if (!record) return { problemActive: false, lastConcludeCallId: null };
-	const problemActive = activeProblemOf(record.messages) !== null;
+	const active = activeProblemOf(record.messages);
+	const occurrence = active?.pluginProblem?.protocolVersion === 2 ? activeProblemOccurrenceOf(record.messages) : null;
+	const problemActive = active !== null;
 	return {
 		problemActive,
 		lastConcludeCallId: problemActive ? null : amendableConcludeCallIdOf(record.messages),
+		...(occurrence && active?.pluginProblem?.protocolVersion === 2 ? { selected: { occurrence, snapshot: active.pluginProblem } } : {}),
 	};
 }
 
@@ -85,7 +92,9 @@ export type ProblemInput = Static<typeof problemInputObject>;
 export function problemTool(
 	gate: PracticeGate,
 	graphNodes?: PracticeToolContext["graphNodes"],
+	targets?: PracticeTargetLedger,
 ): AgentTool<typeof problemInputObject> {
+	const resolver = targets?.usesGraph ? undefined : targets;
 	return {
 		name: "problem",
 		label: "problem",
@@ -94,10 +103,11 @@ export function problemTool(
 			"traces and answer commits arrive back as labeled messages. The modelSolution rides this call's " +
 			"arguments and stays hidden from the learner until you conclude (conclude shows it verbatim — the " +
 			"reveal needs no new field). Only one problem may be active — conclude it before posing the next.",
-		parameters: problemInputObject,
+		parameters: resolver ? practiceTargetParameters(problemInputObject, resolver.source.capability?.description) : problemInputObject,
 		executionMode: "sequential",
 		prepareArguments: (args: unknown) => {
 			const healed = healEncodedArguments(args, problemInputObject);
+			if (resolver) return omitEmptyPracticeTarget(healed) as ProblemInput;
 			// TARGET NORMALIZATION (owner round 9): names silently become ids —
 			// the RECORD carries canonical ids (the mastery trace groups on
 			// them); unresolvable strings pass through for execute to reject.
@@ -121,8 +131,23 @@ export function problemTool(
 			if (normalized.every((t, i) => t === target[i])) return healed as never;
 			return { ...(healed as Record<string, unknown>), target: normalized } as never;
 		},
-		execute: async (_toolCallId, input) => {
-			return admitPracticeProblem(gate, input, graphNodes) ?? problemResult();
+		execute: async (_toolCallId, input, signal) => {
+			if (!resolver) {
+				const admission = admitPracticeProblem(gate, input, graphNodes);
+				if ("error" in admission) return admission.error;
+				const result = problemResult();
+				targets?.acknowledgeGraph(input, "problem", result, admission.graphTarget);
+				return result;
+			}
+			if (gate.problemActive) return activePracticeProblemError("problem");
+			const resolved = resolver.admit(input, "problem", signal);
+			if ("problems" in resolved) return invalidInputResult("problem", resolved.problems);
+			const result = problemResult();
+			if (!resolved.accepted.isCurrent()) return invalidInputResult("problem", ["The saved practice target source is no longer available."]);
+			const admission = admitPracticeProblem(gate, input);
+			if ("error" in admission) return admission.error;
+			resolved.accepted.acknowledge(result);
+			return result;
 		},
 	};
 }
@@ -133,8 +158,8 @@ export function admitPracticeProblem(
 	input: { statement?: string; modelSolution?: string; target?: string[] },
 	graphNodes?: PracticeToolContext["graphNodes"],
 	toolName = "problem",
-) {
-	if (gate.problemActive) return invalidInputResult(toolName, ["a problem is already active — call conclude on it before posing the next one"]);
+): { error: ReturnType<typeof invalidInputResult> } | { graphTarget?: readonly string[] } {
+	if (gate.problemActive) return { error: activePracticeProblemError(toolName) };
 	const problems: string[] = [];
 	if (typeof input.statement === "string" && input.statement.trim().length === 0) {
 		problems.push("statement must not be blank — provide a self-contained problem for the learner");
@@ -142,15 +167,28 @@ export function admitPracticeProblem(
 	if (typeof input.modelSolution === "string" && input.modelSolution.trim().length === 0) {
 		problems.push("modelSolution must not be blank — commit the full solution before posing the problem");
 	}
+	let graphTarget: string[] | undefined;
 	if (graphNodes && input.target?.length) {
 		const list = graphNodes();
-		const unknown = input.target.filter(target => resolveTargetId(target, list) === null);
-		if (unknown.length) problems.push(`target ${JSON.stringify(unknown)} is not a known proposition — targets must be proposition ids from the session context; if the material is not in the map, omit target entirely`);
+		const unknown: string[] = [];
+		graphTarget = [];
+		for (const target of input.target) {
+			const id = resolveTargetId(target, list);
+			if (id === null) unknown.push(target);
+			else graphTarget.push(id);
+		}
+		if (unknown.length) {
+			problems.push(`target ${JSON.stringify(unknown)} is not a known proposition — targets must be proposition ids from the session context; if the material is not in the map, omit target entirely`);
+		}
 	}
-	if (problems.length) return invalidInputResult(toolName, problems);
+	if (problems.length) return { error: invalidInputResult(toolName, problems) };
 	gate.problemActive = true;
 	gate.lastConcludeCallId = null;
-	return undefined;
+	return { graphTarget };
+}
+
+export function activePracticeProblemError(toolName: string) {
+	return invalidInputResult(toolName, ["a problem is already active — call conclude on it before posing the next one"]);
 }
 
 // ─── conclude: the end of a problem ──────────────────────────────────────────
@@ -238,7 +276,7 @@ export function concludeTool(gate: PracticeGate): AgentTool<typeof concludeInput
 			"the learner's composer. Lightweight post-conclude plugin bookkeeping tools (such as logging a mistake proposal " +
 			"or proposing progress) are allowed alongside or right after conclude; after the result, finish any needed " +
 			"bookkeeping, say your closing words about the learner's work if useful, then END YOUR TURN. " +
-			"The next problem is not posed here by default (no `problem` or plugin question tool call): it waits for the learner's " +
+			"The next problem is not posed here by default (no `problem`, plugin problem, or plugin question tool call): it waits for the learner's " +
 			"explicit go-ahead (a *Next problem* message, asking to continue, or a brief acknowledgement without a question like " +
 			"\"ok\"/\"sure\"/\"next\"). One opt-in exception: ONLY if the learner explicitly opted into continuous/auto-advance flow " +
 			"(until paused), you may pose the next problem in the same turn after conclude, any lightweight bookkeeping, and a 1-line " +
@@ -253,6 +291,7 @@ export function concludeTool(gate: PracticeGate): AgentTool<typeof concludeInput
 			if (!gate.problemActive) {
 				return invalidInputResult("conclude", ["no active problem to conclude — pose one first"]);
 			}
+			if (gate.selected) return invalidInputResult("conclude", ["The active problem requires its paired conclusion tool."]);
 			const problems = concludeInputProblems(input);
 			if (problems.length) {
 				return invalidInputResult("conclude", problems);
@@ -320,7 +359,7 @@ export function amendConcludeTool(gate: PracticeGate): AgentTool<typeof amendCon
 }
 
 /** The practice toolset (the practice agent's whole registry). */
-export function practiceTools(ctx: PracticeToolContext, gate: PracticeGate = createPracticeGate(ctx)): Record<string, AgentTool<any>> {
+export function practiceTools(ctx: PracticeToolContext, gate: PracticeGate = createPracticeGate(ctx), targets?: PracticeTargetLedger): Record<string, AgentTool<any>> {
 	// ONE gate per turn, shared by native/plugin poses and conclude.
 	// THE RARELY-NEEDED SET (owner round 10): read/ls/find/grep over the
 	// learner's files (always — the same read-only set the teacher and
@@ -335,7 +374,7 @@ export function practiceTools(ctx: PracticeToolContext, gate: PracticeGate = cre
 	// keep their own (target-normalizing) prepareArguments as the composed
 	// inner pass; the double heal is idempotent by construction.
 	return healToolRecord({
-		problem: problemTool(gate, ctx.graphNodes),
+		problem: problemTool(gate, ctx.graphNodes, targets),
 		conclude: concludeTool(gate),
 		amend_conclude: amendConcludeTool(gate),
 		read: readTool,

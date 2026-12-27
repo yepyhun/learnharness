@@ -32,7 +32,7 @@ import type {
 	NotesSource,
 	SessionCheckpoint,
 } from "../src/core/contracts.ts";
-import type { GraphStore, PluginAgentRecordStore, PluginTaskRecordStore } from "../src/core/ports.ts";
+import type { CoverageLedger, GraphStore, PluginAgentRecordStore, PluginTaskRecordStore } from "../src/core/ports.ts";
 import type { PluginAgentRecord } from "../src/core/plugin-agents.ts";
 import type { PluginTaskRecord } from "../src/core/plugin-workers.ts";
 
@@ -60,6 +60,7 @@ const { chatStore } = await import("../src/store/chats.ts");
 const { jobStore } = await import("../src/store/jobs.ts");
 const {
 	composeInstructions,
+	createFreeAgent,
 	createPracticeAgent,
 	createProberAgent,
 	createTeacherAgent,
@@ -88,7 +89,6 @@ function memoryGraphStore(): GraphStore {
 	const nodes: GraphNode[] = [];
 	const chains: GraphChain[] = [];
 	const checkpoints: SessionCheckpoint[] = [];
-	const coverage: CoverageEntry[] = [];
 	const sources = new Map<string, NotesSource>();
 	let positions: Record<string, { x: number; y: number }> = {};
 	return {
@@ -98,8 +98,6 @@ function memoryGraphStore(): GraphStore {
 		readChains: () => chains.map((c) => ({ ...c, premises: [...c.premises], provenance: [...c.provenance] })),
 		appendCheckpoint: (c) => void checkpoints.push(c),
 		readCheckpoints: () => checkpoints.map((c) => ({ ...c })),
-		appendCoverage: (c) => void coverage.push(c),
-		readCoverage: () => coverage.map((c) => ({ ...c })),
 		upsertSource: (s) => void sources.set(s.id, s),
 		readSources: () => [...sources.values()],
 		deleteSources: (ids) => {
@@ -111,6 +109,15 @@ function memoryGraphStore(): GraphStore {
 		readPositions: () => ({ ...positions }),
 		writePositions: (p) => { positions = { ...p }; },
 		rewriteLedgers: () => {},
+	};
+}
+
+function memoryCoverageLedger(): CoverageLedger {
+	const coverage: CoverageEntry[] = [];
+	return {
+		read: () => coverage.map((c) => ({ ...c })),
+		append: (c) => void coverage.push(c),
+		rewrite: (entries) => { coverage.length = 0; coverage.push(...entries.map((c) => ({ ...c }))); },
 	};
 }
 
@@ -254,6 +261,12 @@ describe("conversation agents + side-chat + 10-voice.md", () => {
 		const huPractice = createPracticeAgent({ chatId: "chat-pr", chatStore } as never, { engine, tools: {}, language: "hu" });
 		assert.match(huPractice.state.systemPrompt, /Hungarian \(Magyar\)/);
 		assert.doesNotMatch(huPractice.state.systemPrompt, /predict/i);
+
+		const defaultFree = createFreeAgent({ chatId: "chat-f", chatStore } as never, { engine, tools: {} });
+		assert.equal(defaultFree.state.systemPrompt, composeInstructions("free"));
+		const huFree = createFreeAgent({ chatId: "chat-f", chatStore } as never, { engine, tools: {}, language: "hu" });
+		assert.ok(huFree.state.systemPrompt.startsWith(`${composeInstructions("free")}\n\n---\n\n`));
+		assert.match(huFree.state.systemPrompt, /Hungarian \(Magyar\)/);
 	});
 
 	it("injects language directive into side-chat only when explicit language is set", () => {
@@ -295,13 +308,14 @@ describe("extraction pipeline runtime language injection", () => {
 		const sessionPipeline = createExtractionPipeline({
 			chatStore,
 			graphStore: memoryGraphStore(),
+			coverage: memoryCoverageLedger(),
 			getLanguage: () => "hu",
 			extractor: fauxEngine([
 				(ctx) => {
 					capturedSession.push(systemText(ctx));
 					return fauxAssistantMessage([
 						fauxToolCall("submit_findings", {
-							propositions: [{ id: "p1", name: "Sajátvektor", statement: "A sajátvektorra Av = λv teljesül.", messageId: msgId }],
+							propositions: [{ id: "p1", name: "Eigenvector", statement: "An eigenvector satisfies Av = λv.", messageId: msgId }],
 							chains: [],
 						}),
 					], { stopReason: "toolUse" });
@@ -325,13 +339,14 @@ describe("extraction pipeline runtime language injection", () => {
 		const notesPipeline = createExtractionPipeline({
 			chatStore,
 			graphStore: memoryGraphStore(),
+			coverage: memoryCoverageLedger(),
 			getLanguage: () => "hu",
 			extractor: fauxEngine([
 				(ctx) => {
 					capturedNotes.push(systemText(ctx));
 					return fauxAssistantMessage([
 						fauxToolCall("submit_findings", {
-							propositions: [{ id: "p1", name: "Sajátérték", statement: "A sajátérték a skálázási tényező." }],
+							propositions: [{ id: "p1", name: "Eigenvalue", statement: "The eigenvalue gives the scale factor." }],
 							chains: [],
 						}),
 					], { stopReason: "toolUse" });
@@ -370,7 +385,7 @@ describe("subagents + plugin workers + plugin agents runtime language injection"
 			engineFor: () => fauxEngine([
 				(ctx) => {
 					captured.push(systemText(ctx));
-					return fauxAssistantMessage("## Summary\nVisszaterjesztés.\n\n## Findings\n1. **Láncszabály** — gradiens számítás.\n\n## Sources\n- Kept: none\n\n## Gaps\nNone.");
+					return fauxAssistantMessage("## Summary\nBackpropagation.\n\n## Findings\n1. **Chain rule for gradients.\n\n## Sources\n- Kept: none\n\n## Gaps\nNone.");
 				},
 			]),
 		});
@@ -416,7 +431,7 @@ describe("subagents + plugin workers + plugin agents runtime language injection"
 			engineFor: () => fauxEngine([
 				(ctx) => {
 					capturedAgent.push(systemText(ctx));
-					return fauxAssistantMessage("Rendben, magyarul válaszolok.");
+					return fauxAssistantMessage("Understood.");
 				},
 			]),
 		});
@@ -426,7 +441,7 @@ describe("subagents + plugin workers + plugin agents runtime language injection"
 			model: { provider: "faux", id: "faux" },
 		});
 		const session = agents.create("helper_agent");
-		await agents.send(session.id, "Kezdjük!", { requestId: "req-agent-1" });
+		await agents.send(session.id, "Begin!", { requestId: "req-agent-1" });
 		await new Promise<void>((resolve, reject) => {
 			const unsub = agents.subscribe(session.id, (snap) => {
 				if (snap.status === "idle") { unsub(); resolve(); }

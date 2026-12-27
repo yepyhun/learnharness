@@ -381,15 +381,15 @@ describe("pdf-reader loop (faux engine)", () => {
 		// 1) Failure right after openPdfReadSession (before the loop starts)
 		const initSpy = makeSpy();
 		const throwingOpts: Parameters<typeof runPdfReaderAgent>[1] = { loadTask: initSpy.loadTask };
-		Object.defineProperty(throwingOpts, "engine", {
+		Object.defineProperty(throwingOpts, "headless", {
 			enumerable: true,
 			get() {
-				throw new Error("simulated engine init crash");
+				throw new Error("simulated setup init crash");
 			},
 		});
 		await assert.rejects(
 			() => runPdfReaderAgent({ path: FIXTURE, question: "init failure" }, throwingOpts),
-			/simulated engine init crash/,
+			/simulated setup init crash/,
 		);
 		assert.equal(initSpy.getOpens(), 1);
 		assert.equal(initSpy.getDestroys(), 1, "session closed even when setup after openPdfReadSession throws");
@@ -528,5 +528,64 @@ describe("pdf-reader loop (faux engine)", () => {
 		assert.match(lastContext, /ERROR: no pages rendered \(spec matched nothing\?\)/);
 		assert.deepEqual(result.pagesRead, [1]);
 		assert.deepEqual(result.pagesConsulted, [1]);
+	});
+
+	it("honors #1745 assertDispatch revocation before and during openPdfReadSession without leaking the session", async () => {
+		const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+
+		// 1) Revoked before openPdfReadSession: rejects immediately without opening or parsing
+		let preOpens = 0;
+		const preEngine = fauxEngine([fauxAssistantMessage([fauxText("never reached")])]);
+		preEngine.assertDispatch = () => {
+			throw new DOMException("Session revoked", "AbortError");
+		};
+		await assert.rejects(
+			() => runPdfReaderAgent(
+				{ path: FIXTURE, question: "revoked before open" },
+				{
+					engine: preEngine,
+					loadTask: (data) => {
+						preOpens++;
+						return pdfjs.getDocument({ data, verbosity: 0 });
+					},
+				},
+			),
+			{ name: "AbortError" },
+		);
+		assert.equal(preOpens, 0, "revoked session must not open or parse the PDF");
+
+		// 2) Revoked while openPdfReadSession is in flight: closes the opened session cleanly and throws AbortError
+		let duringOpens = 0;
+		let duringDestroys = 0;
+		let revoked = false;
+		const duringEngine = fauxEngine([fauxAssistantMessage([fauxText("never reached")])]);
+		duringEngine.assertDispatch = () => {
+			if (revoked) throw new DOMException("Session revoked", "AbortError");
+		};
+		await assert.rejects(
+			() => runPdfReaderAgent(
+				{ path: FIXTURE, question: "revoked during open" },
+				{
+					engine: duringEngine,
+					loadTask: (data) => {
+						duringOpens++;
+						const real = pdfjs.getDocument({ data, verbosity: 0 });
+						return {
+							promise: real.promise.then((doc) => {
+								revoked = true;
+								return doc;
+							}),
+							destroy: async () => {
+								duringDestroys++;
+								await real.destroy();
+							},
+						};
+					},
+				},
+			),
+			{ name: "AbortError" },
+		);
+		assert.equal(duringOpens, 1);
+		assert.equal(duringDestroys, 1, "opened PDF session must be closed when authority is revoked during open");
 	});
 });

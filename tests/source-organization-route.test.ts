@@ -14,6 +14,8 @@ const { GET, POST } = await import("../app/api/graph/sources/route.ts");
 const { POST: importPost } = await import("../app/api/graph/import/route.ts");
 const { stores } = await import("../src/server/stores.ts");
 const { sourceDirectory } = await import("../src/server/source-organization.ts");
+const { protectFolderScope } = await import("../src/server/folder-deletion-scope.ts");
+const { folderDeletionScope } = await import("../src/core/session-folders.ts");
 const { extraction } = await import("../src/server/chat-handler.ts");
 const { SOURCE_ORGANIZATION_FILE } = await import("../config.ts");
 const { tinyPdf } = await import("./helpers/tiny-pdf.ts");
@@ -162,6 +164,45 @@ it("POST /api/graph/import with valid folderId places Week 1 imports into separa
 		assert.equal(org.folders.find((f) => f.id === bioPlacement)?.parentId, bio);
 		assert.equal(org.folders.find((f) => f.id === physPlacement)?.parentId, phys);
 	} finally {
+		extraction.importNotes = realImport;
+	}
+});
+
+it("POST /api/graph/import returns 409 folder_deletion_pending during active folder deletion (both pre-validation and registerImport)", async () => {
+	// Seed an imported folder so path-derived re-imports reuse it via importPath
+	sourceDirectory.registerImport("PurgingNotes/seed.md");
+	const seededOrg = stores.sourceOrganizationStore.read();
+	const folderId = seededOrg.placements[sourceId("PurgingNotes/seed.md")]?.folderId;
+	assert.ok(folderId);
+	const scope = folderDeletionScope(sourceDirectory.read(), folderId);
+	assert.ok(scope);
+	const release = protectFolderScope(folderId, scope);
+	const realImport = extraction.importNotes;
+	let importCalls = 0;
+	extraction.importNotes = async (_input, onAdmitted) => {
+		importCalls++;
+		onAdmitted?.();
+		return { nodes: 0, chains: 0 };
+	};
+	try {
+		// 1. Pre-validation with explicit folderId rejects with 409 before worker pool
+		const form1 = new FormData();
+		form1.append("files", new File(["notes"], "lecture.md"));
+		form1.append("folderId", folderId);
+		const res1 = await importPost(new Request("http://localhost/api/graph/import", { method: "POST", body: form1 }));
+		assert.equal(res1.status, 409);
+		assert.equal((await res1.json()).code, "folder_deletion_pending");
+		assert.equal(importCalls, 0);
+
+		// 2. Path-derived import into the deleting imported folder rejects via registerImport with 409
+		const form2 = new FormData();
+		form2.append("files", new File(["notes"], "lecture.md"));
+		form2.append("paths", "PurgingNotes/lecture.md");
+		const res2 = await importPost(new Request("http://localhost/api/graph/import", { method: "POST", body: form2 }));
+		assert.equal(res2.status, 409);
+		assert.equal((await res2.json()).code, "folder_deletion_pending");
+	} finally {
+		release();
 		extraction.importNotes = realImport;
 	}
 });

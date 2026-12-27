@@ -180,6 +180,8 @@ if (process.argv.includes("--browser-service")) {
 }
 
 let serverProcess = null;
+let quitting = false;
+let activeStartup = null;
 const serverSpawnErrors = new WeakMap();
 const serverExits = new WeakMap();
 // OS proxy URL for the child when HTTP(S)_PROXY is unset. Env proxies are
@@ -222,6 +224,7 @@ function stopMirroringStdout(err) {
 function freePort() {
 	return new Promise((resolve, reject) => {
 		const srv = net.createServer();
+		srv.on("connection", (s) => s.destroy());
 		srv.listen(0, "127.0.0.1", () => {
 			const { port } = srv.address();
 			srv.close(() => resolve(port));
@@ -521,6 +524,8 @@ function killServer() {
 }
 
 function handleBeforeQuit(event) {
+	quitting = true;
+	activeStartup?.abort(new Error("Startup cancelled by application quit"));
 	chatgpt?.close();
 	subscriptions?.close();
 	if (shutdownComplete || (!serverProcess && !shutdownPromise)) return;
@@ -980,6 +985,7 @@ async function main() {
 	process.on("SIGHUP", killServer);
 
 	await app.whenReady();
+	if (quitting) return;
 
 	// Read the same record/custom theme the server uses before constructing
 	// any native window, including the external development shell.
@@ -995,6 +1001,7 @@ async function main() {
 	// (guards, menu, single instance).
 	const devUrl = process.env.LH_DEV_URL;
 	const serverPort = devUrl ? null : await pickDesktopPort({ env: process.env });
+	if (quitting) return;
 	const url = devUrl ?? `http://127.0.0.1:${serverPort}`;
 	let startupOrigin = null;
 	if (!devUrl) {
@@ -1002,6 +1009,7 @@ async function main() {
 		// Before provider login. Main-process fetch cannot see NODE_USE_ENV_PROXY
 		// set this late; session.fetch follows the OS proxy instead.
 		desktopProxyEnv = await prepareOutboundProxy(session.defaultSession);
+		if (quitting) return;
 		const ownedOrigin = new URL(url).origin;
 		// All URLs, not only /api: remove the header again on external redirects.
 		session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
@@ -1028,53 +1036,61 @@ async function main() {
 		log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
 		startupOrigin = Date.now();
 		const startup = new AbortController();
-		const cancelStartup = () => startup.abort(new Error("Packaged startup cancelled by application quit"));
-		app.once("before-quit", cancelStartup);
+		activeStartup = startup;
+		if (quitting) startup.abort(new Error("Packaged startup cancelled by application quit"));
 		try {
+			if (quitting || startup.signal.aborted) return;
 			const child = await startServer(serverPort);
-			if (!startup.signal.aborted) log(`startup: server spawned (+${Date.now() - startupOrigin}ms)`);
+			if (quitting || startup.signal.aborted) {
+				killServer();
+				return;
+			}
+			log(`startup: server spawned (+${Date.now() - startupOrigin}ms)`);
 			await Promise.all([
 				waitUntilUp(url, 150, { signal: startup.signal, child }).then((v) => {
-					if (!startup.signal.aborted) log(`startup: first HTTP ready (+${Date.now() - startupOrigin}ms)`);
+					if (!quitting && !startup.signal.aborted) log(`startup: first HTTP ready (+${Date.now() - startupOrigin}ms)`);
 					return v;
 				}),
 				subscriptions.ready.then((v) => {
-					if (!startup.signal.aborted) log(`startup: subscriptions ready (+${Date.now() - startupOrigin}ms)`);
+					if (!quitting && !startup.signal.aborted) log(`startup: subscriptions ready (+${Date.now() - startupOrigin}ms)`);
 					return v;
 				}),
 			]);
-			if (startup.signal.aborted) return;
+			if (quitting || startup.signal.aborted) {
+				killServer();
+				return;
+			}
 			log(`startup: server ready (+${Date.now() - startupOrigin}ms)`);
 			log(`server up: ${url}`);
 		} catch (error) {
-			if (!startup.signal.aborted) {
+			if (!quitting && !startup.signal.aborted) {
 				logSync(`packaged server startup failed: ${error?.message ?? error}`);
 				killServer();
 				app.exit(1);
 			}
 			return;
 		} finally {
-			app.removeListener("before-quit", cancelStartup);
+			if (activeStartup === startup) activeStartup = null;
 		}
 	} else {
 		log(`dev mode: ${devUrl} — waiting for server`);
 		const { waitForDevServer } = require("./dev-server-readiness.cjs");
 		const startup = new AbortController();
-		const cancelStartup = () => startup.abort(new Error("Development startup cancelled by application quit"));
-		app.once("before-quit", cancelStartup);
+		activeStartup = startup;
+		if (quitting) startup.abort(new Error("Development startup cancelled by application quit"));
 		try {
 			await waitForDevServer(devUrl, { signal: startup.signal });
-			if (startup.signal.aborted) return;
+			if (quitting || startup.signal.aborted) return;
 			log(`dev server ready: ${devUrl}`);
 		} catch (error) {
-			if (!startup.signal.aborted) {
+			if (!quitting && !startup.signal.aborted) {
 				logSync(`dev server startup failed: ${error?.message ?? error}`);
 				closeLogStream();
 				app.exit(1);
 			}
 			return;
 		} finally {
-			app.removeListener("before-quit", cancelStartup);
+			if (activeStartup === startup) activeStartup = null;
 		}
 	}
 

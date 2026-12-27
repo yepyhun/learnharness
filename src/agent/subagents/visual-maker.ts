@@ -11,6 +11,7 @@ import { closeLiveAcpSession, commitLiveAcpSession, type RunAcpBinary } from "..
 import { providerEventObserver, type ProviderEventObserver } from "../provider-events.ts";
 import { backgroundCaptureStream, createBackgroundCapture, type BackgroundCapture } from "../background-capture.ts";
 import { acquireNativeWorkerRequest, createWorkerRequestScope } from "../worker-request-admission.ts";
+import { guardSavedWorkStream, savedWorkAvailable, savedWorkRevoked } from "../saved-work-consumption.ts";
 import type { VisualResult } from "../../core/contracts.ts";
 import { appendLanguageDirective } from "../../core/language.ts";
 import type { LearnerImage } from "../tools/learner-image.ts";
@@ -290,8 +291,9 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 	let renderedSvg: string | null = null;
 	let finalText = "";
 	let captureError: unknown;
-	const requests = createWorkerRequestScope(engine.streamFn, opts.abortSignal);
-	const streamEngine = { ...engine, streamFn: backgroundCaptureStream(requests.streamFn, capture) };
+	const assertCurrent = engine.assertDispatch;
+	const requests = createWorkerRequestScope(engine.streamFn, opts.abortSignal, assertCurrent);
+	const streamEngine = { ...engine, streamFn: guardSavedWorkStream(backgroundCaptureStream(requests.streamFn, capture, assertCurrent), assertCurrent) };
 
 	// A single task-owned tool executor enforces placement, exact edits,
 	// crop replacement and render verification for both frontends. Each
@@ -308,6 +310,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 		{ type: "image" as const, data: image.data, mimeType: image.mimeType },
 	];
 	const executeTool = async (name: string, args: Record<string, unknown>): Promise<ToolOutcome> => {
+		assertCurrent?.();
 		if (name === "write_svg") {
 			const svg = args.svg;
 			if (typeof svg !== "string" || !svg.includes("<svg")) return textResult("ERROR: expected a complete <svg>…</svg> document in the `svg` field.");
@@ -334,13 +337,16 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			if (!currentSvg) return textResult("ERROR: nothing to render — call write_svg first.");
 			try {
 				const png = await render(currentSvg);
+				assertCurrent?.();
 				const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
 				opts.abortSignal?.throwIfAborted();
+				assertCurrent?.();
 				if (!image.ok) throw new Error(image.message);
 				renderedSvg = currentSvg;
 				opts.onActivity?.("render_svg: inspecting render");
 				return { kind: "render", image };
 			} catch (err) {
+				assertCurrent?.();
 				const msg = err instanceof Error ? err.message : String(err);
 				opts.onActivity?.("render_svg: render error");
 				return textResult(`RENDER ERROR (the SVG may be malformed): ${msg}. Fix it with write_svg and render again.`);
@@ -352,9 +358,11 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				return textResult("ERROR: expected numbers x, y, width and height (page-image pixels).");
 			}
 			try {
-				const cropped = await pdf.crop({ x, y, width, height }, opts.abortSignal);
+				const cropped = await pdf.crop({ x, y, width, height }, opts.abortSignal, assertCurrent);
+				assertCurrent?.();
 				const shown = await processImage(Buffer.from(cropped.data, "base64"), cropped.mimeType, { resizeOptions: engine.model.inputLimits?.images?.resize });
 				opts.abortSignal?.throwIfAborted();
+				assertCurrent?.();
 				if (!shown.ok) throw new Error(shown.message);
 				const discardedSvg = currentSvg !== null;
 				learnerImage = cropped;
@@ -364,6 +372,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				return { kind: "crop", image: shown, width: cropped.width, height: cropped.height, discardedSvg };
 			} catch (err) {
 				opts.abortSignal?.throwIfAborted();
+				assertCurrent?.();
 				const msg = err instanceof Error ? err.message : String(err);
 				return textResult(`ERROR: crop failed — ${msg}.`);
 			}
@@ -374,7 +383,12 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 
 	try {
 		if (engine.model.provider === ANTIGRAVITY_PROVIDER) {
-			opts.abortSignal?.throwIfAborted();
+			const assertNativeCurrent = () => {
+				opts.abortSignal?.throwIfAborted();
+				engine.acpAuthoritySignal?.throwIfAborted();
+				assertCurrent?.();
+			};
+			assertNativeCurrent();
 			const acpSessionKey = `visual-maker:${sessionId}`;
 			const labels = { write_svg: "Write SVG", edit_svg: "Edit SVG", render_svg: "Render SVG", ...(pdf ? { crop_page: "Crop Page" } : {}) };
 			const agentTools: AgentTool<any, any>[] = Object.entries(labels).map(([name, label]) => ({
@@ -382,6 +396,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				execute: async (_id, args: Record<string, unknown>) => {
 					const outcome = await executeTool(name, args ?? {});
 					opts.abortSignal?.throwIfAborted();
+					assertCurrent?.();
 					if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") || outcome.text.startsWith("RENDER ERROR") };
 					const text = outcome.kind === "render" ? LOOK_MESSAGE : [cropText(outcome, true), cropLookMessage(outcome.width, outcome.height)].join("\n");
 					return { content: previewBlocks(text, outcome.image), details: null };
@@ -402,6 +417,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				...(opts.chatId ? { onProviderStreamEvent: providerEventObserver(opts.chatId, "job:visualMaker") } : {}),
 				prepareRequest: (request) => {
 					opts.abortSignal?.throwIfAborted();
+					assertCurrent?.();
 					capture?.begin(request.model, request.context, request.thinkingLevel);
 				},
 				finishTurn: () => {
@@ -410,6 +426,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				},
 			}, {
 				chatId: acpSessionKey,
+				authority: assertCurrent ? { assertCurrent, signal: engine.acpAuthoritySignal } : undefined,
 				acquireRequest: acquireNativeWorkerRequest,
 				onUsage: (usage) => opts.onUsage?.(usage),
 				runAcp: opts.runAcp,
@@ -432,7 +449,8 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			});
 			try {
 				await agent.continue();
-				if (aborted || opts.abortSignal?.aborted) {
+				assertNativeCurrent();
+				if (aborted) {
 					const err = new Error("aborted");
 					err.name = "AbortError";
 					throw err;
@@ -446,14 +464,17 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					try {
 						png = await render(currentSvg);
 					} catch (err) {
+						assertNativeCurrent();
 						const msg = err instanceof Error ? err.message : String(err);
 						return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
 					}
+					assertNativeCurrent();
 					const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
-					opts.abortSignal?.throwIfAborted();
+					assertNativeCurrent();
 					if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
-					opts.onActivity?.("render_svg: inspecting final render");
 					renderedSvg = currentSvg;
+					opts.onActivity?.("render_svg: inspecting final render");
+					assertNativeCurrent();
 					await agent.prompt({
 						role: "user",
 						content: [
@@ -462,7 +483,8 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 						],
 						timestamp: Date.now(),
 					});
-					if (aborted || opts.abortSignal?.aborted) {
+					assertNativeCurrent();
+					if (aborted) {
 						const err = new Error("aborted");
 						err.name = "AbortError";
 						throw err;
@@ -485,6 +507,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			} finally {
 				opts.abortSignal?.removeEventListener("abort", onAbort);
 				await closeLiveAcpSession(acpSessionKey);
+				assertNativeCurrent();
 			}
 		}
 
@@ -504,6 +527,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			);
 			// Money channel: each iteration is one model call.
 			opts.onUsage?.(result.usage);
+			assertCurrent?.();
 			messages = [...messages, result];
 
 			const toolCalls = result.content.filter((c): c is Extract<typeof c, { type: "toolCall" }> => c.type === "toolCall");
@@ -521,10 +545,13 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					try {
 						png = await render(currentSvg);
 					} catch (err) {
+						assertCurrent?.();
 						const msg = err instanceof Error ? err.message : String(err);
 						return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
 					}
+					assertCurrent?.();
 					const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
+					assertCurrent?.();
 					opts.abortSignal?.throwIfAborted();
 					if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
 					opts.onActivity?.("render_svg: inspecting final render");
@@ -550,6 +577,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			let cropImage: (Crop & { resultIndex: number }) | null = null;
 			for (const call of toolCalls) {
 				const outcome = await executeTool(call.name, (call.arguments ?? {}) as Record<string, unknown>);
+				assertCurrent?.();
 				if (outcome.kind === "text") toolResults.push(toolText(call.id, call.name, outcome.text));
 				else if (outcome.kind === "render") {
 					renderImage = outcome.image;
@@ -570,6 +598,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				}
 			}
 			// Message order: assistant tool-calls → tool results → render image.
+			assertCurrent?.();
 			for (const result of toolResults) capture?.toolResult(result);
 			messages = [...messages, ...toolResults];
 			if (cropImage) {
@@ -595,11 +624,12 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 		}
 	} catch (err) {
 		captureError = err;
+		assertCurrent?.();
 		const msg = err instanceof Error ? err.message : String(err);
 		return { svg: "", notes: `FAILED: the maker crashed — ${msg}` };
 	} finally {
 		requests.close();
-		capture?.finish(captureError);
+		capture?.finish(savedWorkAvailable(assertCurrent) ? captureError : savedWorkRevoked());
 	}
 
 	// Iteration limit: deliver the last written SVG only if it was looked at.
@@ -644,6 +674,7 @@ async function streamOnce(
 		onProviderStreamEvent: onProviderStreamEvent as never,
 	} as never);
 	for await (const event of stream) {
+		engine.assertDispatch?.();
 		if (event.type === "done") { capture?.reply(event.message); return event.message; }
 		if (event.type === "error") {
 			capture?.reply(event.error);

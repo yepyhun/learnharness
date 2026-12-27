@@ -216,11 +216,14 @@ export async function streamSideAnswer(opts: {
 			finally { opts.signal?.removeEventListener("abort", abort); }
 			if (opts.signal?.aborted || final?.stopReason === "aborted") return { text, usage, outcome: "aborted" };
 			if (!final || final.stopReason !== "stop") {
+				const hasText = text.trim().length > 0;
 				const errorMessage = final?.stopReason === "length"
-					? "Antigravity reached its output limit. The partial answer is saved."
+					? (hasText
+						? "Antigravity reached its output limit. The partial answer is saved."
+						: "Antigravity reached its output limit before producing a response.")
 					: final?.errorMessage ?? "The native task ended without a complete result.";
 				failure = new Error(errorMessage);
-				return { text, usage, outcome: "error", errorMessage };
+				return { text: final?.stopReason === "length" && !hasText ? "" : text, usage, outcome: "error", errorMessage };
 			}
 			if (!text.trim()) {
 				const errorMessage = "The model returned an empty response.";

@@ -236,6 +236,11 @@ export function keyStatuses(): AuthKeyStatus[] {
  *  otherwise read env before any fill-gap ran). */
 export function keyValue(id: string): string | undefined {
 	if (id === CUSTOM_AUTH_BINDING) return undefined;
+	if (ALL_ENV_ONLY_PROVIDER_VARS.has(id)) {
+		if (envKeysIgnored()) return undefined;
+		const envValue = process.env[id];
+		return isNonEmptyEnv(envValue) ? envValue : undefined;
+	}
 	// The fresh-user switch: ONLY the file store counts (belt-and-
 	// suspenders — the boot deletion already emptied the env; this guards
 	// any env key reintroduced after boot).

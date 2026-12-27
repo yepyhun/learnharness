@@ -12,7 +12,7 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
 const { PATHS } = await import("../config.ts");
 const { subscribe } = await import("../src/core/events.ts");
 const { stores } = await import("../src/server/stores.ts");
-const { deleteIdleChatRecord } = await import("../src/server/chats.ts");
+const { deleteReservedChatRecord, deletionReport, requireDeletionReservation } = await import("../src/server/chat-deletion.ts");
 const { DELETE: deleteChatRoute } = await import("../app/api/chats/[id]/route.ts");
 
 beforeEach(() => {
@@ -50,35 +50,47 @@ describe("R3: propagate chat unlinkSync failures on session deletion", () => {
 		assert.ok(stores.chatStore.getChat(chat.id), "chat record still exists");
 	});
 
-	it("DELETE /api/chats/[id] returns HTTP 500 delete_failed on EBUSY and preserves jobs", async (t) => {
-		const chat = stores.chatStore.createChat("Locked delete route");
-		const job = stores.jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "tc-1" });
-		stores.jobStore.updateJob(job.id, { status: "done" });
-		const file = path.join(PATHS.chats, `${chat.id}.json`);
+	it("DELETE /api/chats/[id] returns HTTP 500 deletion_failed with source delete_failed on EBUSY/EACCES and preserves jobs", async (t) => {
+		for (const code of ["EBUSY", "EACCES", "EPERM"] as const) {
+			const chat = stores.chatStore.createChat(`Locked delete route (${code})`);
+			const job = stores.jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: `tc-${code}` });
+			stores.jobStore.updateJob(job.id, { status: "done" });
+			const file = path.join(PATHS.chats, `${chat.id}.json`);
 
-		const origUnlink = fs.unlinkSync;
-		t.mock.method(fs, "unlinkSync", ((target: fs.PathLike) => {
-			if (String(target) === file) {
-				throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+			const origUnlink = fs.unlinkSync;
+			const stub = t.mock.method(fs, "unlinkSync", ((target: fs.PathLike) => {
+				if (String(target) === file) {
+					throw Object.assign(new Error(`unlink failed (${code})`), { code });
+				}
+				return origUnlink(target);
+			}) as typeof fs.unlinkSync);
+
+			try {
+				const res = await deleteChatRoute(
+					new Request(`http://localhost/api/chats/${chat.id}?mode=preserve`, { method: "DELETE" }),
+					{ params: Promise.resolve({ id: chat.id }) },
+				);
+				assert.equal(res.status, 500);
+				const body = (await res.json()) as {
+					code?: string;
+					error?: string;
+					report?: { chats: Array<{ chatId: string; source: string }> };
+				};
+				assert.equal(body.code, "deletion_failed");
+				assert.equal(typeof body.error, "string");
+				assert.equal(body.report?.chats[0]?.chatId, chat.id);
+				assert.equal(body.report?.chats[0]?.source, "delete_failed", `${code} must report source=delete_failed`);
+				assert.ok(stores.chatStore.getChat(chat.id), "chat remains on disk");
+				assert.ok(stores.jobStore.getJob(job.id), "jobs are preserved when chat unlink fails");
+			} finally {
+				stub.mock.restore();
 			}
-			return origUnlink(target);
-		}) as typeof fs.unlinkSync);
-
-		const res = await deleteChatRoute(
-			new Request(`http://localhost/api/chats/${chat.id}?mode=preserve-graph`, { method: "DELETE" }),
-			{ params: Promise.resolve({ id: chat.id }) },
-		);
-		assert.equal(res.status, 500);
-		const body = (await res.json()) as { code?: string; error?: string };
-		assert.equal(body.code, "delete_failed");
-		assert.equal(typeof body.error, "string");
-		assert.ok(stores.chatStore.getChat(chat.id), "chat remains on disk");
-		assert.ok(stores.jobStore.getJob(job.id), "jobs are preserved when chat unlink fails");
+		}
 	});
 
-	it("deleteIdleChatRecord throws plain Error and preserves jobs on EBUSY and on mocked false return", (t) => {
-		const chat1 = stores.chatStore.createChat("Idle EBUSY");
-		const job1 = stores.jobStore.createJob({ kind: "research", chatId: chat1.id, toolCallId: "tc-idle-1" });
+	it("deleteReservedChatRecord marks entry.source delete_failed and preserves jobs on EPERM and on mocked false return", (t) => {
+		const chat1 = stores.chatStore.createChat("Reserved EPERM");
+		const job1 = stores.jobStore.createJob({ kind: "research", chatId: chat1.id, toolCallId: "tc-res-1" });
 		stores.jobStore.updateJob(job1.id, { status: "done" });
 		const file1 = path.join(PATHS.chats, `${chat1.id}.json`);
 
@@ -90,20 +102,31 @@ describe("R3: propagate chat unlinkSync failures on session deletion", () => {
 			return origUnlink(target);
 		}) as typeof fs.unlinkSync);
 
-		assert.throws(() => deleteIdleChatRecord(chat1.id), { code: "EPERM" });
+		const res1 = requireDeletionReservation([chat1.id]);
+		const report1 = deletionReport([chat1.id]);
+		try {
+			assert.throws(() => deleteReservedChatRecord(chat1, res1, report1.chats[0]!), { code: "EPERM" });
+		} finally {
+			res1.release();
+		}
+		assert.equal(report1.chats[0]!.source, "delete_failed");
 		assert.ok(stores.jobStore.getJob(job1.id), "jobs preserved on EPERM");
 		t.mock.restoreAll();
 
-		const chat2 = stores.chatStore.createChat("Idle mocked false");
-		const job2 = stores.jobStore.createJob({ kind: "research", chatId: chat2.id, toolCallId: "tc-idle-2" });
+		const chat2 = stores.chatStore.createChat("Reserved mocked false");
+		const job2 = stores.jobStore.createJob({ kind: "research", chatId: chat2.id, toolCallId: "tc-res-2" });
 		stores.jobStore.updateJob(job2.id, { status: "done" });
 		const origDeleteChat = stores.chatStore.deleteChat;
+		const res2 = requireDeletionReservation([chat2.id]);
+		const report2 = deletionReport([chat2.id]);
 		try {
 			stores.chatStore.deleteChat = () => false;
-			assert.throws(() => deleteIdleChatRecord(chat2.id), /Could not remove the selected session record/);
+			assert.throws(() => deleteReservedChatRecord(chat2, res2, report2.chats[0]!), /Could not remove the selected session record/);
+			assert.equal(report2.chats[0]!.source, "delete_failed");
 			assert.ok(stores.jobStore.getJob(job2.id), "jobs preserved when deleteChat returns false for surviving record");
 		} finally {
 			stores.chatStore.deleteChat = origDeleteChat;
+			res2.release();
 		}
 	});
 });

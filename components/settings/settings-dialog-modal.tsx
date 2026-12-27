@@ -53,7 +53,7 @@ const SECTIONS = [
 	{ id: "general", label: "General", icon: SettingsIcon },
 ] as const;
 
-type DialogSettingsSection = "general" | "agent" | "models" | "appearance" | "graph" | "compaction";
+type DialogSettingsSection = "general" | "agent" | "models" | "appearance" | "graph" | "compaction" | "records";
 type SectionBodyInput =
 	| object
 	| ((record: UserSettings | undefined, fileAccessError: string | null) => object | null);
@@ -503,7 +503,8 @@ export function SettingsDialogBody({
 						</p>
 					)}
 					{selected === "plugins" || selected === "core-plugins" ? <PluginsSection origin={selected === "core-plugins" ? "core" : "community"} onOpenSettings={pluginId => setActive(`plugin:${pluginId}`)} />
-						: activePlugin ? <PluginSettingsPage key={`${activePlugin.info.id}/${activePlugin.info.revision}`} plugin={activePlugin} />
+						: activePlugin ? <PluginSettingsPage key={`${activePlugin.info.id}/${activePlugin.info.revision}`} plugin={activePlugin}
+							records={record ? record.records ?? {} : undefined} onRecordsChange={(next) => write("records", next)} />
 							: activePluginId !== null ? <p role="status" className="px-6 py-5 text-xs text-muted-foreground">Loading plugins…</p>
 								: record === undefined ? (
 						<p className="px-6 py-5 text-xs text-muted-foreground/70">

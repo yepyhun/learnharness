@@ -39,7 +39,7 @@ export function ResizableSidebar({ open, children }: { open: boolean; children: 
 		}).catch(() => setSaveError(true));
 	}
 	function cancel() { start.current = null; setDragWidth(null); }
-	return <aside aria-hidden={!open} className={cn("sidebar-motion relative shrink-0 overflow-hidden duration-200", open ? "w-(--session-sidebar-width)" : "w-0")}
+	return <aside data-lh-panel="sidebar" aria-hidden={!open} className={cn("sidebar-motion relative shrink-0 overflow-hidden duration-200", open ? "w-(--session-sidebar-width)" : "w-0")}
 		style={{"--session-sidebar-width": width + "px", ...(dragWidth !== null ? {transition: "none"} : {})} as CSSProperties}>
 		{children}
 		{open && <div role="separator" aria-label="Resize session sidebar" aria-orientation="vertical" tabIndex={0}

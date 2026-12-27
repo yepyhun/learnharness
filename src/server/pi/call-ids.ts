@@ -44,9 +44,11 @@ interface ConcludeRemap {
 	mapped: string;
 }
 
-function isCleanPoseResult(toolName: unknown, details: unknown): boolean {
+function isCleanPoseResult(toolName: unknown, details: unknown, lhPracticePose?: unknown, lhPracticeClose?: unknown): boolean {
 	return (
 		toolName === PRACTICE_PROBLEM_TOOL ||
+		lhPracticePose !== undefined ||
+		lhPracticeClose !== undefined ||
 		readPluginProblemSnapshot((details as { pluginProblem?: unknown } | null | undefined)?.pluginProblem) !== null
 	);
 }
@@ -203,7 +205,7 @@ export class ToolCallIdUniquifier {
 					toolCallId: string;
 					toolName?: unknown;
 					isError?: boolean;
-					result?: { details?: unknown } & Record<string, unknown>;
+					result?: { details?: unknown; lhPracticePose?: unknown; lhPracticeClose?: unknown } & Record<string, unknown>;
 				};
 				const { toolCallId } = e;
 				const mapped = this.epoch?.get(toolCallId) ?? toolCallId;
@@ -212,7 +214,7 @@ export class ToolCallIdUniquifier {
 				if (!e.isError) {
 					if (e.toolName === PRACTICE_CONCLUDE_TOOL) {
 						this.lastConcludeRemap = mapped !== toolCallId ? { orig: toolCallId, mapped } : null;
-					} else if (isCleanPoseResult(e.toolName, e.result?.details)) {
+					} else if (isCleanPoseResult(e.toolName, e.result?.details, e.result?.lhPracticePose, e.result?.lhPracticeClose)) {
 						this.lastConcludeRemap = null;
 					} else if (e.toolName === PRACTICE_AMEND_CONCLUDE_TOOL && e.result) {
 						const remapped = remapAmendDetails(e.result.details, this.lastConcludeRemap);
@@ -230,7 +232,7 @@ export class ToolCallIdUniquifier {
 			case "turn_end": {
 				const e = event as {
 					message: unknown;
-					toolResults: Array<{ toolCallId?: string; toolName?: unknown; details?: unknown; isError?: boolean }>;
+					toolResults: Array<{ toolCallId?: string; toolName?: unknown; details?: unknown; lhPracticePose?: unknown; lhPracticeClose?: unknown; isError?: boolean }>;
 				};
 				const message = this.remapMessageContent(e.message);
 				const table = this.epoch;
@@ -244,7 +246,7 @@ export class ToolCallIdUniquifier {
 					if (!r.isError) {
 						if (r.toolName === PRACTICE_CONCLUDE_TOOL && typeof orig === "string") {
 							remap = mapped !== orig ? { orig, mapped: mapped as string } : null;
-						} else if (isCleanPoseResult(r.toolName, r.details)) {
+						} else if (isCleanPoseResult(r.toolName, r.details, r.lhPracticePose, r.lhPracticeClose)) {
 							remap = null;
 						} else if (r.toolName === PRACTICE_AMEND_CONCLUDE_TOOL) {
 							const remapped = remapAmendDetails(r.details, remap);
@@ -306,7 +308,7 @@ export class ToolCallIdUniquifier {
 			}
 			if (role === "toolResult") {
 				if (!scope) return m;
-				const r = m as { toolCallId?: unknown; toolName?: unknown; details?: unknown; isError?: boolean };
+				const r = m as { toolCallId?: unknown; toolName?: unknown; details?: unknown; lhPracticePose?: unknown; lhPracticeClose?: unknown; isError?: boolean };
 				const orig = r.toolCallId;
 				const mapped = typeof orig === "string" && scope.has(orig) ? scope.get(orig)! : orig;
 				let detailsChanged = false;
@@ -314,7 +316,7 @@ export class ToolCallIdUniquifier {
 				if (!r.isError) {
 					if (r.toolName === PRACTICE_CONCLUDE_TOOL && typeof orig === "string") {
 						turnConcludeRemap = mapped !== orig ? { orig, mapped: mapped as string } : null;
-					} else if (isCleanPoseResult(r.toolName, r.details)) {
+					} else if (isCleanPoseResult(r.toolName, r.details, r.lhPracticePose, r.lhPracticeClose)) {
 						turnConcludeRemap = null;
 					} else if (r.toolName === PRACTICE_AMEND_CONCLUDE_TOOL) {
 						const remapped = remapAmendDetails(r.details, turnConcludeRemap);
