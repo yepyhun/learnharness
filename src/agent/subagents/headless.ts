@@ -21,6 +21,45 @@ import { svgImageSource } from "../../../lib/svg-image-source";
  * a fake; nothing here touches a real browser). Builders call `getHeadless()`.
  */
 
+export interface DemoVerificationChecks {
+	/** True when visible body text is empty and no visible canvas or SVG rendered. */
+	emptyBody: boolean;
+	/** True when documentElement.scrollWidth exceeds clientWidth + 4px. */
+	horizontalOverflow: boolean;
+	/** Horizontal overflow amount in CSS pixels when horizontalOverflow is true. */
+	overflowPx?: number;
+	/** Standalone NaN / Infinity / undefined tokens found in visible rendered innerText. */
+	badTextTokens: string[];
+	/** Non-hidden <canvas> elements found in the DOM. */
+	canvasCount: number;
+	/** Non-hidden top-level <svg> elements found in the DOM. */
+	svgCount: number;
+	/** Non-hidden <canvas> elements with rect width < 10px or height < 10px. */
+	zeroSizedCanvasCount: number;
+	/** Non-hidden <svg> elements with rect width < 10px or height < 10px. */
+	zeroSizedSvgCount: number;
+	/** Number of visible 2D canvases whose pixels were sampled (up to 4). */
+	canvasesSampled: number;
+	/** Number of sampled 2D canvases whose pixels were completely uniform/blank. */
+	blankCanvasCount: number;
+	/** True when canvasesSampled > 0 and every sampled 2D canvas was uniform/blank. */
+	allCanvasesBlank: boolean;
+	/** Number of visible enabled range sliders actuated (up to 2). */
+	slidersTested: number;
+	/** Number of actuated range sliders that caused observable text, canvas, or SVG change. */
+	slidersResponsive: number;
+	/** Whether a short pointer drag across a visible canvas was exercised. */
+	canvasDragTested: boolean;
+	/** Informational: whether the pointer drag changed sampled canvas pixels (does not fail 2D canvases). */
+	dragChangedCanvas?: boolean;
+	/** Whether prefers-color-scheme: dark was exercised and restored to light. */
+	darkModeTested: boolean;
+	/** True when all sampled 2D canvases became blank/uniform under dark color scheme. */
+	darkModeBlankCanvas?: boolean;
+	/** Number of new console/page errors raised while switching to dark color scheme. */
+	darkModeErrorCount?: number;
+}
+
 export interface DemoRunResult {
 	/** console.error / console messages of type "error". */
 	consoleErrors: string[];
@@ -28,9 +67,15 @@ export interface DemoRunResult {
 	pageErrors: string[];
 	/** Network requests that failed (CDN scripts that didn't load, …). */
 	failedRequests: string[];
+	/** Hard verification failures beyond runtime/network errors (empty page, blank/zero-sized canvases, visible NaN/Infinity/undefined). */
+	failures?: string[];
+	/** Advisory verification warnings that do not flip ok=false (horizontal overflow, dead range slider, zero-sized SVG). */
+	warnings?: string[];
+	/** Structured DOM, canvas, interaction, and color-scheme verification summary when inspection ran. */
+	checks?: DemoVerificationChecks;
 	/** Value of the optional probe expression, when requested and successful. */
 	probeResult?: unknown;
-	/** True when nothing above recorded anything. */
+	/** True when no console/page/network errors or hard verification failures occurred. */
 	ok: boolean;
 }
 
@@ -40,6 +85,10 @@ export interface RunDemoOptions {
 	/** Optional JS expression evaluated in the page after settling; its value
 	 * is returned to the builder so it can assert on internal state. */
 	probe?: string;
+	/** Run DOM/layout, canvas pixel-variance, interactive control, and light/dark
+	 * verification checks after settling. Enabled by default in `runDemo()`;
+	 * opt-in on direct `runDemoOnPage()` calls to keep legacy smoke probes exact. */
+	inspect?: boolean;
 }
 
 export interface RenderSvgOptions {
@@ -479,10 +528,639 @@ export async function loadIsolatedPage(page: IsolatedPage, html: string): Promis
 	}
 }
 
+// ─── Demo verification helpers (pure; exported for unit tests) ───────────────
+
+const BAD_RENDERED_TOKEN_RE = /\b(NaN|Infinity|undefined)\b/g;
+
+/** Detect standalone JS failure tokens (`NaN`, `Infinity`, `undefined`) in visible
+ *  rendered text. Case-sensitive with word boundaries so words like "banana",
+ *  "financing", or lowercase prose "infinity" never false-positive. */
+export function detectBadRenderedTokens(text: string): string[] {
+	if (!text) return [];
+	const found: string[] = [];
+	const seen = new Set<string>();
+	for (const match of text.matchAll(BAD_RENDERED_TOKEN_RE)) {
+		const token = match[1];
+		if (token && !seen.has(token)) {
+			seen.add(token);
+			found.push(token);
+		}
+	}
+	return found;
+}
+
+export interface CanvasPixelVarianceResult {
+	/** Number of RGBA pixels inspected. */
+	sampledPixels: number;
+	/** True when at least two inspected pixels differ in R, G, B, or A. */
+	hasVariance: boolean;
+	/** Deterministic 32-bit FNV-1a hex digest of the inspected pixels. */
+	hash: string;
+}
+
+/** Analyze a flat RGBA pixel buffer for non-blank pixel variance and compute a
+ *  deterministic hash for interaction diffing. Empty or uniform/solid-color
+ *  buffers report `hasVariance: false`. */
+export function analyzeCanvasPixelVariance(
+	rgba: ArrayLike<number>,
+	stridePixels = 1,
+): CanvasPixelVarianceResult {
+	const totalPixels = Math.floor(rgba.length / 4);
+	if (totalPixels <= 0) {
+		return { sampledPixels: 0, hasVariance: false, hash: "00000000" };
+	}
+	const step = Math.max(1, Math.floor(stridePixels));
+	const r0 = rgba[0] ?? 0;
+	const g0 = rgba[1] ?? 0;
+	const b0 = rgba[2] ?? 0;
+	const a0 = rgba[3] ?? 0;
+	let hasVariance = false;
+	let sampledPixels = 0;
+	let h = 0x811c9dc5;
+	for (let p = 0; p < totalPixels; p += step) {
+		const idx = p * 4;
+		const r = rgba[idx] ?? 0;
+		const g = rgba[idx + 1] ?? 0;
+		const b = rgba[idx + 2] ?? 0;
+		const a = rgba[idx + 3] ?? 0;
+		sampledPixels++;
+		if (!hasVariance && (r !== r0 || g !== g0 || b !== b0 || a !== a0)) {
+			hasVariance = true;
+		}
+		h ^= r; h = Math.imul(h, 0x01000193);
+		h ^= g; h = Math.imul(h, 0x01000193);
+		h ^= b; h = Math.imul(h, 0x01000193);
+		h ^= a; h = Math.imul(h, 0x01000193);
+	}
+	return {
+		sampledPixels,
+		hasVariance,
+		hash: (h >>> 0).toString(16).padStart(8, "0"),
+	};
+}
+
+/** Pick the index of the largest visible `<canvas>` rect (by area, >= 10×10px)
+ *  for pointer-drag probing. Pure helper exported for unit tests; the in-page
+ *  target script uses the same selection rule. */
+export function selectLargestCanvasIndex(
+	canvases: ReadonlyArray<{ width: number; height: number; visible?: boolean }>,
+): number {
+	let bestIndex = -1;
+	let bestArea = 0;
+	for (let i = 0; i < canvases.length; i++) {
+		const c = canvases[i];
+		if (!c || c.visible === false) continue;
+		if (!Number.isFinite(c.width) || !Number.isFinite(c.height)) continue;
+		if (c.width < 10 || c.height < 10) continue;
+		const area = c.width * c.height;
+		if (area > bestArea) {
+			bestArea = area;
+			bestIndex = i;
+		}
+	}
+	return bestIndex;
+}
+
+/** Compute a distinct extreme valid value for an HTML `<input type="range">`
+ *  respecting `min`, `max`, and `step` (including `"any"` and defaults `0..100`,
+ *  step `1`). Moves toward the farther extreme (`max` if currently at or below
+ *  the midpoint, else `min`) so off-scale, division-by-zero, and clipping bugs
+ *  at parameter extremes are caught mechanically. Returns `null` when no
+ *  distinct valid value exists. */
+export function computeNextRangeValue(slider: {
+	min?: string | number;
+	max?: string | number;
+	step?: string | number;
+	value?: string | number;
+}): string | null {
+	const rawMin = typeof slider.min === "number" ? slider.min : Number.parseFloat(String(slider.min ?? ""));
+	const rawMax = typeof slider.max === "number" ? slider.max : Number.parseFloat(String(slider.max ?? ""));
+	const min = Number.isFinite(rawMin) ? rawMin : 0;
+	const max = Number.isFinite(rawMax) ? rawMax : 100;
+	if (max <= min) return null;
+
+	const rawCur = typeof slider.value === "number" ? slider.value : Number.parseFloat(String(slider.value ?? ""));
+	const current = Number.isFinite(rawCur) ? rawCur : (min + max) / 2;
+	const midpoint = (min + max) / 2;
+	const towardMax = current <= midpoint;
+
+	const stepText = String(slider.step ?? "").trim().toLowerCase();
+	if (stepText === "any") {
+		let next = Number((towardMax ? max : min).toPrecision(12));
+		if (Math.abs(next - current) <= 1e-12) {
+			next = Number((towardMax ? min : max).toPrecision(12));
+		}
+		return Math.abs(next - current) > 1e-12 ? String(next) : null;
+	}
+
+	const rawStep = typeof slider.step === "number" ? slider.step : Number.parseFloat(stepText);
+	const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+	const maxSteps = Math.floor((max - min) / step + 1e-9);
+	if (maxSteps < 1) return null;
+
+	const curStep = Math.min(maxSteps, Math.max(0, Math.round((current - min) / step)));
+	let nextStep = towardMax ? maxSteps : 0;
+	if (nextStep === curStep) {
+		nextStep = curStep < maxSteps ? maxSteps : 0;
+	}
+	if (nextStep < 0 || nextStep > maxSteps || nextStep === curStep) return null;
+
+	const nextVal = Math.min(max, Math.max(min, Number((min + nextStep * step).toPrecision(12))));
+	return Math.abs(nextVal - current) > 1e-12 ? String(nextVal) : null;
+}
+
+/** Classify structured verification checks into hard failures (must fix; flips `ok = false`)
+ *  versus advisory warnings (surfaced prominently without hard-failing). */
+export function evaluateDemoChecks(checks: DemoVerificationChecks): { failures: string[]; warnings: string[] } {
+	const failures: string[] = [];
+	const warnings: string[] = [];
+
+	if (checks.emptyBody) {
+		failures.push(
+			"Rendered page is empty (no visible text, canvas, or SVG content) — verify initial rendering runs on load and root containers are visible.",
+		);
+	}
+	if (checks.canvasCount > 0 && checks.zeroSizedCanvasCount === checks.canvasCount) {
+		failures.push(
+			`All ${checks.canvasCount} <canvas> element(s) rendered with zero/degenerate size (<10px) — set explicit CSS width/height and non-zero backing dimensions.`,
+		);
+	}
+	const lightAllBlank = checks.canvasesSampled > 0 && checks.allCanvasesBlank;
+	if (lightAllBlank) {
+		failures.push(
+			`All ${checks.canvasesSampled} sampled 2D <canvas> element(s) are completely blank/uniform — verify the initial draw routine runs on load and paints visible foreground content over the background.`,
+		);
+	}
+	if (checks.badTextTokens.length > 0) {
+		failures.push(
+			`Visible UI text contains invalid token(s): ${checks.badTextTokens.join(", ")} — guard math expressions, divisions, and readout formatting against NaN/Infinity/undefined.`,
+		);
+	}
+	if (checks.darkModeBlankCanvas && !lightAllBlank) {
+		failures.push(
+			"Canvas became completely blank/uniform under prefers-color-scheme: dark — ensure dark-mode redraws repaint visible foreground graphics.",
+		);
+	}
+
+	if (checks.horizontalOverflow) {
+		const px = checks.overflowPx && checks.overflowPx > 0 ? ` (+${checks.overflowPx}px)` : "";
+		warnings.push(
+			`Horizontal overflow detected${px} — make layout responsive so content fits within the viewport width without horizontal scrolling.`,
+		);
+	}
+	if (checks.slidersTested > 0 && checks.slidersResponsive === 0) {
+		warnings.push(
+			`Tested ${checks.slidersTested} range slider(s) but none changed visible text, canvas, or SVG output — verify 'input'/'change' listeners update both readouts and visuals.`,
+		);
+	}
+	if (checks.zeroSizedCanvasCount > 0 && checks.zeroSizedCanvasCount < checks.canvasCount) {
+		warnings.push(
+			`${checks.zeroSizedCanvasCount} of ${checks.canvasCount} <canvas> element(s) rendered with zero/degenerate size (<10px).`,
+		);
+	}
+	if (checks.zeroSizedSvgCount > 0) {
+		warnings.push(
+			`${checks.zeroSizedSvgCount} of ${checks.svgCount} <svg> element(s) rendered with zero/degenerate size (<10px) — set explicit width/height or viewBox sizing.`,
+		);
+	}
+
+	return { failures, warnings };
+}
+
+interface DemoDomSnapshot {
+	visibleText: string;
+	scrollWidth: number;
+	clientWidth: number;
+	canvasCount: number;
+	zeroSizedCanvasCount: number;
+	svgCount: number;
+	zeroSizedSvgCount: number;
+	canvasesSampled: number;
+	blankCanvasCount: number;
+	canvasHash: string;
+	svgHash: string;
+	hasVisibleCanvas: boolean;
+	sliders: Array<{ index: number; min: string; max: string; step: string; value: string }>;
+}
+
+interface CanvasDragTarget {
+	index: number;
+	cx: number;
+	cy: number;
+	dx: number;
+	dy: number;
+}
+
+const DEMO_DOM_SNAPSHOT_SCRIPT = `(() => {
+	const visibleText = document.body && typeof document.body.innerText === "string"
+		? document.body.innerText
+		: "";
+	const docEl = document.documentElement;
+	const scrollWidth = docEl ? (docEl.scrollWidth || 0) : 0;
+	const clientWidth = docEl ? (docEl.clientWidth || 0) : 0;
+
+	let canvasCount = 0;
+	let zeroSizedCanvasCount = 0;
+	let canvasesSampled = 0;
+	let blankCanvasCount = 0;
+	let hasVisibleCanvas = false;
+	const canvasHashes = [];
+
+	const canvases = document.querySelectorAll("canvas");
+	for (let i = 0; i < canvases.length; i++) {
+		const c = canvases[i];
+		if (!c) continue;
+		const style = window.getComputedStyle(c);
+		if (style.display === "none" || style.visibility === "hidden") continue;
+		canvasCount++;
+		const rect = c.getBoundingClientRect();
+		if (rect.width < 10 || rect.height < 10) {
+			zeroSizedCanvasCount++;
+			continue;
+		}
+		hasVisibleCanvas = true;
+		if (canvasesSampled >= 4) continue;
+		try {
+			const w = c.width | 0;
+			const h = c.height | 0;
+			if (w <= 0 || h <= 0) {
+				canvasesSampled++;
+				blankCanvasCount++;
+				canvasHashes.push("00000000");
+				continue;
+			}
+			const ctx = c.getContext("2d");
+			if (!ctx) continue;
+			let hasVariance = false;
+			let hash = 0x811c9dc5;
+			let hasFirst = false;
+			let r0 = 0, g0 = 0, b0 = 0, a0 = 0;
+			if (w * h <= 4000000) {
+				const data = ctx.getImageData(0, 0, w, h).data;
+				const cols = Math.min(w, 64);
+				const rows = Math.min(h, 64);
+				for (let gy = 0; gy < rows; gy++) {
+					const py = Math.min(h - 1, Math.floor(((gy + 0.5) / rows) * h));
+					for (let gx = 0; gx < cols; gx++) {
+						const px = Math.min(w - 1, Math.floor(((gx + 0.5) / cols) * w));
+						const idx = (py * w + px) * 4;
+						const r = data[idx] || 0;
+						const g = data[idx + 1] || 0;
+						const b = data[idx + 2] || 0;
+						const a = data[idx + 3] || 0;
+						if (!hasFirst) {
+							hasFirst = true;
+							r0 = r; g0 = g; b0 = b; a0 = a;
+						} else if (!hasVariance && (r !== r0 || g !== g0 || b !== b0 || a !== a0)) {
+							hasVariance = true;
+						}
+						hash ^= r; hash = Math.imul(hash, 0x01000193);
+						hash ^= g; hash = Math.imul(hash, 0x01000193);
+						hash ^= b; hash = Math.imul(hash, 0x01000193);
+						hash ^= a; hash = Math.imul(hash, 0x01000193);
+					}
+				}
+			} else {
+				const cols = 20, rows = 16;
+				for (let gy = 0; gy < rows; gy++) {
+					const py = Math.min(h - 1, Math.floor(((gy + 0.5) / rows) * h));
+					const ph = Math.min(2, h - py);
+					for (let gx = 0; gx < cols; gx++) {
+						const px = Math.min(w - 1, Math.floor(((gx + 0.5) / cols) * w));
+						const pw = Math.min(2, w - px);
+						const data = ctx.getImageData(px, py, pw, ph).data;
+						const count = Math.floor(data.length / 4);
+						for (let p = 0; p < count; p++) {
+							const idx = p * 4;
+							const r = data[idx] || 0;
+							const g = data[idx + 1] || 0;
+							const b = data[idx + 2] || 0;
+							const a = data[idx + 3] || 0;
+							if (!hasFirst) {
+								hasFirst = true;
+								r0 = r; g0 = g; b0 = b; a0 = a;
+							} else if (!hasVariance && (r !== r0 || g !== g0 || b !== b0 || a !== a0)) {
+								hasVariance = true;
+							}
+							hash ^= r; hash = Math.imul(hash, 0x01000193);
+							hash ^= g; hash = Math.imul(hash, 0x01000193);
+							hash ^= b; hash = Math.imul(hash, 0x01000193);
+							hash ^= a; hash = Math.imul(hash, 0x01000193);
+						}
+					}
+				}
+			}
+			canvasesSampled++;
+			if (!hasVariance) blankCanvasCount++;
+			canvasHashes.push((hash >>> 0).toString(16).padStart(8, "0"));
+		} catch {}
+	}
+
+	let svgCount = 0;
+	let zeroSizedSvgCount = 0;
+	let svgHash = 0x811c9dc5;
+	let hasSvgContent = false;
+	const svgs = document.querySelectorAll("svg");
+	for (let i = 0; i < svgs.length; i++) {
+		const s = svgs[i];
+		if (!s) continue;
+		if (s.parentElement && s.parentElement.closest && s.parentElement.closest("svg")) continue;
+		const style = window.getComputedStyle(s);
+		if (style.display === "none" || style.visibility === "hidden") continue;
+		svgCount++;
+		const rect = s.getBoundingClientRect();
+		if (rect.width < 10 || rect.height < 10) {
+			zeroSizedSvgCount++;
+			continue;
+		}
+		hasSvgContent = true;
+		try {
+			const markup = s.innerHTML || "";
+			const lim = Math.min(markup.length, 65536);
+			const step = Math.max(1, Math.floor(lim / 2048));
+			svgHash ^= markup.length; svgHash = Math.imul(svgHash, 0x01000193);
+			for (let k = 0; k < lim; k += step) {
+				svgHash ^= markup.charCodeAt(k);
+				svgHash = Math.imul(svgHash, 0x01000193);
+			}
+		} catch {}
+	}
+
+	const sliders = [];
+	const rangeInputs = document.querySelectorAll('input[type="range"]');
+	for (let i = 0; i < rangeInputs.length && sliders.length < 2; i++) {
+		const el = rangeInputs[i];
+		if (!el || el.disabled) continue;
+		const style = window.getComputedStyle(el);
+		if (style.display === "none" || style.visibility === "hidden") continue;
+		const rect = el.getBoundingClientRect();
+		if (rect.width === 0 || rect.height === 0) continue;
+		sliders.push({
+			index: i,
+			min: el.min || "",
+			max: el.max || "",
+			step: el.step || "",
+			value: el.value || "",
+		});
+	}
+
+	return {
+		visibleText,
+		scrollWidth,
+		clientWidth,
+		canvasCount,
+		zeroSizedCanvasCount,
+		svgCount,
+		zeroSizedSvgCount,
+		canvasesSampled,
+		blankCanvasCount,
+		canvasHash: canvasHashes.join(":"),
+		svgHash: hasSvgContent ? (svgHash >>> 0).toString(16).padStart(8, "0") : "",
+		hasVisibleCanvas,
+		sliders,
+	};
+})()`;
+
+const DEMO_CANVAS_TARGET_SCRIPT = `(() => {
+	const canvases = document.querySelectorAll("canvas");
+	let bestIndex = -1;
+	let bestArea = 0;
+	for (let i = 0; i < canvases.length; i++) {
+		const c = canvases[i];
+		if (!c) continue;
+		const style = window.getComputedStyle(c);
+		if (style.display === "none" || style.visibility === "hidden") continue;
+		const rect = c.getBoundingClientRect();
+		if (rect.width < 10 || rect.height < 10) continue;
+		const area = rect.width * rect.height;
+		if (area > bestArea) {
+			bestArea = area;
+			bestIndex = i;
+		}
+	}
+	if (bestIndex < 0) return null;
+	const best = canvases[bestIndex];
+	if (!best) return null;
+	let rect = best.getBoundingClientRect();
+	if (typeof best.scrollIntoView === "function") {
+		best.scrollIntoView({ block: "center", inline: "center" });
+		rect = best.getBoundingClientRect();
+	}
+	const vw = window.innerWidth || 800;
+	const vh = window.innerHeight || 600;
+	const cx = Math.min(Math.max(rect.left + rect.width / 2, 10), Math.max(10, vw - 10));
+	const cy = Math.min(Math.max(rect.top + rect.height / 2, 10), Math.max(10, vh - 10));
+	const dx = Math.min(40, Math.max(12, rect.width * 0.15));
+	const dy = Math.min(24, Math.max(8, rect.height * 0.1));
+	return { index: bestIndex, cx, cy, dx, dy };
+})()`;
+
+const DEMO_SYNTHETIC_DRAG_FN = `(target) => {
+	const c = document.querySelectorAll("canvas")[target.index];
+	if (!c) return false;
+	const x0 = target.cx - target.dx / 2;
+	const y0 = target.cy - target.dy / 2;
+	const pts = [
+		[x0, y0],
+		[x0 + target.dx / 3, y0 + target.dy / 3],
+		[x0 + (2 * target.dx) / 3, y0 + (2 * target.dy) / 3],
+		[x0 + target.dx, y0 + target.dy],
+	];
+	const fire = (type, x, y, buttons) => {
+		const init = { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons };
+		if (type.startsWith("pointer") && typeof PointerEvent === "function") {
+			c.dispatchEvent(new PointerEvent(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+		} else {
+			c.dispatchEvent(new MouseEvent(type, init));
+		}
+	};
+	fire("pointerdown", pts[0][0], pts[0][1], 1);
+	fire("mousedown", pts[0][0], pts[0][1], 1);
+	for (let i = 1; i < pts.length; i++) {
+		fire("pointermove", pts[i][0], pts[i][1], 1);
+		fire("mousemove", pts[i][0], pts[i][1], 1);
+	}
+	fire("pointerup", pts[3][0], pts[3][1], 0);
+	fire("mouseup", pts[3][0], pts[3][1], 0);
+	return true;
+}`;
+
+const DEMO_SET_SLIDER_FN = `(sliderIndex, val) => {
+	const el = document.querySelectorAll('input[type="range"]')[sliderIndex];
+	if (!el) return false;
+	el.value = val;
+	el.dispatchEvent(new Event("input", { bubbles: true }));
+	el.dispatchEvent(new Event("change", { bubbles: true }));
+	return true;
+}`;
+
+function sleepMs(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mergeBadTokens(target: string[], next: string[]): void {
+	for (const token of next) {
+		if (!target.includes(token)) target.push(token);
+	}
+}
+
+async function snapshotDemoDom(page: import("puppeteer-core").Page): Promise<DemoDomSnapshot | null> {
+	try {
+		const snap = (await page.evaluate(DEMO_DOM_SNAPSHOT_SCRIPT)) as DemoDomSnapshot | null | undefined;
+		if (!snap || typeof snap !== "object") return null;
+		return snap;
+	} catch {
+		return null;
+	}
+}
+
+/** Fast, deterministic, exception-safe DOM, canvas, interactive actuation, and
+ *  dark/light color-scheme inspection on an already-loaded isolated demo page. */
+async function inspectDemoPage(
+	page: import("puppeteer-core").Page,
+	consoleErrors: string[],
+	pageErrors: string[],
+): Promise<DemoVerificationChecks | null> {
+	const initial = await snapshotDemoDom(page);
+	if (!initial) return null;
+
+	const visibleCanvases = Math.max(0, initial.canvasCount - initial.zeroSizedCanvasCount);
+	const visibleSvgs = Math.max(0, initial.svgCount - initial.zeroSizedSvgCount);
+	const overflowPx = initial.clientWidth > 0 ? Math.max(0, Math.round(initial.scrollWidth - initial.clientWidth)) : 0;
+	const horizontalOverflow = initial.clientWidth > 0 && initial.scrollWidth > initial.clientWidth + 4;
+	const badTextTokens = detectBadRenderedTokens(initial.visibleText);
+
+	const checks: DemoVerificationChecks = {
+		emptyBody: initial.visibleText.trim().length === 0 && visibleCanvases === 0 && visibleSvgs === 0,
+		horizontalOverflow,
+		...(horizontalOverflow ? { overflowPx } : {}),
+		badTextTokens,
+		canvasCount: initial.canvasCount,
+		svgCount: initial.svgCount,
+		zeroSizedCanvasCount: initial.zeroSizedCanvasCount,
+		zeroSizedSvgCount: initial.zeroSizedSvgCount,
+		canvasesSampled: initial.canvasesSampled,
+		blankCanvasCount: initial.blankCanvasCount,
+		allCanvasesBlank: initial.canvasesSampled > 0 && initial.blankCanvasCount === initial.canvasesSampled,
+		slidersTested: 0,
+		slidersResponsive: 0,
+		canvasDragTested: false,
+		darkModeTested: false,
+	};
+
+	// 1) Interactive range slider actuation (up to 2 visible enabled sliders),
+	//    probing toward parameter extremes to catch off-scale/NaN/clipping bugs.
+	const testedExtremes: Array<{ index: number; original: string; extreme: string }> = [];
+	for (const slider of initial.sliders.slice(0, 2)) {
+		const nextValue = computeNextRangeValue(slider);
+		if (nextValue === null) continue;
+		try {
+			const before = (await snapshotDemoDom(page)) ?? initial;
+			const moved = await page.evaluate(`(${DEMO_SET_SLIDER_FN})(${slider.index}, ${JSON.stringify(nextValue)})`);
+			if (!moved) continue;
+			testedExtremes.push({ index: slider.index, original: slider.value, extreme: nextValue });
+			await sleepMs(120);
+			const after = await snapshotDemoDom(page);
+			checks.slidersTested++;
+			if (after) {
+				mergeBadTokens(checks.badTextTokens, detectBadRenderedTokens(after.visibleText));
+				const changed =
+					after.visibleText !== before.visibleText ||
+					after.canvasHash !== before.canvasHash ||
+					after.svgHash !== before.svgHash;
+				if (changed) checks.slidersResponsive++;
+			}
+		} catch {
+			/* ignore slider inspection failures — page/console listeners already capture runtime errors */
+		} finally {
+			await page.evaluate(`(${DEMO_SET_SLIDER_FN})(${slider.index}, ${JSON.stringify(slider.value)})`).catch(() => {});
+			await sleepMs(30);
+		}
+	}
+
+	// 1b) When 2 sliders were exercised, also probe their joint extreme corner
+	//     (e.g., max mu * max x, max lambda vs d) without confounding per-slider responsiveness.
+	if (testedExtremes.length >= 2) {
+		try {
+			for (const entry of testedExtremes) {
+				await page.evaluate(`(${DEMO_SET_SLIDER_FN})(${entry.index}, ${JSON.stringify(entry.extreme)})`);
+			}
+			await sleepMs(80);
+			const jointSnap = await snapshotDemoDom(page);
+			if (jointSnap) {
+				mergeBadTokens(checks.badTextTokens, detectBadRenderedTokens(jointSnap.visibleText));
+			}
+		} catch {
+			/* runtime errors are captured by page listeners */
+		} finally {
+			for (const entry of testedExtremes) {
+				await page.evaluate(`(${DEMO_SET_SLIDER_FN})(${entry.index}, ${JSON.stringify(entry.original)})`).catch(() => {});
+			}
+			await sleepMs(30);
+		}
+	}
+
+	// 2) Short pointer drag across the largest visible canvas (informational pixel delta; runtime errors fail ok).
+	if (initial.hasVisibleCanvas) {
+		try {
+			const target = (await page.evaluate(DEMO_CANVAS_TARGET_SCRIPT)) as CanvasDragTarget | null;
+			if (target) {
+				const beforeDrag = (await snapshotDemoDom(page)) ?? initial;
+				const mouse = (page as { mouse?: import("puppeteer-core").Mouse }).mouse;
+				if (mouse && typeof mouse.move === "function" && typeof mouse.down === "function" && typeof mouse.up === "function") {
+					const x0 = target.cx - target.dx / 2;
+					const y0 = target.cy - target.dy / 2;
+					await mouse.move(x0, y0);
+					await mouse.down();
+					await mouse.move(x0 + target.dx / 3, y0 + target.dy / 3);
+					await mouse.move(x0 + (2 * target.dx) / 3, y0 + (2 * target.dy) / 3);
+					await mouse.move(x0 + target.dx, y0 + target.dy);
+					await mouse.up();
+				} else {
+					await page.evaluate(`(${DEMO_SYNTHETIC_DRAG_FN})(${JSON.stringify(target)})`);
+				}
+				await sleepMs(80);
+				const afterDrag = await snapshotDemoDom(page);
+				checks.canvasDragTested = true;
+				if (afterDrag) {
+					checks.dragChangedCanvas = afterDrag.canvasHash !== beforeDrag.canvasHash;
+					mergeBadTokens(checks.badTextTokens, detectBadRenderedTokens(afterDrag.visibleText));
+				}
+			}
+		} catch {
+			/* pointer drag check is best-effort; runtime errors are still caught by page listeners */
+		}
+	}
+
+	// 3) Dark/light prefers-color-scheme check (always restore light in finally).
+	if (typeof page.emulateMediaFeatures === "function") {
+		const errorsBeforeDark = consoleErrors.length + pageErrors.length;
+		try {
+			await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "dark" }]);
+			await sleepMs(100);
+			const darkSnap = await snapshotDemoDom(page);
+			checks.darkModeTested = true;
+			checks.darkModeErrorCount = consoleErrors.length + pageErrors.length - errorsBeforeDark;
+			if (darkSnap) {
+				mergeBadTokens(checks.badTextTokens, detectBadRenderedTokens(darkSnap.visibleText));
+				if (darkSnap.canvasesSampled > 0) {
+					checks.darkModeBlankCanvas = darkSnap.blankCanvasCount === darkSnap.canvasesSampled;
+				}
+			}
+		} catch {
+			/* media feature emulation unavailable on this page */
+		} finally {
+			await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]).catch(() => {});
+		}
+	}
+
+	return checks;
+}
+
 // ─── Demo execution ──────────────────────────────────────────────────────────
 
 async function runDemo(html: string, opts: RunDemoOptions = {}): Promise<DemoRunResult> {
-	return withBrowserPage(page => runDemoOnPage(page, html, opts));
+	return withBrowserPage(page => runDemoOnPage(page, html, { inspect: true, ...opts }));
 }
 
 /** Production execution on an owned page; the packaged gate uses this same
@@ -494,6 +1172,7 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 	const failedRequests: string[] = [];
 	let probeResult: unknown;
 	let probed = false;
+	let checks: DemoVerificationChecks | undefined;
 
 	const onConsole = (msg: import("puppeteer-core").ConsoleMessage) => {
 		if (msg.type() === "error") consoleErrors.push(msg.text());
@@ -507,7 +1186,7 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		let cleanup: (() => Promise<void>) | undefined;
 		try {
 			cleanup = await loadIsolatedPage(page, html);
-			await new Promise((resolve) => setTimeout(resolve, settleMs));
+			await sleepMs(settleMs);
 			if (opts.probe) {
 				try {
 					probeResult = await page.evaluate(opts.probe);
@@ -515,6 +1194,10 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 					pageErrors.push(`probe failed: ${err instanceof Error ? err.message : String(err)}`);
 				}
 				probed = true;
+			}
+			if (opts.inspect && typeof page.evaluate === "function") {
+				const inspected = await inspectDemoPage(page, consoleErrors, pageErrors);
+				if (inspected) checks = inspected;
 			}
 		} catch (err) {
 			if (err instanceof IsolatedPageCleanupError) throw err;
@@ -528,12 +1211,20 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		page.off("requestfailed", onFailed);
 	}
 
+	const evaluated = checks ? evaluateDemoChecks(checks) : { failures: [], warnings: [] };
 	return {
 		consoleErrors,
 		pageErrors,
 		failedRequests,
+		...(evaluated.failures.length > 0 ? { failures: evaluated.failures } : {}),
+		...(evaluated.warnings.length > 0 ? { warnings: evaluated.warnings } : {}),
+		...(checks ? { checks } : {}),
 		...(probed ? { probeResult } : {}),
-		ok: consoleErrors.length === 0 && pageErrors.length === 0 && failedRequests.length === 0,
+		ok:
+			consoleErrors.length === 0 &&
+			pageErrors.length === 0 &&
+			failedRequests.length === 0 &&
+			evaluated.failures.length === 0,
 	};
 }
 
@@ -617,6 +1308,16 @@ function crc32(buf: Buffer): number {
 	return ~c >>> 0;
 }
 
+/** Proportional sans-serif fallback per OS so `@resvg/resvg-js` does not fall
+ *  back to the first font in fontdb (often wide monospace on Linux) when an SVG
+ *  uses generic `sans-serif` or omits `font-family`. Missing families degrade
+ *  gracefully inside resvg without throwing. */
+export function resvgDefaultSansFamily(platform: NodeJS.Platform = process.platform): string {
+	if (platform === "darwin") return "Helvetica Neue";
+	if (platform === "win32") return "Segoe UI";
+	return "Noto Sans";
+}
+
 async function renderSvg(svg: string, opts: RenderSvgOptions = {}): Promise<Buffer> {
 	// Static native rasterization only. Ordinary figures get the same two
 	// render-only repairs as their display; annotation inputs remain strict.
@@ -624,9 +1325,14 @@ async function renderSvg(svg: string, opts: RenderSvgOptions = {}): Promise<Buff
 	// handling, never executable browser markup or a system Chrome fallback.
 	const { width } = svgViewport(svg, opts);
 	const { Resvg } = await import("@resvg/resvg-js");
+	const sansFamily = resvgDefaultSansFamily();
 	const resvg = new Resvg(opts.nativeOnly ? svg : svgImageSource(svg), {
 		fitTo: { mode: "width", value: width },
-		font: { loadSystemFonts: true },
+		font: {
+			loadSystemFonts: true,
+			defaultFontFamily: sansFamily,
+			sansSerifFamily: sansFamily,
+		},
 		background: "#ffffff",
 	});
 	return providerSafePng(resvg.render().asPng());

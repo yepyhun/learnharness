@@ -19,6 +19,7 @@ import type { PdfFigureImage, PdfFigureSource } from "../tools/pdf-figure.ts";
 import { embedLearnerImage, LEARNER_IMAGE_HREF } from "../../core/learner-image-svg.ts";
 import { annotationPlacementProblem } from "./annotation-svg.ts";
 import { getHeadless, type HeadlessApi } from "./headless.ts";
+import { formatSvgLintErrors, hasSvgLintErrors, lintSvgGeometry, type SvgLintReport } from "./svg-geometry-lint.ts";
 
 /**
  * The visual-maker sub-agent (vision §2.5): authors ONE precise SVG from a
@@ -117,12 +118,12 @@ render_svg → LOOK critically → fix (edit_svg for one-spot fixes, write_svg o
 until correct and clean. Never finish without having looked at a render of your FINAL SVG.
 
 SVG requirements:
-- A complete <svg> with explicit width/height AND a matching viewBox.
-- White background (<rect> or style), dark strokes, sans-serif labels at generous sizes.
+- Complete <svg> with explicit width/height, matching viewBox, white background, dark strokes, and generous labels: font-family="Noto Sans, DejaVu Sans, Liberation Sans, Arial, sans-serif" (no bare sans-serif).
+- Arrowheads: never orient="auto-start-reverse" (renders sideways); use orient="auto" or <polygon> tips, ending wavy/curved arrows with a short straight L segment.
+- Label craft: keep ≥14 px clearance from lines/arrows/leaders (subscripts too; never cross text), placing paired axis/tick labels symmetrically on one side.
 - Write all learner-visible labels, readouts, and diagram text in the language requested by the brief (keeping standard scientific terms and formulas intact).
-- One idea, fewest elements — sparse and large beats busy and tiny.
-- Draw only what the brief specifies; never invent data, values, or shapes to fill space.
-- Plain, clean styling: at most one accent color. An explanatory diagram, not art.
+- One idea, fewest elements — sparse and large beats busy and tiny; draw only what the brief specifies, never invent data.
+- Plain styling: at most one accent color unless the brief specifies colors. Explanatory diagram, not art.
 
 Your FINAL message: 1-2 sentences of notes for the teacher (what the figure shows, any caveats) —
 NEVER the SVG source itself. If you genuinely cannot make a correct picture of the brief, say exactly
@@ -212,6 +213,12 @@ const cropLookMessage = (width: number, height: number) =>
 	`Here is your crop (${width}×${height} px) — check it holds the whole figure the brief names, with nothing cut off:`;
 const UNLOOKED_FINISH_MESSAGE =
 	"You finished without looking at a render of your final SVG. Above is its render. If it is correct and clean, reply with just your notes; otherwise call write_svg with fixes and render again.";
+const LINT_ERROR_FINISH_MESSAGE =
+	"Your SVG failed deterministic geometry checks with error(s) that must be repaired before finishing. Fix the SVG with write_svg or edit_svg and render_svg again.";
+
+function withLintSummary(baseText: string, report: SvgLintReport): string {
+	return report.summary ? `${baseText}\n\n${report.summary}` : baseText;
+}
 
 export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerOptions = {}): Promise<VisualResult> {
 	const headless = opts.headless ?? getHeadless();
@@ -300,7 +307,8 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 	// frontend decides only where the resulting preview is carried.
 	type Preview = Extract<ProcessImageResult, { ok: true }>;
 	type Crop = { image: Preview; width: number; height: number; discardedSvg: boolean };
-	type ToolOutcome = { kind: "text"; text: string } | { kind: "render"; image: Preview } | ({ kind: "crop" } & Crop);
+	type RenderOutcome = { image: Preview; lint: SvgLintReport };
+	type ToolOutcome = { kind: "text"; text: string } | ({ kind: "render" } & RenderOutcome) | ({ kind: "crop" } & Crop);
 	const textResult = (text: string): ToolOutcome => ({ kind: "text", text });
 	const cropText = (crop: Crop, inline: boolean) =>
 		`Cropped: ${crop.width}×${crop.height} px — ${inline ? "it" : "the crop follows in the next message. It"} is now the picture you annotate: place it with <image href="${LEARNER_IMAGE_HREF}" … width="${crop.width}" height="${crop.height}"/>.`
@@ -342,9 +350,10 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				opts.abortSignal?.throwIfAborted();
 				assertCurrent?.();
 				if (!image.ok) throw new Error(image.message);
+				const lint = lintSvgGeometry(currentSvg);
 				renderedSvg = currentSvg;
 				opts.onActivity?.("render_svg: inspecting render");
-				return { kind: "render", image };
+				return { kind: "render", image, lint };
 			} catch (err) {
 				assertCurrent?.();
 				const msg = err instanceof Error ? err.message : String(err);
@@ -398,7 +407,9 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					opts.abortSignal?.throwIfAborted();
 					assertCurrent?.();
 					if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") || outcome.text.startsWith("RENDER ERROR") };
-					const text = outcome.kind === "render" ? LOOK_MESSAGE : [cropText(outcome, true), cropLookMessage(outcome.width, outcome.height)].join("\n");
+					const text = outcome.kind === "render"
+						? withLintSummary(LOOK_MESSAGE, outcome.lint)
+						: [cropText(outcome, true), cropLookMessage(outcome.width, outcome.height)].join("\n");
 					return { content: previewBlocks(text, outcome.image), details: null };
 				},
 			}));
@@ -457,32 +468,41 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				}
 				if (errorMessage !== undefined) throw new Error(errorMessage);
 				const maxNudges = maxIterations === undefined ? 3 : Math.max(0, maxIterations - 1);
-				for (let nudge = 0; currentSvg && renderedSvg !== currentSvg && nudge < maxNudges &&
+				for (let nudge = 0; currentSvg && (renderedSvg !== currentSvg || hasSvgLintErrors(lintSvgGeometry(currentSvg))) && nudge < maxNudges &&
 					(maxIterations === undefined || turns < maxIterations); nudge++) {
 					if (!commitLiveAcpSession(acpSessionKey, agent.state.messages)) throw new Error("Antigravity visual maker's native continuation is not synchronized");
-					let png: Buffer;
-					try {
-						png = await render(currentSvg);
-					} catch (err) {
+					if (renderedSvg !== currentSvg) {
+						let png: Buffer;
+						try {
+							png = await render(currentSvg);
+						} catch (err) {
+							assertNativeCurrent();
+							const msg = err instanceof Error ? err.message : String(err);
+							return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
+						}
 						assertNativeCurrent();
-						const msg = err instanceof Error ? err.message : String(err);
-						return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
+						const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
+						assertNativeCurrent();
+						if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
+						const lint = lintSvgGeometry(currentSvg);
+						renderedSvg = currentSvg;
+						opts.onActivity?.("render_svg: inspecting final render");
+						assertNativeCurrent();
+						await agent.prompt({
+							role: "user",
+							content: previewBlocks(withLintSummary(UNLOOKED_FINISH_MESSAGE, lint), image),
+							timestamp: Date.now(),
+						});
+					} else {
+						const lint = lintSvgGeometry(currentSvg);
+						opts.onActivity?.("render_svg: geometry check rejected final SVG");
+						assertNativeCurrent();
+						await agent.prompt({
+							role: "user",
+							content: [{ type: "text", text: withLintSummary(LINT_ERROR_FINISH_MESSAGE, lint) }],
+							timestamp: Date.now(),
+						});
 					}
-					assertNativeCurrent();
-					const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
-					assertNativeCurrent();
-					if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
-					renderedSvg = currentSvg;
-					opts.onActivity?.("render_svg: inspecting final render");
-					assertNativeCurrent();
-					await agent.prompt({
-						role: "user",
-						content: [
-							{ type: "text", text: [UNLOOKED_FINISH_MESSAGE, ...image.hints].join("\n") },
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-						],
-						timestamp: Date.now(),
-					});
 					assertNativeCurrent();
 					if (aborted) {
 						const err = new Error("aborted");
@@ -503,6 +523,12 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				if (currentSvg && renderedSvg !== currentSvg) {
 					return { svg: "", notes: `FAILED: iteration limit (${maxIterations ?? 4}) reached without a verified SVG.` };
 				}
+				if (currentSvg) {
+					const finalLint = lintSvgGeometry(currentSvg);
+					if (hasSvgLintErrors(finalLint)) {
+						return { svg: "", notes: `FAILED: SVG failed geometry checks — ${formatSvgLintErrors(finalLint)}` };
+					}
+				}
 				return finish(currentSvg, finalText, learnerImage);
 			} finally {
 				opts.abortSignal?.removeEventListener("abort", onAbort);
@@ -510,6 +536,9 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				assertNativeCurrent();
 			}
 		}
+
+		let lintErrorNudges = 0;
+		const maxLintErrorNudges = 2;
 
 		for (let iteration = 0; maxIterations === undefined || iteration < maxIterations; iteration++) {
 			// One model call per iteration (streamSimple, no agent loop — this
@@ -554,36 +583,56 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					assertCurrent?.();
 					opts.abortSignal?.throwIfAborted();
 					if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
+					const lint = lintSvgGeometry(currentSvg);
 					opts.onActivity?.("render_svg: inspecting final render");
 					renderedSvg = currentSvg;
 					messages = [
 						...messages,
 						{
 							role: "user",
-							content: [
-								{ type: "text", text: [UNLOOKED_FINISH_MESSAGE, ...image.hints].join("\n") },
-								{ type: "image", data: image.data, mimeType: image.mimeType },
-							],
+							content: previewBlocks(withLintSummary(UNLOOKED_FINISH_MESSAGE, lint), image),
 							timestamp: Date.now(),
 						},
 					];
 					continue;
 				}
+				if (currentSvg) {
+					const lint = lintSvgGeometry(currentSvg);
+					if (hasSvgLintErrors(lint)) {
+						if (lintErrorNudges < maxLintErrorNudges && (maxIterations === undefined || iteration + 1 < maxIterations)) {
+							lintErrorNudges++;
+							opts.onActivity?.("render_svg: geometry check rejected final SVG");
+							messages = [
+								...messages,
+								{
+									role: "user",
+									content: withLintSummary(LINT_ERROR_FINISH_MESSAGE, lint),
+									timestamp: Date.now(),
+								},
+							];
+							continue;
+						}
+						return { svg: "", notes: `FAILED: SVG failed geometry checks — ${formatSvgLintErrors(lint)}` };
+					}
+				}
 				return finish(currentSvg, finalText, learnerImage);
 			}
 
 			const toolResults: ToolResultMessage[] = [];
-			let renderImage: Preview | null = null; // appended AFTER the tool results
+			let renderOutcome: RenderOutcome | null = null; // appended AFTER the tool results
 			let cropImage: (Crop & { resultIndex: number }) | null = null;
 			for (const call of toolCalls) {
 				const outcome = await executeTool(call.name, (call.arguments ?? {}) as Record<string, unknown>);
 				assertCurrent?.();
 				if (outcome.kind === "text") toolResults.push(toolText(call.id, call.name, outcome.text));
 				else if (outcome.kind === "render") {
-					renderImage = outcome.image;
-					toolResults.push(toolText(call.id, call.name, "Rendered — the PNG follows in the next message. Look at it."));
+					renderOutcome = outcome;
+					const note = outcome.lint.summary
+						? `Rendered — the PNG and geometry check (${outcome.lint.issues.length} issue${outcome.lint.issues.length === 1 ? "" : "s"}) follow in the next message. Look at them.`
+						: "Rendered — the PNG follows in the next message. Look at it.";
+					toolResults.push(toolText(call.id, call.name, note));
 				} else {
-					renderImage = null; // a render from earlier in this batch shows a discarded SVG
+					renderOutcome = null; // a render from earlier in this batch shows a discarded SVG
 					if (cropImage) {
 						const { width, height, resultIndex, discardedSvg } = cropImage;
 						const prior = toolResults[resultIndex]!;
@@ -611,12 +660,12 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					},
 				];
 			}
-			if (renderImage) {
+			if (renderOutcome) {
 				messages = [
 					...messages,
 					{
 						role: "user",
-						content: previewBlocks(LOOK_MESSAGE, renderImage),
+						content: previewBlocks(withLintSummary(LOOK_MESSAGE, renderOutcome.lint), renderOutcome.image),
 						timestamp: Date.now(),
 					},
 				];
@@ -632,8 +681,12 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 		capture?.finish(savedWorkAvailable(assertCurrent) ? captureError : savedWorkRevoked());
 	}
 
-	// Iteration limit: deliver the last written SVG only if it was looked at.
+	// Iteration limit: deliver the last written SVG only if it was looked at and error-free.
 	if (currentSvg && renderedSvg === currentSvg) {
+		const finalLint = lintSvgGeometry(currentSvg);
+		if (hasSvgLintErrors(finalLint)) {
+			return { svg: "", notes: `FAILED: SVG failed geometry checks — ${formatSvgLintErrors(finalLint)}` };
+		}
 		return finish(currentSvg, finalText || "Iteration limit reached — delivering the last verified SVG.", learnerImage);
 	}
 	return { svg: "", notes: `FAILED: iteration limit (${maxIterations}) reached without a verified SVG.` };

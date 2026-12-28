@@ -288,7 +288,7 @@ for (const role of ["pdfReader", "visualMaker"] as const) {
 		test(`${role} actual entrypoint honors ${selection} and records its rendered-image session`, async (t) => {
 			const dir = setup(t, selection);
 			const faux = createFauxCore({});
-			const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>';
+			const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>';
 			faux.setResponses([
 				fauxAssistantMessage(role === "pdfReader"
 					? [fauxToolCall("pdf_render", { pages: "1" }, { id: "render" })]
