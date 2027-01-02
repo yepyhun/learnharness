@@ -37,7 +37,7 @@ function validateResult(result) {
   for (const fact of result.facts) {
     object(fact, ['name', 'statement', 'cards'], 'Fact');
     nonblank(fact.name, 'Fact name'); nonblank(fact.statement, 'Fact statement');
-    const statement = normalizeCardKey(fact.statement);
+    const statement = fact.statement.trim();
     if (statements.has(statement)) fail('Duplicate fact statement; return each distinct fact only once.');
     statements.add(statement);
     if (!Array.isArray(fact.cards) || !fact.cards.length) fail('Each fact needs at least one card.');
