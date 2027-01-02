@@ -113,123 +113,69 @@ test("schema errors and asynchronous semantic correction reuse the native contex
 });
 
 {
-	const card = (question: string, answer: string) => ({ question, answer });
-	type Card = ReturnType<typeof card>;
-	const graph = (...cards: Card[]) => ({ propositions: [{ propositionId: "p1", cards }] });
-	const fact = (name: string, statement: string, ...cards: Card[]) => ({ name, statement, cards });
-	const file = (...facts: ReturnType<typeof fact>[]) => ({ facts });
-	type Result = ReturnType<typeof graph> | ReturnType<typeof file>;
-	const cardsIn = (result: Result) => ("propositions" in result ? result.propositions : result.facts).flatMap(row => row.cards);
-	const cardBytes = (cards: Card[]) => cards.map(({ question, answer }) => [Buffer.from(question, "utf8"), Buffer.from(answer, "utf8")]);
 	const atp = "ATP can transfer chemical energy.";
 	const hydrolysis = "ATP hydrolysis yields ADP and inorganic phosphate.";
-	const symbols = "Co denotes cobalt; CO denotes carbon monoxide.";
-	const mirror = card(" What is ATP? ", "What  is\nATP?");
-	const duplicateA = card("What  is\tATP?", "Adenosine triphosphate.");
-	const duplicateB = card("What is\nATP?", "Adenosine triphosphate.");
-	const correction = card("What is left after ATP loses its terminal phosphate?", "ADP.");
-	const repairGraph = graph(correction);
-	const repairFile = file(fact("Hydrolysis", hydrolysis, correction));
-	const seedGraph = graph(card("What  is ATP?", "Adenosine triphosphate."));
-	const mirrorError = /answer.*repeat.*question/i;
-	const duplicateError = /duplicate question/i;
-	const valid = [
-		card("What does Co denote?", "Cobalt."),
-		card("What does CO denote?", "Carbon monoxide."),
-		card(" Is Co an element symbol? ", " Yes "),
-		card("What distinguishes Co from CO?", symbols),
+	const corrected = { question: " Does ATP hydrolysis yield ADP? ", answer: " Yes " };
+	type Card = typeof corrected;
+	const graph = (card: Card) => ({ propositions: [{ propositionId: "p1", cards: [card] }] });
+	const fact = (name: string, statement: string, card: Card) => ({ name, statement, cards: [card] });
+	const cases = [
+		{
+			name: "graph mirror", preflight: "preflight", source: { propositionIds: ["p1"] },
+			invalid: graph({ question: " What is ATP? ", answer: "What  is\nATP?" }),
+			repaired: graph(corrected), error: /answer must not repeat the question/i,
+		},
+		{
+			name: "file duplicate across facts", preflight: "preflight-file",
+			source: { name: "Synthetic.md", markdown: `${atp}\n\n${hydrolysis}` },
+			invalid: { facts: [
+				fact("ATP", atp, { question: " What  is\tATP? ", answer: "Adenosine triphosphate." }),
+				fact("Hydrolysis", hydrolysis, { question: "What is\nATP?", answer: "An energy carrier." }),
+			] },
+			repaired: { facts: [fact("Hydrolysis", hydrolysis, corrected)] }, error: /duplicate question/i,
+		},
 	];
-	const cases: { name: string; kind: "graph" | "file"; candidate: Result; seed?: Result; repair?: { result: Result; error: RegExp } }[] = [
-		{ name: "graph mirror", kind: "graph", candidate: graph(mirror), repair: { result: repairGraph, error: mirrorError } },
-		{ name: "file mirror", kind: "file", candidate: file(fact("ATP", atp, mirror)), repair: { result: repairFile, error: mirrorError } },
-		{ name: "graph duplicate in target", kind: "graph", candidate: graph(duplicateA, duplicateB), repair: { result: repairGraph, error: duplicateError } },
-		{ name: "graph duplicate of active cue", kind: "graph", seed: seedGraph, candidate: graph(card("What\tis ATP?", "Adenosine triphosphate.")), repair: { result: repairGraph, error: duplicateError } },
-		{ name: "file duplicate across facts", kind: "file", candidate: file(fact("ATP", atp, duplicateA), fact("Hydrolysis", hydrolysis, duplicateB)), repair: { result: repairFile, error: duplicateError } },
-		{ name: "graph valid text", kind: "graph", candidate: graph(...valid) },
-		{ name: "file valid text", kind: "file", candidate: file(fact("Symbols", symbols, ...valid)) },
-	];
-	for (const { name, kind, candidate, seed, repair } of cases) test(`Flashcards generation: ${name}`, { timeout: 5_000 }, async t => {
+	for (const { name, preflight, source, invalid, repaired, error } of cases) test(`Flashcards generation: ${name}`, { timeout: 5_000 }, async t => {
 		const cleanup: (() => void)[] = [];
 		t.after(() => { for (const dispose of cleanup.reverse()) dispose(); });
-		const script = [...(seed ? [seed] : []), candidate, ...(repair ? [repair.result] : [])];
+		const submissions = [submit(invalid, "invalid"), submit(repaired, "repair")];
 		const f = fixture(t, (_context, i) => {
-			const scripted = script[i];
-			return scripted ? message([submit(scripted, `submit_${i}`)]) : message([{ type: "text", text: "Fixture exhausted" }]);
+			const submission = submissions[i];
+			return message(submission ? [submission] : []);
 		});
-		const handlers = new Map<string, (input: Record<string, unknown>) => unknown>();
-		const source = { name: "Synthetic.md", markdown: `${atp}\n\n${hydrolysis}\n\n${symbols}` };
-		const graphSource = {
-			propositions: [{ id: "p1", name: repair ? "ATP" : "Symbols", statement: repair ? `${atp} ${hydrolysis}` : symbols, provenance: [{ chatId: "synthetic" }] }],
-			chains: [], sessions: { synthetic: "Synthetic lesson" }, fileSources: {},
-		};
 		const dataDirectory = join(f.directory, "flashcards");
+		const handlers = new Map<string, (input: Record<string, unknown>) => unknown>();
 		activateFlashcards({
 			dataDirectory, signal: f.activation.signal, workers: f.service,
-			learning: { graph: () => structuredClone(graphSource) }, inference: { catalog: async () => ({
+			learning: { graph: () => ({
+				propositions: [{ id: "p1", name: "ATP", statement: `${atp} ${hydrolysis}`, provenance: [{ chatId: "synthetic" }] }],
+				chains: [], sessions: { synthetic: "Synthetic lesson" }, fileSources: {},
+			}) }, inference: { catalog: async () => ({
 				slots: { cheap: { model: pin, thinkingLevel: pin.thinkingLevel } },
 				models: [{ provider: pin.provider, id: pin.id, name: "Fixture", supportedLevels: [pin.thinkingLevel] }],
 			}) },
 			events: { emit() {} }, handle: (name: string, handler: (input: Record<string, unknown>) => unknown) => handlers.set(name, handler),
 			cleanup: (dispose: () => void) => cleanup.push(dispose),
 		});
-		function call(name: string, input: Record<string, unknown> = {}) {
+		function invoke(name: string, input: Record<string, unknown> = {}) {
 			const handler = handlers.get(name); assert.ok(handler, name); return handler(input);
 		}
-		const view = () => call("get-state") as { batch: { status: string; chunks: { taskId: string | null }[] }; propositions: { cues: Card[] }[] };
-		const savedCards = () => view().propositions.flatMap(p => p.cues.map(({ question, answer }) => ({ question, answer })));
-		async function generate(requestId: string) {
-			const plan = await (kind === "graph" ? call("preflight", { propositionIds: ["p1"] }) : call("preflight-file", source)) as { id: string };
-			await call("start-generation", { preflightId: plan.id, requestId }); await tick();
-			const { chunks } = view().batch; assert.equal(chunks.length, 1);
-			const taskId = chunks[0]?.taskId; assert.ok(taskId, "Flashcards dispatched a worker");
-			const outcome = await f.service.wait(taskId); await tick();
-			return { taskId, outcome };
-		}
-		const seedCards = seed ? cardsIn(seed) : [];
-		if (seed) {
-			const { taskId, outcome } = await generate("seed");
-			assert.deepEqual(outcome, { id: taskId, status: "succeeded", result: seed });
-			assert.deepEqual(savedCards(), seedCards);
-		}
-		const offset = f.calls.length;
-		const { taskId, outcome } = await generate("candidate");
-		const durable = f.store.get(taskId);
-		const calls = f.calls.slice(offset);
-		const saved = savedCards();
-		const first = durable?.messages.find(m => m.role === "toolResult" && m.toolCallId === `submit_${offset}`);
-		if (repair && calls.length !== 2) t.diagnostic(JSON.stringify({ taskId, worker: durable?.definitionId, status: durable?.status,
-			turns: durable?.turns, first, durableResult: durable?.result, candidate, batch: view().batch.status, saved }));
-		assert.ok(durable, "worker has a durable record");
-		assert.equal(durable.definitionId, kind === "graph" ? "generate-cues-v1" : "generate-file-facts-v1");
-		if (seed) assert.deepEqual((durable.input as { cards: unknown }).cards, [{ propositionId: "p1", active: seedCards }]);
-		assert.equal(durable.status, "succeeded");
-		assert.equal(view().batch.status, "completed");
-		if (repair && calls.length === 1) {
-			assert.deepEqual(outcome, { id: taskId, status: "succeeded", result: candidate });
-			assert.deepEqual(durable.result, candidate, "invalid submission was the durable result");
-			assert.ok(first?.role === "toolResult" && !first.isError, "invalid submission received success");
-			assert.deepEqual(saved, [...seedCards, ...cardsIn(candidate)], "invalid cards were applied");
-		}
-		assert.equal(calls.length, repair ? 2 : 1, "invalid submissions must not be durably accepted on the first attempt");
-		let repairFeedback: string | undefined;
-		if (repair) {
-			assert.ok(first?.role === "toolResult" && first.isError, "first submission was durably rejected");
-			const feedback = calls[1]?.messages.find(m => m.role === "toolResult" && m.toolCallId === `submit_${offset}`);
-			assert.ok(feedback?.role === "toolResult" && feedback.toolName === "submit_result" && feedback.isError,
-				"second model request sees the first submission's rejection");
-			repairFeedback = feedback.content.map(c => c.type === "text" ? c.text : "").join("\n");
-			assert.match(repairFeedback, repair.error);
-		}
-		const expected = repair?.result ?? candidate;
-		assert.deepEqual(outcome, { id: taskId, status: "succeeded", result: expected });
-		assert.deepEqual(durable.result, expected);
-		const expectedCards = cardBytes([...seedCards, ...cardsIn(expected)]);
-		assert.deepEqual(cardBytes(saved), expectedCards);
+		const plan = await invoke(preflight, source) as { id: string };
+		await invoke("start-generation", { preflightId: plan.id, requestId: "generation" }); await tick();
+		const { batch } = invoke("get-state") as { batch: { chunks: { taskId: string | null }[] } };
+		const taskId = batch.chunks[0]?.taskId; assert.ok(taskId, "Flashcards dispatched a worker");
+		const outcome = await f.service.wait(taskId); await tick();
+		assert.equal(f.calls.length, 2);
+		const feedback = f.calls[1]?.messages.find(m => m.role === "toolResult" && m.toolCallId === "invalid");
+		assert.ok(feedback?.role === "toolResult" && feedback.toolName === "submit_result" && feedback.isError);
+		assert.match(feedback.content.map(c => c.type === "text" ? c.text : "").join("\n"), error);
+		assert.deepEqual(outcome, { id: taskId, status: "succeeded", result: repaired });
+
 		const disk = JSON.parse(readFileSync(join(dataDirectory, "flashcards.json"), "utf8")) as {
 			propositions: Record<string, { cues: Card[] }>;
 		};
-		assert.deepEqual(cardBytes(Object.values(disk.propositions).flatMap(p => p.cues)), expectedCards);
-		if (repairFeedback) t.diagnostic(`Second model request saw ${repairFeedback} Only the valid cards were persisted.`);
+		const saved = Object.values(disk.propositions).flatMap(p => p.cues.map(({ question, answer }) => ({ question, answer })));
+		assert.deepEqual(saved, [corrected]);
 	});
 }
 

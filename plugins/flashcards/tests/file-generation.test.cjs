@@ -106,6 +106,9 @@ test('file card equivalence does not change fact statement equivalence', () => {
   validateResult({ facts });
   assert.equal(JSON.stringify(facts), before);
   assert.throws(() => validateResult({ facts: [{ ...facts[0], cards: [
+    { question: ' When does water freeze? ', answer: 'When\tdoes water\nfreeze?' },
+  ] }] }), /answer must not repeat the question/i);
+  assert.throws(() => validateResult({ facts: [{ ...facts[0], cards: [
     { question: 'What is\nATP?', answer: 'An energy carrier.' },
     { question: 'What  is\tATP?', answer: 'Adenosine triphosphate.' },
   ] }] }), /Duplicate question/);

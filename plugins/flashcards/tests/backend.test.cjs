@@ -733,13 +733,17 @@ test('graph and file workers use native output handling for large, small and unk
 test('graph duplicate checks stay per target and distinguish case in mirror checks', async t => {
   const h = harness(t, graph('p1', 'p2'));
   const rows = [
-    { propositionId: 'p1', cards: [{ question: '$p$', answer: '$P$' }] },
-    { propositionId: 'p2', cards: [{ question: ' $p$ ', answer: 'Momentum.' }] },
+    { propositionId: 'p1', cards: [
+      { question: 'What is $p$?', answer: 'Momentum.' },
+      { question: 'What is $P$?', answer: 'Power.' },
+      { question: '$p$', answer: '$P$' },
+    ] },
+    { propositionId: 'p2', cards: [{ question: ' What  is $p$? ', answer: 'Momentum.' }] },
   ];
   const [task] = await h.start(['p1', 'p2']);
   assert.deepEqual(task.input.targets, ['p1', 'p2']);
   assert.throws(() => h.workers.stage(task.id, result({
-    ...rows[0], cards: [...rows[0].cards, { question: ' $p$ ', answer: 'Momentum.' }],
+    ...rows[0], cards: [...rows[0].cards, { question: 'What\tis  $p$?', answer: 'Mass times velocity.' }],
   }, rows[1])), /Duplicate question/);
   await h.complete(task, result(...rows));
   assert.equal(h.state().batch.status, 'completed');
@@ -793,7 +797,7 @@ test('regeneration supplies active context only and preserves manual edits, memb
   const h = harness(t);
   await h.generate(cards('p1', 'Original', 'Do not recreate'));
   let p = h.state().propositions[0];
-  await h.call('save-cue', { propositionId: p.id, cueId: p.cues[0].id, version: p.version, question: 'Manually edited', answer: 'Manual answer' });
+  await h.call('save-cue', { propositionId: p.id, cueId: p.cues[0].id, version: p.version, question: 'Manually  edited', answer: 'Manual answer' });
   p = h.state().propositions[0];
   await h.call('delete-cue', { propositionId: p.id, cueId: p.cues[1].id, version: p.version });
   await h.call('create-deck', { name: 'Custom' });
@@ -802,10 +806,10 @@ test('regeneration supplies active context only and preserves manual edits, memb
   await h.grade({ propositionIds: ['p1'] });
   const before = h.state().propositions[0];
   const [task] = await h.start(['p1']);
-  assert.deepEqual(task.input.cards[0].active, [{ question: 'Manually edited', answer: 'Manual answer' }]);
+  assert.deepEqual(task.input.cards[0].active, [{ question: 'Manually  edited', answer: 'Manual answer' }]);
   assert.equal(Object.hasOwn(task.input.cards[0], 'deleted'), false);
   assert.equal(JSON.stringify(task.input).includes('Do not recreate'), false);
-  assert.throws(() => h.workers.stage(task.id, result(cards('p1', 'Manually edited'))), /Duplicate question/);
+  assert.throws(() => h.workers.stage(task.id, result(cards('p1', 'Manually\tedited'))), /Duplicate question/);
   await h.complete(task, result(cards('p1', 'Do not recreate', 'Distinct new cue')));
   const after = h.state().propositions[0];
   assert.deepEqual(after.schedule, before.schedule);
