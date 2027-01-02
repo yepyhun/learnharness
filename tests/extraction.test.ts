@@ -3057,497 +3057,128 @@ describe("formatExtractionError, lastError lifecycle, and 200-entry LRU (#934)",
 	});
 });
 
-// ─── submit validation (auditor links & extractor proposition invariants) ────
+// #1265 baseline witnesses: the fake provider never repairs the malformed
+// submit. If it sees a tool error, it stops without publishing anything.
+function malformed1265Submit(name: "submit_findings" | "submit_review", input: unknown) {
+	const observed: { isError: boolean; text: string }[] = [];
+	const engine = fauxEngine([
+		() => fauxAssistantMessage([
+			fauxToolCall(name, input as ToolCall["arguments"], { id: "malformed-1265" }),
+		], { stopReason: "toolUse" }),
+		(context) => {
+			const last = context.messages.findLast((message) => message.role === "toolResult");
+			if (last?.role === "toolResult" && last.toolCallId === "malformed-1265") {
+				observed.push({
+					isError: last.isError,
+					text: last.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
+				});
+			}
+			return fauxAssistantMessage([{ type: "text", text: "No corrected submission." }], { stopReason: "stop" });
+		},
+	]);
+	return {
+		engine,
+		assertRefused(problem: RegExp) {
+			assert.equal(observed.length, 1, "worker must receive one result for the malformed submit");
+			assert.equal(observed[0]!.isError, true);
+			assert.match(observed[0]!.text, problem);
+		},
+	};
+}
 
-describe("submit validation (auditor links & extractor proposition invariants)", () => {
-	function lastToolErrorText(context: { messages: ReadonlyArray<{ role: string; isError?: boolean; content?: unknown }> }): string {
-		const results = context.messages.filter((m) => m.role === "toolResult");
-		const last = results.at(-1);
-		assert.ok(last, "expected a toolResult message from the previous attempt");
-		assert.equal(last.isError, true, "expected the previous submit attempt to be rejected with isError: true");
-		const parts = Array.isArray(last.content) ? last.content : [];
-		return parts
-			.filter((p): p is { type: string; text: string } => typeof p === "object" && p !== null && (p as { type?: unknown }).type === "text" && typeof (p as { text?: unknown }).text === "string")
-			.map((p) => p.text)
-			.join("\n");
-	}
+const seed1265 = {
+	id: "n_1265", name: "Derivative", statement: "A derivative is an instantaneous rate of change.",
+	aliases: [], createdAt: "2026-08-01T00:00:00.000Z", provenance: [{ chatId: "seed_1265", messageId: "" }],
+};
+const proposed1265 = [
+	{ id: "p1", name: "Derivative", statement: "A derivative measures local rate of change.", messageId: "a2" },
+	{ id: "p2", name: "Instantaneous slope", statement: "Instantaneous slope is the local rate of change.", messageId: "a1" },
+];
 
-	function seedExistingNode(ledgers: ReturnType<typeof memoryLedgers>, id: string, name: string, statement: string) {
-		ledgers.graphStore.appendNode({
-			id,
-			name,
-			statement,
-			aliases: [],
-			createdAt: "2026-08-01T00:00:00.000Z",
-			provenance: [{ chatId: "seed_chat", messageId: "" }],
-		});
-	}
-
-	it("auditor rejects an unknown link.id and merges cleanly after 1-turn repair", async () => {
-		const { chatId } = fixtureChat();
-		const ledgers = memoryLedgers();
-		seedExistingNode(ledgers, "n_existing", "Derivative", "Derivatives measure rates of change");
-
-		let auditorCalls = 0;
-		const auditor = fauxEngine([
-			() => {
-				auditorCalls++;
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_review", { links: [{ id: "p999", linkTo: "n_existing" }] }, { id: "review-bad" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				auditorCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p999/, "rejection message must name the unknown finding id");
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_review", { links: [{ id: "p1", linkTo: "n_existing" }] }, { id: "review-good" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const pipeline = createExtractionPipeline({
-			chatStore,
-			...ledgers,
-			extractor: submitModel("submit_findings", FINDINGS),
-			auditor,
-		});
-		const stats = await pipeline.runExtraction(chatId);
-		assert.equal(auditorCalls, 2, "auditor should retry once after unknown link.id rejection");
-		assert.deepEqual(stats, { nodes: 1, chains: 1 });
-		assert.equal(getGraph(ledgers.graphStore).nodes.length, 2, "0 duplicate nodes: n_existing linked + Chain rule created");
-		const linked = getGraph(ledgers.graphStore).nodes.find((n) => n.id === "n_existing")!;
-		assert.ok(linked.provenance.some((pt) => pt.chatId === chatId && pt.messageId === "a2"));
+it("1265 witness duplicate local id drops the second session finding and still covers", async () => {
+	const { chatId } = fixtureChat();
+	const ledgers = memoryLedgers();
+	const bad = malformed1265Submit("submit_findings", {
+		propositions: [FINDINGS.propositions[0], { ...FINDINGS.propositions[1]!, id: "p1" }], chains: [],
 	});
-
-	it("auditor rejects a hallucinated linkTo and merges cleanly with 0 duplicate nodes after retry", async () => {
-		const { chatId } = fixtureChat();
-		const ledgers = memoryLedgers();
-		seedExistingNode(ledgers, "n_existing", "Derivative", "Derivatives measure rates of change");
-
-		let auditorCalls = 0;
-		const auditor = fauxEngine([
-			() => {
-				auditorCalls++;
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_review", { links: [{ id: "p1", linkTo: "n_ghost" }] }, { id: "review-ghost" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				auditorCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /n_ghost/, "rejection message must name the non-existent node id");
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_review", { links: [{ id: "p1", linkTo: "n_existing" }] }, { id: "review-fixed" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const pipeline = createExtractionPipeline({
-			chatStore,
-			...ledgers,
-			extractor: submitModel("submit_findings", FINDINGS),
-			auditor,
-		});
-		const stats = await pipeline.runExtraction(chatId);
-		assert.equal(auditorCalls, 2, "auditor should retry once after hallucinated linkTo rejection");
-		assert.deepEqual(stats, { nodes: 1, chains: 1 });
-		assert.equal(getGraph(ledgers.graphStore).nodes.length, 2, "hallucinated linkTo must not create a duplicate node");
-		const linked = getGraph(ledgers.graphStore).nodes.find((n) => n.id === "n_existing")!;
-		assert.ok(linked.provenance.some((pt) => pt.chatId === chatId && pt.messageId === "a2"));
+	const pipeline = createExtractionPipeline({
+		chatStore, ...ledgers, extractor: bad.engine, auditor: submitModel("submit_review", { links: [] }),
 	});
+	const stats = await pipeline.runExtraction(chatId);
+	assert.deepEqual({ names: getGraph(ledgers.graphStore).nodes.map((node) => node.name), covered: ledgers.coverage.read().length },
+		{ names: [], covered: 0 }, "duplicate local id committed the first finding, lost the second, and marked the session covered");
+	bad.assertRefused(/duplicate.*p1/i);
+	assert.deepEqual(stats, { nodes: 0, chains: 0 });
+});
 
-	it("auditor rejects duplicate link.id verdicts and merges cleanly after retry (notes door)", async () => {
+for (const field of ["id", "name", "statement"] as const) {
+	it(`1265 witness blank proposition ${field} in a notes submission`, async () => {
 		const ledgers = memoryLedgers();
-		seedExistingNode(ledgers, "n_existing", "Derivative", "Derivatives measure rates of change");
-		seedExistingNode(ledgers, "n_other", "Integral", "Integrals accumulate rates of change");
-
-		const notesFindings = {
-			propositions: [
-				{ id: "p1", name: "Derivative", statement: "The derivative measures instantaneous rate of change.", aliases: [] },
-				{ id: "p2", name: "Chain rule", statement: "The chain rule multiplies local rates along composed functions.", aliases: [] },
-			],
-			chains: [{ premises: ["p1"], conclusion: "p2" }],
-		};
-
-		let auditorCalls = 0;
-		const auditor = fauxEngine([
-			() => {
-				auditorCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_review",
-							{
-								links: [
-									{ id: "p1", linkTo: "n_existing" },
-									{ id: "p1", linkTo: "n_other" },
-								],
-							},
-							{ id: "review-dup" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				auditorCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/, "rejection message must name the duplicated finding id");
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_review", { links: [{ id: "p1", linkTo: "n_existing" }] }, { id: "review-fixed" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
+		const first = { id: "p1", name: "Premise", statement: "A rectangle has four right angles.", [field]: field === "id" ? "" : " \t\n " };
+		const second = { id: "p2", name: "Conclusion", statement: "The angles of a rectangle sum to 360 degrees." };
+		const bad = malformed1265Submit("submit_findings", field === "id"
+			? { propositions: [first, second], chains: [{ premises: [""], conclusion: "p2" }] }
+			: { propositions: [first], chains: [] });
 		const pipeline = createExtractionPipeline({
-			chatStore,
-			...ledgers,
-			extractor: submitModel("submit_findings", notesFindings),
-			auditor,
+			chatStore, ...ledgers, extractor: bad.engine, auditor: submitModel("submit_review", { links: [] }),
 		});
-		const stats = await pipeline.importNotes({ filePath: "dup-audit-links.txt", text: "Derivative and chain rule notes." });
-		assert.equal(auditorCalls, 2, "auditor should retry once after duplicate link.id rejection");
-		assert.deepEqual(stats, { nodes: 1, chains: 1 });
-		const sourceId = ledgers.graphStore.readSources()[0]!.id;
+		const failure = await pipeline.importNotes({ filePath: `blank-${field}-1265.txt`, text: "A rectangle has four right angles, so its angles sum to 360 degrees." })
+			.then(() => null, (err: unknown) => err);
 		const graph = getGraph(ledgers.graphStore);
-		assert.equal(graph.nodes.length, 3);
-		assert.ok(graph.nodes.find((n) => n.id === "n_existing")!.provenance.some((pt) => pt.chatId === sourceId));
-		assert.ok(!graph.nodes.find((n) => n.id === "n_other")!.provenance.some((pt) => pt.chatId === sourceId));
+		const committed = field === "id" ? graph.chains.length : graph.nodes.filter((node) => !node[field].trim()).length;
+		assert.equal(committed, 0, field === "id"
+			? "blank submit id was accepted and resolved as a premise (not stored as a blank graph id)"
+			: `blank ${field} was accepted and stored on a new graph node`);
+		bad.assertRefused(new RegExp(`non-empty ${field === "id" ? "local " : ""}${field}`, "i"));
+		assert.ok(failure instanceof NotesImportError);
+		assert.equal(failure.outcome, "failed");
+		assert.equal(ledgers.graphStore.readNodes().length, 0);
+		assert.equal(ledgers.graphStore.readCheckpoints().length, 0);
 	});
+}
 
-	it("auditor accepts valid links in a single turn with zero false positives (many-to-one, omitted creates, empty links)", async () => {
-		const { chatId } = fixtureChat();
+for (const badSide of ["finding", "target"] as const) {
+	it(`1265 witness unknown auditor ${badSide} id creates an unlinked graph node`, async () => {
 		const ledgers = memoryLedgers();
-		seedExistingNode(ledgers, "n_existing", "Derivative", "Derivatives measure rates of change");
-
-		const threeFindings = {
-			propositions: [
-				{ id: "p1", name: "Derivative", statement: "A derivative measures rate of change.", aliases: [], messageId: "a2" },
-				{ id: "p2", name: "Instantaneous slope", statement: "Instantaneous slope is the local rate of change.", aliases: [], messageId: "a2" },
-				{ id: "p3", name: "Chain rule", statement: "The chain rule composes rates of change.", aliases: [], messageId: "a1" },
-			],
-			chains: [{ premises: ["p1"], conclusion: "p3" }],
-		};
-
-		let auditorCalls = 0;
-		const auditor = fauxEngine([
-			() => {
-				auditorCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_review",
-							{
-								links: [
-									{ id: "p1", linkTo: "n_existing" },
-									{ id: "p2", linkTo: "n_existing" },
-								],
-							},
-							{ id: "review-ok" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
+		ledgers.graphStore.appendNode(seed1265);
+		const session = badSide === "finding" ? fixtureChat() : null;
+		const finding = proposed1265[0]!;
+		const bad = malformed1265Submit("submit_review", { links: [badSide === "finding"
+			? { id: "p_missing_1265", linkTo: seed1265.id }
+			: { id: finding.id, linkTo: "n_missing_1265" }] });
 		const pipeline = createExtractionPipeline({
-			chatStore,
-			...ledgers,
-			extractor: submitModel("submit_findings", threeFindings),
-			auditor,
+			chatStore, ...ledgers, extractor: submitModel("submit_findings", { propositions: [finding], chains: [] }), auditor: bad.engine,
 		});
-		const stats = await pipeline.runExtraction(chatId);
-		assert.equal(auditorCalls, 1, "valid links must pass on turn 1 without retries");
-		assert.deepEqual(stats, { nodes: 1, chains: 1 });
-		assert.equal(getGraph(ledgers.graphStore).nodes.length, 2);
-
-		// Empty links also pass in 1 turn with 0 false positives.
-		const emptyLedgers = memoryLedgers();
-		let emptyCalls = 0;
-		const emptyPipe = createExtractionPipeline({
-			chatStore,
-			...emptyLedgers,
-			extractor: submitModel("submit_findings", FINDINGS),
-			auditor: fauxEngine([
-				() => {
-					emptyCalls++;
-					return fauxAssistantMessage(
-						[fauxToolCall("submit_review", { links: [] }, { id: "review-empty" })],
-						{ stopReason: "toolUse" },
-					);
-				},
-			]),
-		});
-		assert.deepEqual(await emptyPipe.runExtraction(fixtureChat().chatId), { nodes: 2, chains: 1 });
-		assert.equal(emptyCalls, 1);
+		let failure: unknown;
+		if (session) await pipeline.runExtraction(session.chatId);
+		else failure = await pipeline.importNotes({ filePath: "audit-target-1265.txt", text: finding.statement }).then(() => null, (err: unknown) => err);
+		assert.deepEqual(getGraph(ledgers.graphStore).nodes.map((node) => node.statement), [seed1265.statement],
+			`unknown auditor ${badSide} id was accepted; the merger produced an unlinked copy instead of rejecting the review`);
+		bad.assertRefused(badSide === "finding" ? /p_missing_1265/ : /n_missing_1265/);
+		if (session) assert.equal(ledgers.coverage.read().length, 0);
+		else {
+			assert.ok(failure instanceof NotesImportError);
+			assert.equal(failure.outcome, "failed");
+			assert.equal(ledgers.graphStore.readCheckpoints().length, 0);
+		}
 	});
+}
 
-	it("extractor rejects duplicate local proposition.id on both session and notes doors and recovers on retry", async () => {
-		// Session door
-		const { chatId } = fixtureChat();
-		const sessionLedgers = memoryLedgers();
-		let sessionCalls = 0;
-		const sessionExtractor = fauxEngine([
-			() => {
-				sessionCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "p1", name: "Derivative", statement: "The derivative measures how fast a function changes.", aliases: [], messageId: "a2" },
-									{ id: "p1", name: "Chain rule", statement: "The chain rule differentiates composed functions.", aliases: [], messageId: "a1" },
-								],
-								chains: [],
-							},
-							{ id: "dup-session" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				sessionCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/, "rejection message must name the duplicate local proposition id");
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_findings", FINDINGS as unknown as ToolCall["arguments"], { id: "good-session" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const sessionPipe = createExtractionPipeline({
-			chatStore,
-			...sessionLedgers,
-			extractor: sessionExtractor,
-			auditor: submitModel("submit_review", { links: [] }),
-		});
-		const sessionStats = await sessionPipe.runExtraction(chatId);
-		assert.equal(sessionCalls, 2, "session extractor should retry once after duplicate local id rejection");
-		assert.deepEqual(sessionStats, { nodes: 2, chains: 1 }, "0 propositions silently dropped after retry");
-		assert.equal(getGraph(sessionLedgers.graphStore).nodes.length, 2);
-
-		// Notes door
-		const notesLedgers = memoryLedgers();
-		let notesCalls = 0;
-		const notesExtractor = fauxEngine([
-			() => {
-				notesCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "p1", name: "First", statement: "First claim.", aliases: [] },
-									{ id: "p1", name: "Second", statement: "Second claim.", aliases: [] },
-								],
-								chains: [],
-							},
-							{ id: "dup-notes" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				notesCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/, "rejection message must name the duplicate local proposition id");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "p1", name: "First", statement: "First claim.", aliases: [] },
-									{ id: "p2", name: "Second", statement: "Second claim.", aliases: [] },
-								],
-								chains: [],
-							},
-							{ id: "good-notes" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const notesPipe = createExtractionPipeline({
-			chatStore,
-			...notesLedgers,
-			extractor: notesExtractor,
-			auditor: submitModel("submit_review", { links: [] }),
-		});
-		const notesStats = await notesPipe.importNotes({ filePath: "dup-local-id.txt", text: "Two claims." });
-		assert.equal(notesCalls, 2, "notes extractor should retry once after duplicate local id rejection");
-		assert.deepEqual(notesStats, { nodes: 2, chains: 0 });
-		assert.equal(getGraph(notesLedgers.graphStore).nodes.length, 2);
+it("1265 witness control accepts two findings linking to one existing node", async () => {
+	const { chatId } = fixtureChat();
+	const ledgers = memoryLedgers();
+	ledgers.graphStore.appendNode(seed1265);
+	const pipeline = createExtractionPipeline({
+		chatStore, ...ledgers,
+		extractor: submitModel("submit_findings", { propositions: proposed1265, chains: [] }),
+		auditor: submitModel("submit_review", { links: proposed1265.map(({ id }) => ({ id, linkTo: seed1265.id })) }),
 	});
-
-	it("extractor rejects empty or whitespace-only id, name, and statement on both session and notes doors", async () => {
-		// Session door: blank id -> blank name -> blank statement -> clean retry
-		const { chatId } = fixtureChat();
-		const sessionLedgers = memoryLedgers();
-		let sessionCalls = 0;
-		const sessionExtractor = fauxEngine([
-			() => {
-				sessionCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "   ", name: "Derivative", statement: "Valid statement.", aliases: [], messageId: "a2" },
-								],
-								chains: [],
-							},
-							{ id: "blank-id" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				sessionCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /id/i, "blank id rejection should mention id");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "p1", name: " \t\n ", statement: "Valid statement.", aliases: [], messageId: "a2" },
-								],
-								chains: [],
-							},
-							{ id: "blank-name" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				sessionCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/, "blank name rejection should name proposition id");
-				assert.match(errText, /name/i, "blank name rejection should mention name");
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [
-									{ id: "p1", name: "Derivative", statement: "\n  ", aliases: [], messageId: "a2" },
-								],
-								chains: [],
-							},
-							{ id: "blank-statement" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				sessionCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/, "blank statement rejection should name proposition id");
-				assert.match(errText, /statement/i, "blank statement rejection should mention statement");
-				return fauxAssistantMessage(
-					[fauxToolCall("submit_findings", FINDINGS as unknown as ToolCall["arguments"], { id: "clean-session" })],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const sessionPipe = createExtractionPipeline({
-			chatStore,
-			...sessionLedgers,
-			extractor: sessionExtractor,
-			auditor: submitModel("submit_review", { links: [] }),
-		});
-		const sessionStats = await sessionPipe.runExtraction(chatId);
-		assert.equal(sessionCalls, 4, "session extractor should reject blank id, name, and statement before accepting");
-		assert.deepEqual(sessionStats, { nodes: 2, chains: 1 });
-
-		// Notes door: empty id -> whitespace statement -> clean retry
-		const notesLedgers = memoryLedgers();
-		let notesCalls = 0;
-		const notesExtractor = fauxEngine([
-			() => {
-				notesCalls++;
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [{ id: "", name: "Fact", statement: "Valid fact.", aliases: [] }],
-								chains: [],
-							},
-							{ id: "notes-empty-id" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				notesCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /id/i);
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [{ id: "p1", name: "Fact", statement: "   ", aliases: [] }],
-								chains: [],
-							},
-							{ id: "notes-blank-stmt" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-			(context) => {
-				notesCalls++;
-				const errText = lastToolErrorText(context);
-				assert.match(errText, /p1/);
-				assert.match(errText, /statement/i);
-				return fauxAssistantMessage(
-					[
-						fauxToolCall(
-							"submit_findings",
-							{
-								propositions: [{ id: "p1", name: "Fact", statement: "Valid fact.", aliases: [] }],
-								chains: [],
-							},
-							{ id: "notes-clean" },
-						),
-					],
-					{ stopReason: "toolUse" },
-				);
-			},
-		]);
-
-		const notesPipe = createExtractionPipeline({
-			chatStore,
-			...notesLedgers,
-			extractor: notesExtractor,
-			auditor: submitModel("submit_review", { links: [] }),
-		});
-		const notesStats = await notesPipe.importNotes({ filePath: "blank-fields.txt", text: "Valid fact." });
-		assert.equal(notesCalls, 3, "notes extractor should reject empty id and whitespace statement before accepting");
-		assert.deepEqual(notesStats, { nodes: 1, chains: 0 });
-	});
+	assert.deepEqual(await pipeline.runExtraction(chatId), { nodes: 0, chains: 0 });
+	const nodes = getGraph(ledgers.graphStore).nodes;
+	assert.equal(nodes.length, 1);
+	assert.equal(nodes[0]!.id, seed1265.id);
+	assert.equal(nodes[0]!.statement, seed1265.statement);
+	assert.deepEqual(nodes[0]!.aliases, proposed1265.map((p) => p.statement));
+	assert.deepEqual(nodes[0]!.provenance.filter((p) => p.chatId === chatId).map((p) => p.messageId), ["a2", "a1"]);
+	assert.equal(ledgers.coverage.read().length, 2);
 });

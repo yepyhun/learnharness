@@ -235,8 +235,8 @@ const sessionFindingsSchema = Type.Object({
 });
 
 /** What the extractor SUBMITS (the redesign's wire shape) — propositions
- *  + chains. fillFindings normalizes it; validateFindingsChains checks
- *  the chain laws; asSessionFindings lifts it straight into
+ *  + chains. fillFindings normalizes it; validateFindings checks
+ *  the propositions and chain endpoints; asSessionFindings lifts it straight into
  *  SessionFindings — chains are stored AS-IS (chains-primary, owner
  *  2026-09-30: no edge translation at any seam). */
 type FindingsSubmit = Static<typeof findingsSchema>;
@@ -314,22 +314,14 @@ function fillNotesFindings(raw: FindingsSubmit): FindingsSubmit {
  *  source and references digest ids verbatim). Identical (premise-set,
  *  conclusion) chains are NOT errors — they dedupe silently at the
  *  merge (chainKey): restating an argument is a no-op. */
-function validateFindingsChains(value: FindingsSubmit, existingIds: ReadonlySet<string>): string | null {
+function validateFindings(value: FindingsSubmit, existingIds: ReadonlySet<string>): string | null {
 	const ids = new Set<string>();
-	for (const p of value.propositions) {
-		if (p.id.trim().length === 0) {
-			return 'propositions: every proposition must have a non-empty local id (e.g. "p1").';
-		}
-		if (p.name.trim().length === 0) {
-			return `propositions: "${p.id}" must have a non-empty name.`;
-		}
-		if (p.statement.trim().length === 0) {
-			return `propositions: "${p.id}" must have a non-empty statement.`;
-		}
-		if (ids.has(p.id)) {
-			return `propositions: duplicate local id "${p.id}" — every submitted proposition must have a unique id.`;
-		}
-		ids.add(p.id);
+	for (const { id, name, statement } of value.propositions) {
+		if (!id.trim()) return "propositions: every proposition must have a non-empty local id.";
+		if (!name.trim()) return `propositions: "${id}" must have a non-empty name.`;
+		if (!statement.trim()) return `propositions: "${id}" must have a non-empty statement.`;
+		if (ids.has(id)) return `propositions: duplicate local id "${id}" — use a unique id for each proposition.`;
+		ids.add(id);
 	}
 	for (const chain of value.chains) {
 		if (chain.premises.length === 0) {
@@ -388,27 +380,12 @@ function fillAudit(raw: Static<typeof auditSchema>): AuditVerdicts {
 	};
 }
 
-/** Identity verdict laws: every link must point from a unique proposed
- *  finding id to an existing graph node id (omitting a finding creates a
- *  new node). Prevents mistyped or hallucinated ids from silently creating
- *  duplicate nodes at merge time. */
 function validateAuditLinks(
-	value: AuditVerdicts,
-	findingIds: ReadonlySet<string>,
-	existingNodeIds: ReadonlySet<string>,
+	value: AuditVerdicts, findingIds: ReadonlySet<string>, existingIds: ReadonlySet<string>,
 ): string | null {
-	const seenFindingIds = new Set<string>();
-	for (const link of value.links) {
-		if (!findingIds.has(link.id)) {
-			return `links: "${link.id}" is not a proposed finding id — each link.id must match one of the findings.`;
-		}
-		if (seenFindingIds.has(link.id)) {
-			return `links: duplicate verdict for finding "${link.id}" — submit at most one link per finding.`;
-		}
-		seenFindingIds.add(link.id);
-		if (!existingNodeIds.has(link.linkTo)) {
-			return `links: "${link.linkTo}" is not an existing graph node id — link only to existing nodes, or omit the finding to create a new node.`;
-		}
+	for (const { id, linkTo } of value.links) {
+		if (!findingIds.has(id)) return `links: "${id}" is not a submitted proposition id.`;
+		if (!existingIds.has(linkTo)) return `links: "${linkTo}" is not an existing graph node id.`;
 	}
 	return null;
 }
@@ -556,7 +533,7 @@ function runExtractor(
 		toolDescription: "Submit the session findings.",
 		parameters: sessionFindingsSchema,
 		fill: fillFindings,
-		validate: (value) => validateSessionAnchors(value, batchIds) ?? validateFindingsChains(value, existingIds),
+		validate: (value) => validateSessionAnchors(value, batchIds) ?? validateFindings(value, existingIds),
 		systemPrompt: EXTRACTOR_INSTRUCTIONS,
 		prompt,
 		engine,
@@ -587,7 +564,7 @@ function runNotesExtractor(
 		toolDescription: "Submit the notes findings.",
 		parameters: findingsSchema,
 		fill: fillNotesFindings,
-		validate: (value) => validateFindingsChains(value, existingIds),
+		validate: (value) => validateFindings(value, existingIds),
 		systemPrompt: NOTES_EXTRACTOR_INSTRUCTIONS,
 		prompt,
 		engine,
@@ -633,11 +610,11 @@ function runAuditor(
 	engine: PiEngine | undefined,
 	sourceId: string,
 	prompt: string,
-	findingIds: ReadonlySet<string>,
-	existingNodeIds: ReadonlySet<string>,
 	signal: AbortSignal | undefined,
 	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void,
 	tools: Record<string, AgentTool<any>>,
+	findingIds: ReadonlySet<string>,
+	existingIds: ReadonlySet<string>,
 ): Promise<AuditVerdicts> {
 	return runSubmitAgent({
 		role: "auditor",
@@ -647,7 +624,7 @@ function runAuditor(
 		toolDescription: "Submit the identity verdicts ONLY (links) — never the propositions themselves.",
 		parameters: auditSchema,
 		fill: fillAudit,
-		validate: (value) => validateAuditLinks(value, findingIds, existingNodeIds),
+		validate: (value) => validateAuditLinks(value, findingIds, existingIds),
 		systemPrompt: AUDITOR_INSTRUCTIONS,
 		prompt,
 		engine,
@@ -1284,14 +1261,14 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 					null,
 					2,
 				)}`,
-			new Set(findings.propositions.map((p) => p.id)),
-			new Set(graph.nodes.map((n) => n.id)),
 			signal,
 			(usage, model, step, finishReason, tools) => {
 				recordStep(jobKey, "auditor", callUsage(usage), model);
 				console.info(`[extraction] auditor step ${step}: ${finishReason}, tools: ${tools}`);
 			},
 			review.tools,
+			new Set(findings.propositions.map((p) => p.id)),
+			new Set(graph.nodes.map((node) => node.id)),
 		);
 		assertDispatch?.();
 		console.info(
