@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 // than weakening the product's skipLibCheck:false policy.
 const { parseHTML } = createRequire(import.meta.url)("linkedom") as { parseHTML(html: string): { document: Document } };
 import type { PluginFrontendContext, PluginTreeRow, PluginUi, PluginUiContent } from "learnharness-plugin-api";
+import type { ShowcasePanels } from "../src/surfaces.ts";
 
 type AnyProps = Record<string, any>;
 export interface TreeContentRecord {
@@ -27,6 +28,7 @@ export interface MountRecord {
   treeContents: TreeContentRecord[];
   target?: unknown;
   dictation: { toggle: number; finish: number; cancel: number };
+  focuses: number;
   handle: { update(props: AnyProps): void; dispose(): void };
 }
 /** Only plugin-owned primary content lifetimes are simulated. No native tree
@@ -59,7 +61,8 @@ function renderTreeContent(record: MountRecord): void {
   }
 }
 
-export function createFixture() {
+/** `missing` names UI methods that an older app doesn't have. */
+export function createFixture(missing: readonly (keyof PluginUi)[] = []) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
   const { document } = parseHTML("<!doctype html><html><body><main></main></body></html>");
   Object.defineProperty(globalThis, "document", { configurable: true, value: document });
@@ -69,19 +72,22 @@ export function createFixture() {
   const calls: string[] = [];
   const ui = new Proxy({}, {
     get(_object, key: string) {
+      if ((missing as readonly string[]).includes(key)) return undefined;
       if (!key.startsWith("mount") && !key.startsWith("open")) throw new Error(`Unexpected UI API: ${key}`);
       return (...args: any[]) => {
-        const overlay = key === "openDialog" || key === "openSurface";
-        if (key === "openSurface") assert.ok(args.length === 2 || args.length === 3, "Surface opening uses a public overload");
-        const explicitSurface = key === "openSurface" && args.length === 3;
-        const props: AnyProps = overlay ? args[explicitSurface ? 1 : 0] : args[1];
+        const pageWidget = key === "openSurface" || key === "openSidePanel";
+        const anchored = key === "openPopover";
+        const overlay = key === "openDialog" || pageWidget || anchored;
+        if (pageWidget) assert.ok(args.length === 2 || args.length === 3, "Page opening uses a public overload");
+        const explicitSurface = pageWidget && args.length === 3;
+        const props: AnyProps = overlay && !anchored ? args[explicitSurface ? 1 : 0] : args[1];
         const options = args.at(-1) as { signal: AbortSignal };
         assert.ok(options.signal instanceof AbortSignal, `${key} must receive a real lifetime signal`);
         const container = overlay ? document.createElement("div") as unknown as HTMLElement : args[0] as HTMLElement;
         if (overlay) root.append(container);
         const contentLife = new AbortController();
         let contentCleanup: void | (() => void);
-        const record: MountRecord = { method: key, container, props, signal: options.signal, disposed: 0, updates: [], treeContents: [], dictation: { toggle: 0, finish: 0, cancel: 0 }, handle: null! };
+        const record: MountRecord = { method: key, container, props, signal: options.signal, disposed: 0, updates: [], treeContents: [], dictation: { toggle: 0, finish: 0, cancel: 0 }, focuses: 0, handle: null! };
         if (explicitSurface) record.target = args[0];
         const handle = {
           update(next: AnyProps) { record.updates.push(next); record.props = { ...record.props, ...next }; if (key === "mountTree" && !record.disposed) renderTreeContent(record); },
@@ -91,6 +97,7 @@ export function createFixture() {
             for (const content of record.treeContents) content.dispose();
             if (overlay) container.remove();
           },
+          focus() { if (!record.disposed) record.focuses++; },
           toggle() { record.dictation.toggle++; },
           async finish() { record.dictation.finish++; },
           cancel() { record.dictation.cancel++; },
@@ -110,6 +117,13 @@ export function createFixture() {
       throw new Error(`Gallery must not access backend, storage, inference, registration or app API: ${String(key)}`);
     },
   }) as PluginFrontendContext;
+  const panelOpens: { id: keyof ShowcasePanels; closes: number }[] = [];
+  const open = (id: keyof ShowcasePanels) => {
+    const record = { id, closes: 0 };
+    panelOpens.push(record);
+    return { dispose() { record.closes++; } };
+  };
+  const panels: ShowcasePanels = { reader: { open: () => open("reader") }, notes: { open: () => open("notes") } };
   function find(example: string, method?: string) {
     const record = records.findLast(entry => !entry.disposed && entry.container.closest(`[data-example="${example}"]`) && (!method || entry.method === method));
     assert.ok(record, `Live widget for ${example}${method ? ` (${method})` : ""}`); return record;
@@ -123,5 +137,5 @@ export function createFixture() {
     if (previous) Object.defineProperty(globalThis, "document", previous);
     else Reflect.deleteProperty(globalThis, "document");
   }
-  return { root, context, controller, records, calls, ui, find, state, restore };
+  return { root, context, controller, records, calls, ui, panels, panelOpens, find, state, restore };
 }

@@ -1,0 +1,32 @@
+.lh-session-notes {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  color: var(--foreground);
+  background: var(--background);
+}
+
+.lh-session-notes-editor {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.lh-session-notes-error:not([hidden]) {
+  display: flex;
+  align-items: start;
+  gap: .5rem;
+  padding: .5rem .75rem;
+  border-bottom: 1px solid var(--border);
+  font-size: .875rem;
+  color: var(--destructive);
+}
+.lh-session-notes-error p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lh-session-notes-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .25rem; }
+.lh-session-notes-recovery { display: grid; gap: .75rem; padding: 1.25rem; }
+.lh-session-notes-recovery h2 { font-weight: 600; }
+.lh-session-notes-recovery textarea {
+  width: 100%; min-height: 9rem; padding: .5rem; border: 1px solid var(--border);
+  font-family: var(--font-mono); background: var(--background); color: var(--foreground);
+}
